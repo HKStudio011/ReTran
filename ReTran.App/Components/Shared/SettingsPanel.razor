@@ -1592,8 +1592,8 @@
         _ = Coordinator.StartUpdateAsync(release);
     }
 
-    // "Chạy lại setup": force wizard = SỬA LỖI chạy lại từ bước 1, giữ answers còn hợp lệ,
-    // xoá step markers/IsComplete và chỉ repair artifact hoặc hỏi lại phần còn thiếu; model hợp lệ không tải lại.
+    // "Chạy lại setup": force wizard = fresh run từ bước 1, xoá answers/progress cũ; settings chỉ đổi khi Applying.
+    // Preselection không bỏ qua câu hỏi; giữ artifacts hợp lệ và chỉ repair/tải artifact thiếu/hỏng.
     private bool _rerunStarted;
 
     private void RerunSetup()
