@@ -1,10 +1,17 @@
-<p align="center"><a href="README.md">English</a></p>
+<p><a href="README.md">English</a> | <a href="README.vn.md"><strong>Tiếng Việt</strong></a></p>
 
 <p align="center">
   <img src="Docs/design/logo/retran-icon.svg" width="128" height="128" alt="Logo ReTran">
 </p>
 
 <h1 align="center">ReTran</h1>
+
+<p align="center">
+  <a href="https://github.com/HKStudio011/ReTran/actions/workflows/ci.yml"><img src="https://github.com/HKStudio011/ReTran/actions/workflows/ci.yml/badge.svg" alt="CI passing" /></a>
+  <a href="https://github.com/HKStudio011/ReTran/releases/latest"><img src="https://img.shields.io/github/v/release/HKStudio011/ReTran" alt="Latest release" /></a>
+  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License Apache 2.0" /></a>
+  <img src="https://img.shields.io/badge/.NET-10-purple.svg" alt=".NET 10" />
+</p>
 
 <p align="center">ReTran nhận diện chữ trên màn hình, dịch nội dung và hiển thị bản dịch trên màn hình hoặc trong OBS.</p>
 
@@ -30,5 +37,3 @@
 ## Giới thiệu
 
 ReTran được phát triển bởi [HKStudio011](https://hkstudio011.github.io/).
-
-[Đọc bằng English](README.md)

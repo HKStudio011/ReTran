@@ -1,10 +1,17 @@
-<p align="center"><a href="README.vn.md">Tiếng Việt</a></p>
+<p><a href="README.md"><strong>English</strong></a> | <a href="README.vn.md">Tiếng Việt</a></p>
 
 <p align="center">
   <img src="Docs/design/logo/retran-icon.svg" width="128" height="128" alt="ReTran logo">
 </p>
 
 <h1 align="center">ReTran</h1>
+
+<p align="center">
+  <a href="https://github.com/HKStudio011/ReTran/actions/workflows/ci.yml"><img src="https://github.com/HKStudio011/ReTran/actions/workflows/ci.yml/badge.svg" alt="CI passing" /></a>
+  <a href="https://github.com/HKStudio011/ReTran/releases/latest"><img src="https://img.shields.io/github/v/release/HKStudio011/ReTran" alt="Latest release" /></a>
+  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License Apache 2.0" /></a>
+  <img src="https://img.shields.io/badge/.NET-10-purple.svg" alt=".NET 10" />
+</p>
 
 <p align="center">ReTran recognizes text on your screen, translates it, and shows the translation on your screen or in OBS.</p>
 
@@ -30,5 +37,3 @@
 ## About
 
 ReTran is developed by [HKStudio011](https://hkstudio011.github.io/).
-
-[Read in Tiếng Việt](README.vn.md)
