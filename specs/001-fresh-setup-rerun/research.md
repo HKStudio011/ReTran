@@ -6,9 +6,9 @@
 
 ### Reset wizard state, retain artifacts
 
-- **Decision**: Replace the full `SetupState` during `StartAsync(force: true)` but preserve OCR venv/models, GGUF, llama.cpp runtime, `uv.exe`, and translation data.
-- **Rationale**: Users need to answer the wizard again without downloading large valid artifacts or losing app configuration.
-- **Alternatives considered**: Deleting all artifacts was rejected as factory-reset scope and unnecessary network/data loss.
+- **Decision**: Replace the full `SetupState` during `StartAsync(force: true)` without factory-resetting OCR venv/models, GGUF, llama.cpp runtime, `uv.exe`, or translation data. Reuse valid same-version artifacts and repair missing/invalid/partial selections. Preserve the existing llama.cpp runtime lifecycle, so a valid but outdated runtime may update when `current != latest`.
+- **Rationale**: Users need to answer the wizard again without downloading large valid same-version artifacts or losing app configuration, while still receiving intentional runtime updates.
+- **Alternatives considered**: Deleting all artifacts was rejected as factory-reset scope and unnecessary network/data loss. Disabling runtime updates was rejected because it would change the existing runtime lifecycle rather than only fresh wizard semantics.
 
 ### Use one fresh-state factory
 
@@ -18,9 +18,9 @@
 
 ### Deletion repair remains first
 
-- **Decision**: `ResolveDeletionBeforeSetupAsync()` runs before fresh-state replacement. Unconfirmed/unreadable repair returns without reset and leaves the journal intact.
-- **Rationale**: Deletion intent and rollback evidence are independent of setup answers. Resetting first could discard state required to reconcile the catalog/settings.
-- **Alternatives considered**: Deleting `model-deletion.json` during fresh setup was rejected as data-loss/fail-open behavior.
+- **Decision**: `ResolveDeletionBeforeSetupAsync()` runs before fresh-state replacement. Unconfirmed/unreadable repair returns without reset and leaves the journal intact. Fresh reset itself does not write `settings.json`; successful deletion repair/rollback may reconcile settings before reset, and new wizard answers are written at Applying.
+- **Rationale**: Deletion intent and rollback evidence are independent of setup answers. Resetting first could discard state required to reconcile the catalog/settings. Keeping settings writes in the deletion and Applying lifecycles avoids misattributing them to fresh reset.
+- **Alternatives considered**: Deleting `model-deletion.json` during fresh setup was rejected as data-loss/fail-open behavior. Treating every settings write as part of fresh reset was rejected because deletion reconciliation happens before the reset.
 
 ### Preselection remains enabled
 

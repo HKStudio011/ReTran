@@ -6,7 +6,7 @@
 
 ## Summary
 
-Settings' **Chạy lại setup** must replace the previous wizard state and open every question once, while keeping settings/catalog preselection and valid artifacts. `StartAsync(force: true)` keeps deletion repair first, then saves a fresh `SetupState` before system check so a crash cannot revive previous answers. A `SetupState.CreateFreshForRerun()` factory preserves only `BoundPath` and `Version`; existing question, preselection, and artifact-validation flows remain unchanged.
+Settings' **Chạy lại setup** must replace the previous wizard state and open every question once, while keeping settings/catalog preselection and reusing valid same-version artifacts. `StartAsync(force: true)` keeps deletion repair first, then saves a fresh `SetupState` before system check so a crash cannot revive previous answers. A `SetupState.CreateFreshForRerun()` factory preserves only `BoundPath` and `Version`; existing question, preselection, artifact-validation, and llama.cpp runtime-update flows remain unchanged.
 
 ## Technical Context
 
@@ -22,9 +22,9 @@ Settings' **Chạy lại setup** must replace the previous wizard state and open
 
 **Project Type**: Single-repository desktop application feature
 
-**Performance Goals**: Reuse valid artifacts; no new network download except missing/partial artifacts selected during the fresh run
+**Performance Goals**: Reuse valid same-version artifacts; download only to repair missing/invalid/partial selections or update a valid llama.cpp runtime when `current != latest`
 
-**Constraints**: TDD RED/GREEN evidence; deletion repair before reset; no settings/artifact/journal deletion; SpecKit is the sole plan/task source; PR-only integration
+**Constraints**: TDD RED/GREEN evidence; deletion repair before reset; no factory reset of settings/artifacts/journal; existing deletion and runtime-update lifecycles unchanged; SpecKit is the sole plan/task source; PR-only integration
 
 **Scale/Scope**: `SetupState`, force branch in `SetupCoordinator.StartAsync`, five existing force-rerun test sites plus new regressions, and detailed `AGENTS.md` workflow
 

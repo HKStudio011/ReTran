@@ -481,8 +481,8 @@
     </div>
 </section>
 
-@* Setup rerun vẫn hỏi lại từ bước 1 và chỉ tải artifact thiếu/hỏng; System ẩn hoàn toàn
-   khi cả setup lẫn update đều không có hành động khả dụng. *@
+@* Setup rerun hỏi lại từ bước 1, reuse artifact cùng version và repair artifact thiếu/hỏng/.partial;
+   runtime llama.cpp outdated vẫn update. System ẩn hoàn toàn khi cả setup lẫn update đều không có hành động khả dụng. *@
 @if (!Setup.IsRunning || UpdateFeature.IsEnabled)
 {
     <section class="rt-sect">
@@ -1592,8 +1592,9 @@
         _ = Coordinator.StartUpdateAsync(release);
     }
 
-    // "Chạy lại setup": force wizard = fresh run từ bước 1, xoá answers/progress cũ; settings chỉ đổi khi Applying.
-    // Preselection không bỏ qua câu hỏi; giữ artifacts hợp lệ và chỉ repair/tải artifact thiếu/hỏng.
+    // "Chạy lại setup": fresh reset xoá answers/progress, không trực tiếp ghi settings; deletion repair/rollback
+    // có thể reconcile settings trước, answers mới ghi ở Applying. Preselection không bỏ qua câu hỏi.
+    // Artifact hợp lệ cùng version được reuse, thiếu/hỏng/.partial được repair; runtime llama.cpp outdated vẫn update.
     private bool _rerunStarted;
 
     private void RerunSetup()

@@ -27,7 +27,7 @@ These fields must be cleared or migration can recreate old answers on load.
 
 ## `AppSettings` (`settings.json`)
 
-Unchanged by fresh setup. Used for current app behavior and for optional preselection in the wizard. Applying newly confirmed answers may update settings through existing Applying behavior, not through reset.
+Fresh reset itself does not write `settings.json`. The file remains the current app configuration and optional wizard preselection source. Deletion repair/rollback may reconcile settings before fresh reset through the existing deletion lifecycle; newly confirmed wizard answers are written later through Applying.
 
 ## `ModelDeletionIntent` (`model-deletion.json`)
 
@@ -43,8 +43,8 @@ Independent deletion state machine and rollback evidence. `ResolveDeletionBefore
 | llama.cpp runtime | `llm/runtime/runtime.json` has valid `tag`/`flavor`, and `llm/runtime/<flavor>/<tag>/llama-server.exe` exists. |
 | uv | `runtimes/win-x64/uv.exe` exists beside the app. |
 
-Valid artifacts are reused. Only missing, invalid, or partial artifacts selected by fresh answers are downloaded/repaired.
+Valid same-version artifacts are reused. Missing, invalid, or partial artifacts selected by fresh answers are downloaded/repaired. A valid but outdated llama.cpp runtime may still update when `current != latest` through the existing runtime lifecycle.
 
 ## Run-scoped UI state
 
-Fresh run clears stale `Error`, `_downloads`, and `_emaBps`, in addition to existing checklist/flavor-switch reset. It does not reset `settings.json`, artifacts, or deletion evidence.
+Fresh run clears stale `Error`, `_downloads`, and `_emaBps`, in addition to existing checklist/flavor-switch reset. Fresh reset itself does not write `settings.json`, delete artifacts, or delete deletion evidence.

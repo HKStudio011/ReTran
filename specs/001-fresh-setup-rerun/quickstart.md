@@ -28,13 +28,17 @@ Validate specifically:
 - Every question is visited before pipeline, despite preselection.
 - Unconfirmed deletion leaves previous answers and journal intact.
 - Crash after fresh reset does not restore pre-reset answers.
-- Only missing/partial artifacts are downloaded after fresh answers.
+- Valid same-version artifacts are reused and missing/partial artifacts are repaired after fresh answers; a valid llama.cpp runtime may still update when `current != latest`.
 
 ## Full verification
 
 Use an isolated TEMP/TMP directory:
 
 ```powershell
+$testTemp = Join-Path $env:LOCALAPPDATA "Temp\opencode\retran-setup-tests"
+New-Item -ItemType Directory -Force $testTemp | Out-Null
+$env:TEMP = $testTemp
+$env:TMP = $testTemp
 dotnet build "ReTran.Tests/ReTran.Tests.csproj" --nologo -p:WindowsAppSdkBootstrapInitialize=false
 dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" -noAutoReporters -noLogo -noColor -longRunning 30
 dotnet build "ReTran Project.slnx" -c Release
@@ -44,4 +48,4 @@ Expected: all tests run with 0 failures and Release build has 0 errors. Record O
 
 ## Convergence
 
-Run `/speckit.converge` after implementation and compare the current code to `spec.md`, `plan.md`, and `tasks.md`. It must report no remaining requirement gaps before opening the PR.
+Run `/speckit.converge` after implementation and compare the current code to `spec.md`, `plan.md`, and `tasks.md`. It must report no remaining requirement gaps before opening the PR. `/speckit.analyze` is the earlier artifact-consistency analysis, not post-implementation convergence.
