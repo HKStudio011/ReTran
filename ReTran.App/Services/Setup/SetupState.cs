@@ -105,6 +105,15 @@ public sealed record SetupState(
     }
 
     /// <summary>
+    /// Creates a fresh state for an explicit Settings rerun, retaining only the bound save path and
+    /// the default schema version so no previous answer, progress marker, or legacy field survives.
+    /// Tạo state mới cho lượt chạy lại tường minh từ Settings, chỉ giữ path lưu đã gắn và phiên bản
+    /// schema mặc định để không còn câu trả lởi, marker tiến độ hoặc field legacy nào từ lượt trước.
+    /// </summary>
+    /// <returns>A new incomplete state with every answer, flavor, and step field unset. State mới chưa hoàn tất với mọi field câu trả lởi, flavor và bước đều chưa đặt.</returns>
+    internal SetupState CreateFreshForRerun() => new() { BoundPath = BoundPath };
+
+    /// <summary>
     /// One-time in-memory mapping of a 16-11 wizard file (tier tokens + language codes + the main
     /// language) onto the v2 fields (model names); the file on disk is rewritten on the next Save.
     /// Migration MỘT LẦN trong bộ nhớ cho file wizard 16-11 (token cỡ + mã ngôn ngữ + ngôn ngữ
