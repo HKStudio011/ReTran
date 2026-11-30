@@ -174,7 +174,7 @@ jobs:
       - name: Generate SHA256SUMS
         shell: pwsh
         run: |
-          Get-ChildItem "ReTran-*" |
+          Get-ChildItem "ReTran-*.zip*" |
             ForEach-Object {
               $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
               "$hash  $($_.Name)"
@@ -187,7 +187,7 @@ jobs:
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
-            ReTran-*
+            ReTran-*.zip*
 
       # Chỉ upload khi trigger bởi release published — workflow_dispatch chạy trên branch
       # nên ref_name không phải tag release, gh release upload sẽ fail
