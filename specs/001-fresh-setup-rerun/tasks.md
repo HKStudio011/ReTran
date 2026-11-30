@@ -53,7 +53,7 @@ description: "Task list for Fresh setup rerun"
 - [x] T009 Update `ReTran.App/Components/Shared/SettingsPanel.razor` comments only if they still describe preserve-answers behavior, then update `AGENTS.md` after **Data & Persistence** with data ownership, deletion-first order, fresh reset, preselection, crash semantics, artifact preservation and verification commands
 - [x] T010 Commit the implementation and documentation in focused commits with `git diff --cached --check`, staging only intended files, including `specs/001-fresh-setup-rerun/` and the approved design
 - [x] T011 Run the full C# suite with isolated TEMP/TMP plus `dotnet build "ReTran Project.slnx" -c Release`; require 0 test failures and 0 build errors, explicitly recording OCR environment skips
-- [ ] T012 Run `/speckit.converge` on current code and `specs/001-fresh-setup-rerun/`, resolve every Critical/Important finding before PR, and perform an independent whole-branch review with final evidence
+- [x] T012 Run `/speckit.converge` on current code and `specs/001-fresh-setup-rerun/`, resolve every Critical/Important finding before PR, and perform an independent whole-branch review with final evidence
 
 ## Dependencies & Execution Order
 
