@@ -2477,7 +2477,15 @@ public sealed class SetupCoordinator
 
     private bool TryBeginRun() => Interlocked.CompareExchange(ref _running, 1, 0) == 0;
 
-    private void EndRun() => Interlocked.Exchange(ref _running, 0);
+    private void EndRun()
+    {
+        Interlocked.Exchange(ref _running, 0);
+        // Always expose the idle terminal state, including fail-closed deletion returns that have no
+        // later step transition; Settings uses this notification to re-enable its rerun action.
+        // Luôn publish trạng thái cuối đã rảnh, kể cả return fail-closed của deletion không có chuyển
+        // bước tiếp theo; Settings dựa vào notification này để mở lại thao tác rerun.
+        Publish();
+    }
 
     private static string StepKey(SetupStep step) => step.ToString().ToLowerInvariant();
 

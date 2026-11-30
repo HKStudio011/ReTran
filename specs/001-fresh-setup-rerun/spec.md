@@ -4,7 +4,7 @@
 
 **Created**: 2026-11-29
 
-**Status**: Ready for planning
+**Status**: Implemented — pending final whole-branch review
 
 **Input**: Khi người dùng nhấn **Chạy lại setup** trong Settings, mở lại toàn bộ wizard từ đầu thay vì resume answers cũ. Vẫn cho preselect từ settings/catalog hiện tại, giữ artifacts và hoàn tất deletion repair trước khi reset.
 

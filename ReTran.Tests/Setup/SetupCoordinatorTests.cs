@@ -1855,15 +1855,36 @@ public class SetupCoordinatorTests : IDisposable
         string journalBefore = File.ReadAllText(_deletionJson);
         var coordinator = NewCoordinator();
         Assert.Equal(SetupStep.Failed, coordinator.Step);
+        int failedIdleNotifications = 0;
+        SetupStep? publishedStep = null;
+        SetupMessage? publishedError = null;
+        bool? publishedRunning = null;
+        coordinator.Changed += () =>
+        {
+            if (coordinator.Step != SetupStep.Failed || coordinator.IsRunning) return;
+            failedIdleNotifications++;
+            publishedStep = coordinator.Step;
+            publishedError = coordinator.Error;
+            publishedRunning = coordinator.IsRunning;
+        };
 
         await coordinator.StartAsync(force: true, ct: TestContext.Current.CancellationToken);
 
         Assert.Equal(SetupStep.Failed, coordinator.Step);
+        Assert.Equal("settings.status.saveFailed", coordinator.Error?.Key);
+        Assert.True(failedIdleNotifications > 0,
+            "The existing fail-closed error must be published after EndRun makes IsRunning false.");
+        Assert.Equal(SetupStep.Failed, publishedStep);
+        Assert.Equal(coordinator.Error, publishedError);
+        Assert.Equal(false, publishedRunning);
+        Assert.False(coordinator.IsRunning);
         Assert.Equal(setupBefore, File.ReadAllText(_setupJson));
         Assert.Equal(journalBefore, File.ReadAllText(_deletionJson));
         Assert.True(ReadSetupJson().IsComplete);
         Assert.Empty(_uvFake.SyncCalls);
         Assert.Empty(_bridge.Calls);
+        Assert.Empty(_bridge.Downloaded);
+        Assert.Empty(_bridge.LlmDownloaded);
     }
 
     [Fact]
@@ -2836,12 +2857,12 @@ public class SetupCoordinatorTests : IDisposable
         var logger = new RecordingLogger<SetupCoordinator>();
         var coordinator = NewCoordinator(logger: logger);
         SetupMessage? publishedError = null;
-        bool? runningAtFailurePublish = null;
+        var runningAtFailurePublishes = new List<bool>();
         coordinator.Changed += () =>
         {
             if (coordinator.Step != SetupStep.Failed) return;
             publishedError = coordinator.Error;
-            runningAtFailurePublish = coordinator.IsRunning;
+            runningAtFailurePublishes.Add(coordinator.IsRunning);
         };
 
         await coordinator.StartAsync(ct: TestContext.Current.CancellationToken);
@@ -2850,7 +2871,7 @@ public class SetupCoordinatorTests : IDisposable
         Assert.Equal("setup.fail.unexpected", coordinator.Error?.Key);
         Assert.NotEqual("setup.fail.unexpected", Text(coordinator.Error));
         Assert.NotNull(publishedError);
-        Assert.Equal(true, runningAtFailurePublish); // Failed is observable before EndRun releases the button.
+        Assert.Equal([true, false], runningAtFailurePublishes); // failure first, then the idle completion notification
         Assert.False(coordinator.IsRunning);
         Assert.Contains(logger.Entries, entry => entry.Level == LogLevel.Error && entry.Exception is not null);
     }
@@ -2914,6 +2935,58 @@ public class SetupCoordinatorTests : IDisposable
             _bridge.Downloaded.Count(name => name == FakeCoreBridge.DetModel));
         Assert.Equal(1, _bridge.Downloaded.Count(name => name == FakeCoreBridge.RecModel));
         Assert.False(coordinator.IsRunning);
+    }
+
+    [Fact]
+    public async Task ForceRerun_AfterFailedDownload_ClearsStaleErrorDownloadsAndEma()
+    {
+        WriteCompleteSetup();
+        SetupState incomplete = ReadSetupJson() with { IsComplete = false };
+        incomplete.Save();
+        _bridge.OcrDownloadErrors[FakeCoreBridge.DetModel] = "first download run failed";
+        _bridge.OcrDownloadProgress[FakeCoreBridge.DetModel] = (50, 100, 100d);
+        var coordinator = NewCoordinator();
+        var previousSpeeds = new List<double?>();
+        coordinator.Changed += () =>
+        {
+            if (coordinator.Step != SetupStep.DownloadingModels) return;
+            previousSpeeds.AddRange(coordinator.Downloads.Select(download => download.BytesPerSec));
+        };
+
+        await coordinator.StartAsync(ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.Failed, coordinator.Step);
+        Assert.Equal("setup.fail.models", coordinator.Error?.Key);
+        Assert.Contains(100d, previousSpeeds); // the failed run really populated the EMA
+        Assert.Empty(coordinator.Downloads);
+
+        _bridge.OcrDownloadErrors.Remove(FakeCoreBridge.DetModel);
+        _bridge.OcrDownloadProgress[FakeCoreBridge.DetModel] = (75, 100, 200d);
+        await coordinator.StartAsync(force: true, ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.ChoosingOcrModels, coordinator.Step);
+        Assert.Null(coordinator.Error);
+        Assert.Empty(coordinator.Downloads);
+        var freshSnapshots = new List<SetupDownloadInfo>();
+        coordinator.Changed += () =>
+        {
+            if (coordinator.Step == SetupStep.DownloadingModels)
+                freshSnapshots.AddRange(coordinator.Downloads);
+        };
+
+        await coordinator.ContinueWithOcrModelsAsync([FakeCoreBridge.DetModel], FakeCoreBridge.DetModel,
+            [FakeCoreBridge.RecModel], FakeCoreBridge.RecModel, TestContext.Current.CancellationToken);
+        Assert.Equal(SetupStep.ChoosingLanguages, coordinator.Step);
+        await coordinator.ContinueWithLanguagesAsync([], null, TestContext.Current.CancellationToken);
+        Assert.Equal(SetupStep.ChoosingLlmModels, coordinator.Step);
+        await coordinator.ContinueWithLlmModelsAsync([], null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.Done, coordinator.Step);
+        SetupDownloadInfo fresh = Assert.Single(freshSnapshots);
+        Assert.Equal(FakeCoreBridge.DetModel, fresh.Name);
+        // A stale EMA would smooth 200 with the failed run's 100 and publish 130 instead.
+        Assert.Equal(200d, fresh.BytesPerSec);
+        Assert.Empty(coordinator.Downloads);
     }
 
     private sealed class RecordingLogger<T> : ILogger<T>
@@ -3017,6 +3090,10 @@ public class SetupCoordinatorTests : IDisposable
 
         /// <summary>Failed idle OCR downloads exposed by the catalog. Các lượt tải OCR đã dừng và báo lỗi trong catalog.</summary>
         public Dictionary<string, string> OcrDownloadErrors { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Optional progress retained on OCR catalog entries. Tiến độ tùy chọn còn giữ trên các mục catalog OCR.</summary>
+        public Dictionary<string, (long ReceivedBytes, long TotalBytes, double? BytesPerSec)> OcrDownloadProgress { get; } =
+            new(StringComparer.Ordinal);
 
         /// <summary>OCR pairs accepted via ocr.models.set, in order. Cặp OCR nhận qua ocr.models.set, theo thứ tự.</summary>
         public List<(string Det, string Rec)> OcrSetCalls { get; } = [];
@@ -3312,6 +3389,8 @@ public class SetupCoordinatorTests : IDisposable
             var catalog = new JsonArray();
             foreach (string name in CatalogNames)
             {
+                bool hasProgress = OcrDownloadProgress.TryGetValue(
+                    name, out (long ReceivedBytes, long TotalBytes, double? BytesPerSec) progress);
                 catalog.Add(new JsonObject
                 {
                     ["name"] = name,
@@ -3319,6 +3398,14 @@ public class SetupCoordinatorTests : IDisposable
                     ["installed"] = Installed.Contains(name),
                     ["downloading"] = false,
                     ["downloadError"] = OcrDownloadErrors.TryGetValue(name, out string? error) ? error : null,
+                    ["progress"] = hasProgress
+                        ? new JsonObject
+                        {
+                            ["receivedBytes"] = progress.ReceivedBytes,
+                            ["totalBytes"] = progress.TotalBytes,
+                            ["bytesPerSec"] = progress.BytesPerSec,
+                        }
+                        : null,
                 });
             }
 

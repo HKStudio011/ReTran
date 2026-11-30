@@ -124,7 +124,7 @@ public class SetupStateTests : IDisposable
             LlmModels = ["Hy-MT2-1.8B-UD-Q4_K_XL"],
             ActiveLlm = "Hy-MT2-1.8B-UD-Q4_K_XL",
             IsComplete = true,
-            Version = 1,
+            Version = 42,
         };
         populated.Save();
 
