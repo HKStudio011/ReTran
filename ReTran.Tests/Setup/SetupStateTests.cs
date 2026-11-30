@@ -7,11 +7,11 @@ using ReTran_App.Services.Setup;
 /// Test cho <see cref="SetupState"/>: vị từ NeedsSetup (điều kiện hiện modal, spec §5.9) và vòng
 /// Load/Save với file JSON gắn theo path của instance.
 /// </summary>
-public class SetupStateNeedsSetupTests : IDisposable
+public class SetupStateTests : IDisposable
 {
     private readonly string _dir;
 
-    public SetupStateNeedsSetupTests()
+    public SetupStateTests()
     {
         _dir = Path.Combine(Path.GetTempPath(), $"retran-setup-{Guid.NewGuid():N}");
         Directory.CreateDirectory(_dir);
@@ -101,6 +101,62 @@ public class SetupStateNeedsSetupTests : IDisposable
         // State vẫn nhớ path nó được Load từ đó → Save ghi đúng vào file ấy.
         state.Save();
         Assert.True(File.Exists(json));
+    }
+
+    [Fact]
+    public void CreateFreshForRerun_PreservesOnlyBoundPathAndVersion()
+    {
+        string json = Temp("setup-rerun.json");
+        SetupState populated = SetupState.Load(json) with
+        {
+            Flavor = "gpu",
+            Language = "ko",
+            Steps = new Dictionary<string, string> { ["checking"] = "done", ["applying"] = "failed" },
+            Tiers = ["small", "medium"],
+            ActiveTier = "medium",
+            ExtraLangs = ["ko", "ru"],
+            Dets = ["PP-OCRv6_medium_det"],
+            ActiveDet = "PP-OCRv6_medium_det",
+            Recs = ["PP-OCRv6_medium_rec"],
+            ActiveRec = "PP-OCRv6_medium_rec",
+            Langs = ["korean_PP-OCRv5_mobile_rec"],
+            ActiveLang = "korean_PP-OCRv5_mobile_rec",
+            LlmModels = ["Hy-MT2-1.8B-UD-Q4_K_XL"],
+            ActiveLlm = "Hy-MT2-1.8B-UD-Q4_K_XL",
+            IsComplete = true,
+            Version = 42,
+        };
+        populated.Save();
+
+        SetupState fresh = populated.CreateFreshForRerun();
+
+        Assert.NotSame(populated, fresh);
+        AssertFresh(fresh);
+
+        // BoundPath is the only non-schema value retained: Save must replace the original file, and
+        // Load must not migrate any of the cleared legacy answers back into the v2 fields.
+        fresh.Save();
+        AssertFresh(SetupState.Load(json));
+
+        static void AssertFresh(SetupState state)
+        {
+            Assert.Equal(1, state.Version);
+            Assert.False(state.IsComplete);
+            Assert.Null(state.Flavor);
+            Assert.Null(state.Language);
+            Assert.Null(state.Steps);
+            Assert.Null(state.Tiers);
+            Assert.Null(state.ActiveTier);
+            Assert.Null(state.ExtraLangs);
+            Assert.Null(state.Dets);
+            Assert.Null(state.ActiveDet);
+            Assert.Null(state.Recs);
+            Assert.Null(state.ActiveRec);
+            Assert.Null(state.Langs);
+            Assert.Null(state.ActiveLang);
+            Assert.Null(state.LlmModels);
+            Assert.Null(state.ActiveLlm);
+        }
     }
 
     [Fact]

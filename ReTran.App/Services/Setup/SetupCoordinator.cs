@@ -439,17 +439,19 @@ public sealed class SetupCoordinator
     /// the CURRENT hardware), pauses at the first unanswered pre-pipeline question (det/rec models →
     /// languages → LLM), then runs the pipeline from the first not-done step. A completed
     /// state short-circuits straight to <see cref="SetupStep.Done"/> only while every selected artifact
-    /// remains present. With <paramref name="force"/> (the Settings repair path), every step marker is
-    /// cleared and persisted immediately, valid answers are preserved, only missing/invalid question
-    /// screens are asked again, and the pipeline re-verifies without re-downloading installed models.
+    /// remains present. With <paramref name="force"/> (the Settings rerun path), deletion repair finishes
+    /// first, then a fresh state is persisted before Checking so every question is asked again. Existing
+    /// settings/catalog values remain available for preselection, and the pipeline re-verifies without
+    /// re-downloading valid installed models. Non-force starts retain the ordinary resume behavior.
     /// Khởi động wizard: chạy lại check system (thuần và rẻ, flavor phải theo phần cứng HIỆN TẠI), dừng
     /// ở câu hỏi pre-pipeline đầu tiên chưa được trả lời (model det/rec → Ngôn ngữ → LLM), rồi
     /// chạy pipeline từ bước chưa done đầu tiên. State đã xong chỉ nhảy thẳng tới
     /// <see cref="SetupStep.Done"/> khi mọi artifact đã chọn còn đủ. Với <paramref name="force"/>
-    /// (đường sửa lỗi trong Settings), mọi marker bước bị xoá và ghi ngay, câu trả lởi hợp lệ được giữ,
-    /// chỉ màn thiếu/không hợp lệ được hỏi lại, pipeline xác minh lại và không tải lại model đã cài.
+    /// (đường chạy lại trong Settings), deletion repair hoàn tất trước, sau đó state mới được lưu trước
+    /// Checking để mọi câu hỏi đều xuất hiện lại. Giá trị settings/catalog hiện có vẫn dùng để preselect,
+    /// pipeline xác minh lại và không tải lại model đã cài hợp lệ. Lượt non-force giữ resume thông thường.
     /// </summary>
-    /// <param name="force">Bypasses the complete-state short-circuit and clears step markers while preserving valid answers for repair. Bỏ qua nhánh tắt hoàn tất và xoá marker bước nhưng giữ câu trả lởi hợp lệ để sửa.</param>
+    /// <param name="force">Starts a fresh persisted wizard after deletion repair instead of resuming previous answers. Bắt đầu wizard mới đã được lưu sau deletion repair thay vì resume câu trả lởi trước đó.</param>
     /// <param name="ct">Cancellation token; cancelling aborts the run (state is left where it was). Token hủy; hủy sẽ dừng lượt chạy (state giữ nguyên ở chỗ nó đang ở).</param>
     /// <remarks>Unexpected faults are logged and published as <see cref="SetupStep.Failed"/> before the run lock is released. Lỗi không mong đợi được ghi log và publish ở <see cref="SetupStep.Failed"/> trước khi nhả khóa lượt chạy.</remarks>
     /// <exception cref="OperationCanceledException">Thrown when the run is canceled; cancellation is not converted to a failure. Ném khi lượt chạy bị hủy; hủy không bị chuyển thành lỗi.</exception>
@@ -498,15 +500,16 @@ public sealed class SetupCoordinator
 
             if (force)
             {
-                // The repair rerun clears every step marker, not the answers: valid selections survive,
-                // while missing/invalid answers still pause at their own question screen. Persist immediately
-                // so a crash cannot revive the old complete state. Catalog/file probes skip valid artifacts;
-                // Syncing always runs its real frozen sync anyway (see RunSyncStepAsync).
-                // Lượt rerun sửa lỗi chỉ xoá marker bước, giữ mọi câu trả lởi hợp lệ; màn nào thiếu hoặc
-                // không hợp lệ vẫn dừng để hỏi. Lưu NGAY để crash không khôi phục trạng thái hoàn tất cũ.
-                // Probe catalog/file bỏ qua artifact còn hợp lệ; Syncing vẫn chạy frozen sync thật
-                // (xem RunSyncStepAsync).
-                _state = _state with { Steps = null, IsComplete = false };
+                // Replace every answer and progress marker, including legacy migration fields, and persist
+                // before Checking so a crash cannot revive the old completed state. Settings and artifacts
+                // are untouched: their existing values still drive preselection and installed-artifact reuse.
+                // Thay mọi câu trả lởi và marker tiến độ, kể cả field migration legacy, rồi lưu TRƯỚC
+                // Checking để crash không khôi phục trạng thái hoàn tất cũ. Không đụng settings/artifacts:
+                // giá trị hiện có vẫn phục vụ preselection và tái sử dụng artifact đã cài.
+                Error = null;
+                _downloads = [];
+                _emaBps.Clear();
+                _state = _state.CreateFreshForRerun();
                 _state.Save();
             }
 
@@ -1222,6 +1225,7 @@ public sealed class SetupCoordinator
 
     private async Task<bool> ResolveDeletionBeforeSetupAsync(CancellationToken ct)
     {
+        if (_deletionJournalUnreadable) return false;
         if (_deletionIntent is not { } intent) return true;
         if (intent.State == "DeletedConfirmed")
         {
@@ -2473,7 +2477,15 @@ public sealed class SetupCoordinator
 
     private bool TryBeginRun() => Interlocked.CompareExchange(ref _running, 1, 0) == 0;
 
-    private void EndRun() => Interlocked.Exchange(ref _running, 0);
+    private void EndRun()
+    {
+        Interlocked.Exchange(ref _running, 0);
+        // Always expose the idle terminal state, including fail-closed deletion returns that have no
+        // later step transition; Settings uses this notification to re-enable its rerun action.
+        // Luôn publish trạng thái cuối đã rảnh, kể cả return fail-closed của deletion không có chuyển
+        // bước tiếp theo; Settings dựa vào notification này để mở lại thao tác rerun.
+        Publish();
+    }
 
     private static string StepKey(SetupStep step) => step.ToString().ToLowerInvariant();
 

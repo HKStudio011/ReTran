@@ -92,6 +92,60 @@ Diff-based: only newly appearing text lines are sent to the translator. Results 
 - **JSON** for app settings (`settings.json` beside the DB): provider keys/endpoint, capture defaults, OBS config, core/python executable paths — small startup-read data stays out of the DB.
 - **Core's own state** (last-seen text set, session scratch) is JSON under `%LOCALAPPDATA%\ReTran\core\` — no database in Core.
 
+## Fresh setup workflow (Settings rerun)
+
+**Chạy lại setup** trong Settings là **fresh wizard**, không phải factory reset và không phải resume answers từ `SetupState` cũ. Mục tiêu là mở lại mọi màn hỏi trong khi giữ preselection và tái sử dụng artifacts hợp lệ cùng version.
+
+### Data ownership — không được nhầm lẫn
+
+- **`setup.json`** (`%LOCALAPPDATA%\ReTran\setup.json`): wizard progress, answers, `IsComplete`, `Version` và `BoundPath`. Answers gồm `Flavor`, `Dets`/`ActiveDet`, `Recs`/`ActiveRec`, `Langs`/`ActiveLang`, `LlmModels`/`ActiveLlm`. Legacy migration fields (`Language`, `Tiers`, `ActiveTier`, `ExtraLangs`) cũng phải bị reset để không tái tạo answers cũ.
+- **`settings.json`**: app configuration hiện tại và nguồn preselect. Fresh reset không trực tiếp ghi file này. Deletion repair/rollback chạy trước reset có thể reconcile settings theo lifecycle hiện có; sau đó wizard answers mới được ghi qua Applying.
+- **`model-deletion.json`**: deletion/rollback journal độc lập. Không xóa trong fresh setup. Chỉ deletion lifecycle hiện có được quyết định khi nào xóa nó sau khi settings đã được ghi và consistency check hoàn tất.
+- **Artifacts**: OCR venv (`ReTran.OCR/.venv`), selected OCR models (`ReTran.OCR/models/official_models/<name>`), GGUF (`llm/models/<name>.gguf`), llama.cpp runtime (`llm/runtime/<flavor>/<tag>/llama-server.exe`) và `runtimes/win-x64/uv.exe`. `.partial` không được coi là installed.
+
+`Langs = []` hoặc `LlmModels = []` nghĩa là đã hỏi nhưng không chọn; `null` nghĩa là chưa hỏi.
+
+### Thứ tự bắt buộc
+
+1. **Resolve deletion repair** bằng `ResolveDeletionBeforeSetupAsync()`. Nếu chưa xác nhận/không đọc được journal thì fail closed: không reset answers và không xóa rollback evidence. Repair/rollback thành công có thể reconcile `settings.json` trước fresh reset; đây là deletion lifecycle, không phải fresh reset ghi settings.
+2. Reset run-scoped UX: stale errors, downloads/EMA, checklist và flavor-switch state.
+3. Thay `SetupState` bằng `CreateFreshForRerun()` rồi **save ngay trước system check**. Factory chỉ giữ `BoundPath` và `Version = 1`; `Steps = null`, `IsComplete = false`, mọi answers/legacy/flavor fields = `null`.
+4. Publish `Checking` và chạy system check lại để tính flavor mới.
+5. Mở màn det/rec. Settings/catalog được phép preselect nhưng không được bỏ qua màn hỏi.
+6. Mở màn legacy languages, rồi LLM, vẫn cho preselect. User phải xác nhận từng màn để tạo answers mới.
+7. Chạy pipeline và validate artifacts: tái sử dụng artifacts hợp lệ cùng version, tải/sửa artifacts thiếu, hỏng hoặc `.partial`. Runtime llama.cpp hợp lệ nhưng outdated (`current != latest`) vẫn có thể update theo existing runtime lifecycle; đây không phải fresh reset. `Syncing` vẫn chạy frozen sync thật.
+8. Applying ghi settings từ answers mới, sau đó lưu markers và `IsComplete = true`. Lần mở app sau chỉ đi `Done` khi artifacts còn đủ.
+
+### Crash và failure invariants
+
+- Save fresh state trước system check để crash không phục hồi `IsComplete` hoặc answers trước reset.
+- Sau crash, chỉ resume answers **mới** đã xác nhận trong fresh run; không khôi phục answers trước reset.
+- Không được che lỗi deletion repair/state persistence bằng fresh reset.
+- Không reset `settings.json`, `model-deletion.json`, OCR models, GGUF, runtime, uv hoặc translation data khi làm fresh wizard.
+
+### Verification cho thay đổi setup
+
+Mọi thay đổi vùng này phải có regression cho: full legacy reset, mọi màn hỏi được mở, preselection không skip, deletion pending/unreadable, crash sau reset, reuse artifacts cùng version, repair artifacts thiếu/`.partial` và update runtime llama.cpp outdated. Chạy focused tests trong khi phát triển:
+
+```powershell
+dotnet build "ReTran.Tests/ReTran.Tests.csproj" --nologo -p:WindowsAppSdkBootstrapInitialize=false
+dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" -class "SetupStateTests" -class "SetupCoordinatorTests" -noAutoReporters -noLogo -noColor
+```
+
+Trước khi kết luận hoàn tất, chạy full suite với isolated TEMP/TMP và Release solution build:
+
+```powershell
+$testTemp = Join-Path $env:LOCALAPPDATA "Temp\opencode\retran-setup-tests"
+New-Item -ItemType Directory -Force $testTemp | Out-Null
+$env:TEMP = $testTemp
+$env:TMP = $testTemp
+dotnet build "ReTran.Tests/ReTran.Tests.csproj" --nologo -p:WindowsAppSdkBootstrapInitialize=false
+dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" -noAutoReporters -noLogo -noColor -longRunning 30
+dotnet build "ReTran Project.slnx" -c Release
+```
+
+Ghi rõ OCR environment skips; không tính skipped tests là pass, không cài package hoặc tạo OCR `.venv` chỉ để che skips.
+
 ## Performance Budget (hard requirement)
 
 The app runs **while the user is gaming and streaming** — every component must stay within budget:
@@ -533,52 +587,44 @@ Before completing a task, verify that:
 - Documentation describes current behavior, not planned future behavior.
 - Comments provide value beyond what is immediately obvious from the code.
 
-## Agent Infrastructure
-
-- **CodeGraph** (`codegraph_explore`): structural queries — call what, define where, blast radius
-
 ## Agent Tooling & Skill Usage
 
-Các công cụ/skill dưới đây đã được cài sẵn trong môi trường OpenCode. Chọn đúng công cụ cho loại công việc; không chạy chồng nhiều quy trình chính cho cùng một deliverable.
+Các công cụ/skill dưới đây đã được cài sẵn trong OpenCode. Chọn đúng vai trò của từng công cụ và không tạo các plan/task list cạnh tranh nhau cho cùng một deliverable.
 
-### Superpowers (OpenCode plugin)
+- **Superpowers (OpenCode plugin):** dùng cho brainstorming, làm rõ thiết kế, TDD, triển khai, delegation, review và verification. Dùng process skill trước khi hành động: `systematic-debugging` cho bug, `test-driven-development` khi triển khai/sửa behavior, `subagent-driven-development` cho thay đổi lớn gồm nhiều task, và `verification-before-completion` trước khi tuyên bố hoàn tất. Đọc và làm theo skill hiện hành thay vì dựa vào trí nhớ.
+- **SpecKit (OpenCode commands):** quản lý spec, technical plan, tasks và acceptance criteria; đây là nguồn sự thật của dự án cho những artifact đó. Dùng các command theo nhu cầu: `constitution → specify → clarify → plan → tasks → analyze → implement → converge`.
+- **CodeGraph (đã cài sẵn):** khảo sát structure, symbol, source theo ngữ cảnh, call path và blast radius. Khi repo có `.codegraph/`, dùng `codegraph_explore` trước grep/read. Nếu không có index, dùng công cụ tìm kiếm thông thường và không tự `codegraph init` khi user chưa yêu cầu. Có thể dùng shell `codegraph explore "<symbol hoặc câu hỏi>"` khi không gọi được MCP tool.
+- **OCR delegate (đã cài sẵn):** tạo review spec và phân phạm vi review cho host agent; không thay thế judgment của host và không gắn nhãn review thủ công tự do là OCR delegate.
+- **`security-audit` (đã cài sẵn skill):** dùng cho security review, vulnerability research, audit hoặc penetration test rõ ràng; không dùng thay cho debugging thông thường. Chỉ chạy full workflow khi user yêu cầu audit/pen-test/full review hoặc report artifact; không tự mở rộng phạm vi hoặc cài công cụ.
+- **`frontend-design` (đã cài sẵn skill):** dùng khi tạo UI mới hoặc thay đổi đáng kể visual direction — typography, spacing, color, component identity và tính nhất quán. Dùng sau process skill phù hợp; không biến UI thành template mới nếu task chỉ sửa behavior hoặc giữ style hiện có.
+- **Visual Companion (Superpowers `brainstorming`):** dùng khi mockup, diagram, side-by-side designs hoặc prototype giúp user quyết định nhanh hơn text. Requirements, scope và tradeoffs vẫn chốt bằng text; không bắt buộc cho mọi UI task và không đề xuất lại sau khi user từ chối.
 
-- Dùng process skill trước khi hành động: `brainstorming` cho tính năng/thiết kế mới, `systematic-debugging` cho bug, `test-driven-development` khi triển khai/sửa behavior, `writing-plans` cho implementation plan nhiều bước và `verification-before-completion` trước khi tuyên bố hoàn tất.
-- Với thay đổi lớn gồm nhiều task, dùng `subagent-driven-development`: mỗi task có implementer và reviewer riêng, cuối cùng có whole-branch review.
-- Đọc và làm theo skill hiện hành thay vì dựa vào trí nhớ. Nếu user chọn một workflow cụ thể, ưu tiên workflow đó; các skill khác chỉ bổ trợ khi không tạo trùng lặp.
+## Agent Workflow
 
-### SpecKit (OpenCode commands)
+Sử dụng **SpecKit** và **Superpowers** như một quy trình duy nhất:
 
-- Dùng SpecKit khi cần quy trình spec-driven từ đầu: `constitution → specify → clarify → plan → tasks → analyze → implement`.
-- Không chạy song song một SpecKit plan và một Superpowers implementation plan cho cùng deliverable. Nếu một plan đã được duyệt, giữ plan đó và chỉ dùng công cụ còn lại cho phần bổ trợ phù hợp (ví dụ review hoặc phân tích độc lập).
+- **SpecKit** quản lý spec, technical plan, tasks và acceptance criteria, đồng thời là nguồn sự thật của dự án cho các artifact đó.
+- **Superpowers** phụ trách brainstorming, thiết kế, TDD, triển khai, delegation, review và verification dựa trên artifact của SpecKit.
+- **Không tạo plan hoặc task list trùng lặp.** Nếu phạm vi thay đổi, cập nhật SpecKit trước khi tiếp tục. Một plan đã được duyệt trong SpecKit không được sao chép thành một Superpowers implementation plan cạnh tranh.
 
-### CodeGraph (đã cài sẵn)
+Quy trình mặc định:
 
-- Khi repo có `.codegraph/`, dùng `codegraph_explore` trước grep/read để tìm symbol, đọc source theo ngữ cảnh, truy call path và đánh giá blast radius trước khi sửa.
-- Nếu không có index, bỏ qua CodeGraph và dùng công cụ tìm kiếm thông thường; không tự `codegraph init` khi user chưa yêu cầu.
-- Có thể dùng shell `codegraph explore "<symbol hoặc câu hỏi>"` khi không gọi được MCP tool.
+1. **CodeGraph khảo sát:** đọc symbol/source, call path và blast radius trước khi quyết định phạm vi.
+2. **Superpowers brainstorming:** làm rõ intent, requirements, approaches, tradeoffs và design cần chốt với user.
+3. **SpecKit lập spec/plan/tasks:** chuẩn hóa requirements, technical plan, tasks và acceptance criteria làm nguồn sự thật duy nhất.
+4. **Superpowers triển khai:** TDD, implementation, delegation và review theo đúng artifact của SpecKit.
+5. **Test/review:** chạy verification thực tế, dùng các công cụ bổ trợ khi nhiệm vụ yêu cầu và xử lý hết Critical/Important findings.
+6. **SpecKit convergence:** sau implementation, dùng `/speckit.converge` để đối chiếu current code với `spec.md`, `plan.md`, `tasks.md` và acceptance criteria, xử lý phần lệch hoặc cập nhật spec trước khi kết luận. `/speckit.analyze` là bước phân tích consistency giữa artifacts trước implementation, không thay thế post-implementation convergence.
 
-### OpenCodeReview / OCR delegate (đã cài sẵn)
+Sử dụng **CodeGraph**, **OCR delegate**, **`security-audit`**, **`frontend-design`** và **Visual Companion** khi nhiệm vụ yêu cầu, đặc biệt trong giai đoạn lập kế hoạch và review.
 
-- Khi user yêu cầu **OCR delegate**, dùng đúng chuỗi host-agent delegation, không cần LLM endpoint:
+Chỉ đánh dấu hoàn thành khi implementation đáp ứng spec, acceptance criteria và đã được kiểm thử hoặc xác minh bằng evidence thực tế.
+
+### OCR delegate khi cần scoped review
+
+- Dùng đúng chuỗi host-agent delegation, không cần LLM endpoint:
   1. `ocr delegate preview --from <base-ref> --to <target-ref> --background-file <requirements.md> --format json` để lấy metadata/phạm vi.
   2. `ocr delegate rule --from <base-ref> --to <target-ref> --background-file <requirements.md> --format json <paths...>` để lấy review spec theo nhóm nội dung.
   3. Host agent (session chính hoặc subagent được dispatch) đọc rule JSON và review theo spec đó; không phải review tự do.
 - Chỉ dùng `ocr_review` hoặc `ocr scan` khi workflow cần LLM trực tiếp. Dùng `ocr_health` để kiểm tra cấu hình và `preview=true` để xem phạm vi trước khi review commit/range.
 - Nếu thiếu endpoint, báo đúng blocker cho các workflow cần LLM; không cấu hình credential khi chưa được phép và không tuyên bố OCR đã chạy thành công.
-- Review thủ công không theo `ocr delegate rule` không được gắn nhãn là OCR delegate.
-
-### `security-audit` skill
-
-- Dùng cho security review, vulnerability research, audit hoặc penetration test rõ ràng; không dùng thay cho debugging thông thường.
-- Chỉ chạy full security-audit workflow khi user yêu cầu audit/pen-test/full review hoặc yêu cầu report artifact. Không tự mở rộng sang quét hệ thống hoặc cài công cụ.
-
-### `frontend-design` skill
-
-- Dùng khi tạo UI mới hoặc thay đổi đáng kể visual direction: typography, spacing, color, component identity và tính nhất quán của giao diện.
-- Dùng sau process skill phù hợp (brainstorming/debugging/plan). Không biến giao diện thành template mới nếu task chỉ sửa behavior hoặc giữ style hiện có.
-
-### Visual Companion (Superpowers `brainstorming`)
-
-- Dùng khi mockup/diagram giúp user quyết định nhanh hơn text: layout, flow, side-by-side designs hoặc prototype.
-- Đề xuất đúng lúc cần trực quan, không bắt buộc cho mọi UI task. Requirements, scope và tradeoffs vẫn chốt bằng text; user từ chối thì tiếp tục bằng text sketch và không đề xuất lại trừ khi user chủ động nêu.

@@ -1672,14 +1672,17 @@ public class SetupCoordinatorTests : IDisposable
     }
 
     [Fact]
-    public async Task Rerun_ForceReset_PreservesAnswersAndRepairsPipeline()
+    public async Task Rerun_ForceReset_AsksEveryQuestionAndRepairsPipeline()
     {
-        // Máy đã hoàn tất v2: rerun xoá mọi marker nhưng giữ câu trả lởi hợp lệ, không hỏi lại ba màn;
-        // pipeline chạy lại và model đã cài thật không bị tải lại vô ích.
+        // A completed rerun is a fresh wizard, not an artifact-only repair: every old answer and legacy
+        // migration field disappears before Checking, and no pipeline work starts before all answers.
         WriteSetupJson("""
             {
               "flavor": "gpu",
               "language": "vi",
+              "tiers": ["small"],
+              "activeTier": "small",
+              "extraLangs": [],
               "dets": ["PP-OCRv6_small_det"],
               "activeDet": "PP-OCRv6_small_det",
               "recs": ["PP-OCRv6_small_rec"],
@@ -1701,14 +1704,54 @@ public class SetupCoordinatorTests : IDisposable
               }
             }
             """);
+        _settings.Save(AppSettings.Default with
+        {
+            ApiKey = "fixture-key",
+            OcrDet = FakeCoreBridge.DetModel,
+            OcrRec = FakeCoreBridge.RecModel,
+        });
+        string settingsBefore = File.ReadAllText(_settingsJson);
         _bridge.Installed.Add(FakeCoreBridge.DetModel);
         _bridge.Installed.Add(FakeCoreBridge.RecModel);
-        _uvFake.Installed = OcrFlavor.Gpu; // wheel đúng đang cài — rerun vẫn phải chạy sync thật
+        _uvFake.Installed = OcrFlavor.Gpu;
         var coordinator = NewCoordinator();
 
         await coordinator.StartAsync(force: true, ct: TestContext.Current.CancellationToken);
 
-        // Câu trả lởi được giữ nguyên và pipeline repair chạy thẳng tới Done.
+        Assert.Equal(SetupStep.ChoosingOcrModels, coordinator.Step);
+        SetupState fresh = ReadSetupJson();
+        Assert.False(fresh.IsComplete);
+        Assert.Null(fresh.Language);
+        Assert.Null(fresh.Tiers);
+        Assert.Null(fresh.ActiveTier);
+        Assert.Null(fresh.ExtraLangs);
+        Assert.Null(fresh.Dets);
+        Assert.Null(fresh.ActiveDet);
+        Assert.Null(fresh.Recs);
+        Assert.Null(fresh.ActiveRec);
+        Assert.Null(fresh.Langs);
+        Assert.Null(fresh.ActiveLang);
+        Assert.Null(fresh.LlmModels);
+        Assert.Null(fresh.ActiveLlm);
+        Assert.Equal("done", fresh.Steps!["checking"]);
+        Assert.Single(fresh.Steps);
+        Assert.Equal(settingsBefore, File.ReadAllText(_settingsJson));
+        Assert.Empty(_uvFake.SyncCalls);
+        Assert.Empty(_bridge.Calls);
+
+        await coordinator.ContinueWithOcrModelsAsync([FakeCoreBridge.DetModel], FakeCoreBridge.DetModel,
+            [FakeCoreBridge.RecModel], FakeCoreBridge.RecModel, TestContext.Current.CancellationToken);
+        Assert.Equal(SetupStep.ChoosingLanguages, coordinator.Step);
+        Assert.Empty(_uvFake.SyncCalls);
+        Assert.Empty(_bridge.Calls);
+
+        await coordinator.ContinueWithLanguagesAsync([], null, TestContext.Current.CancellationToken);
+        Assert.Equal(SetupStep.ChoosingLlmModels, coordinator.Step);
+        Assert.Empty(_uvFake.SyncCalls);
+        Assert.Empty(_bridge.Calls);
+
+        await coordinator.ContinueWithLlmModelsAsync([], null, TestContext.Current.CancellationToken);
+
         Assert.Equal(SetupStep.Done, coordinator.Step);
         SetupState repaired = ReadSetupJson();
         Assert.Equal([FakeCoreBridge.DetModel], repaired.Dets);
@@ -1716,17 +1759,132 @@ public class SetupCoordinatorTests : IDisposable
         Assert.Empty(repaired.Langs!);
         Assert.Empty(repaired.LlmModels!);
         Assert.True(repaired.IsComplete);
-        // Các marker pipeline đều được tạo lại sau khi bước tương ứng thành công.
         Assert.Equal("done", repaired.Steps!["checking"]);
         Assert.Equal("done", repaired.Steps["syncing"]);
         Assert.Equal("done", repaired.Steps["downloadingmodels"]);
-
-        // Pipeline chạy LẠI (marker đã xoá): sidecar được ping/verify lại...
         Assert.Contains(_bridge.Calls, c => c.Method == "sidecar.ping");
-        // ...uv sync chạy THẬT (không đường nhanh cùng-flavor — BA 17-11: rerun phải chạy đủ bước)...
         Assert.Single(_uvFake.SyncCalls);
-        // ...nhưng model ĐÃ CÀI THẬT thì không tải lại.
-        Assert.DoesNotContain(_bridge.Calls, c => c.Method == "ocr.models.download");
+        Assert.Empty(_bridge.Downloaded); // installed OCR artifacts are reused, never downloaded again
+        Assert.Equal("fixture-key", _settings.Load().ApiKey);
+        Assert.Empty(_bridge.DeleteCalls);
+    }
+
+    [Fact]
+    public async Task Rerun_CrashAfterFreshStart_DoesNotRestoreOldAnswers()
+    {
+        WriteCompleteSetup(llmModels: [FakeCoreBridge.LlmCatalogNames[0]],
+            activeLlm: FakeCoreBridge.LlmCatalogNames[0]);
+        SetupState populated = ReadSetupJson() with
+        {
+            Language = "ko",
+            Tiers = ["small"],
+            ActiveTier = "small",
+            ExtraLangs = ["ru"],
+        };
+        populated.Save();
+        var coordinator = NewCoordinator(
+            isHostReachable: _ => throw new OperationCanceledException("injected crash during Checking"));
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            coordinator.StartAsync(force: true, ct: TestContext.Current.CancellationToken));
+
+        // The fresh state was durable before Checking began; neither legacy migration nor the old
+        // completion flag may resurrect any pre-rerun answer after a restart.
+        SetupState afterCrash = ReadSetupJson();
+        Assert.False(afterCrash.IsComplete);
+        Assert.Null(afterCrash.Flavor);
+        Assert.Null(afterCrash.Language);
+        Assert.Null(afterCrash.Steps);
+        Assert.Null(afterCrash.Tiers);
+        Assert.Null(afterCrash.ActiveTier);
+        Assert.Null(afterCrash.ExtraLangs);
+        Assert.Null(afterCrash.Dets);
+        Assert.Null(afterCrash.ActiveDet);
+        Assert.Null(afterCrash.Recs);
+        Assert.Null(afterCrash.ActiveRec);
+        Assert.Null(afterCrash.Langs);
+        Assert.Null(afterCrash.ActiveLang);
+        Assert.Null(afterCrash.LlmModels);
+        Assert.Null(afterCrash.ActiveLlm);
+        Assert.Equal(1, afterCrash.Version);
+
+        var restarted = NewCoordinator();
+        await restarted.StartAsync(ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.ChoosingOcrModels, restarted.Step);
+        Assert.Null(ReadSetupJson().Dets);
+        Assert.Null(ReadSetupJson().LlmModels);
+        Assert.Empty(_uvFake.SyncCalls);
+        Assert.Empty(_bridge.Calls);
+    }
+
+    [Fact]
+    public async Task Rerun_UnconfirmedDeletion_DoesNotResetStateOrJournal()
+    {
+        string deleted = FakeCoreBridge.LlmCatalogNames[1];
+        WriteCompleteSetup(llmModels: [deleted], activeLlm: deleted);
+        var coordinator = NewCoordinator();
+        coordinator.BeginModelDeletion(
+            deleted, [FakeCoreBridge.DetModel, FakeCoreBridge.RecModel],
+            [FakeCoreBridge.DetModel, FakeCoreBridge.RecModel]);
+        string setupBefore = File.ReadAllText(_setupJson);
+        string journalBefore = File.ReadAllText(_deletionJson);
+        _bridge.LlmListError = new IOException("catalog unavailable; deletion remains unconfirmed");
+
+        await coordinator.StartAsync(force: true, ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.Failed, coordinator.Step);
+        Assert.Equal(setupBefore, File.ReadAllText(_setupJson));
+        Assert.Equal(journalBefore, File.ReadAllText(_deletionJson));
+        Assert.Contains("rollback", journalBefore, StringComparison.OrdinalIgnoreCase);
+        SetupState preserved = ReadSetupJson();
+        Assert.True(preserved.IsComplete);
+        Assert.Equal([FakeCoreBridge.DetModel], preserved.Dets);
+        Assert.Equal(deleted, preserved.ActiveLlm);
+        Assert.Empty(_uvFake.SyncCalls);
+        Assert.Empty(_bridge.Downloaded);
+        Assert.Empty(_bridge.LlmDownloaded);
+    }
+
+    [Fact]
+    public async Task Rerun_UnreadableDeletion_DoesNotResetStateOrJournal()
+    {
+        WriteCompleteSetup();
+        File.WriteAllText(_deletionJson, "not valid deletion journal json");
+        string setupBefore = File.ReadAllText(_setupJson);
+        string journalBefore = File.ReadAllText(_deletionJson);
+        var coordinator = NewCoordinator();
+        Assert.Equal(SetupStep.Failed, coordinator.Step);
+        int failedIdleNotifications = 0;
+        SetupStep? publishedStep = null;
+        SetupMessage? publishedError = null;
+        bool? publishedRunning = null;
+        coordinator.Changed += () =>
+        {
+            if (coordinator.Step != SetupStep.Failed || coordinator.IsRunning) return;
+            failedIdleNotifications++;
+            publishedStep = coordinator.Step;
+            publishedError = coordinator.Error;
+            publishedRunning = coordinator.IsRunning;
+        };
+
+        await coordinator.StartAsync(force: true, ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.Failed, coordinator.Step);
+        Assert.Equal("settings.status.saveFailed", coordinator.Error?.Key);
+        Assert.True(failedIdleNotifications > 0,
+            "The existing fail-closed error must be published after EndRun makes IsRunning false.");
+        Assert.Equal(SetupStep.Failed, publishedStep);
+        Assert.Equal(coordinator.Error, publishedError);
+        Assert.Equal(false, publishedRunning);
+        Assert.False(coordinator.IsRunning);
+        Assert.Equal(setupBefore, File.ReadAllText(_setupJson));
+        Assert.Equal(journalBefore, File.ReadAllText(_deletionJson));
+        Assert.True(ReadSetupJson().IsComplete);
+        Assert.Empty(_uvFake.SyncCalls);
+        Assert.Empty(_bridge.Calls);
+        Assert.Empty(_bridge.Downloaded);
+        Assert.Empty(_bridge.LlmDownloaded);
     }
 
     [Fact]
@@ -1919,7 +2077,7 @@ public class SetupCoordinatorTests : IDisposable
     // ── IsRunning: cửa sổ race của "chạy lại setup" (máy đã xong, rerun force) ────────────────────
 
     [Fact]
-    public async Task ForcedRerun_IsRunningTrueDuringCheckingWindow_FalseAfterDone()
+    public async Task ForcedRerun_IsRunningTrueDuringCheckingWindow_FalseAfterQuestionPause()
     {
         // Production sequence: setup completes IN-SESSION (Step = Done), then the user clicks "Chạy
         // lại setup" on the same long-lived coordinator. During the forced re-run's synchronous
@@ -1982,13 +2140,13 @@ public class SetupCoordinatorTests : IDisposable
         release.SetResult();
         await startTask.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
 
-        // The run finished: force clears markers but preserves valid answers, so repair reaches Done
-        // without asking the three screens again and IsRunning returns to false.
-        // Lượt chạy kết thúc: force xoá marker nhưng giữ câu trả lởi hợp lệ, nên repair tới Done mà
-        // không hỏi lại ba màn và IsRunning về false.
-        Assert.Equal(SetupStep.Done, coordinator.Step);
-        Assert.True(coordinator.IsComplete);
+        // The checking operation has finished, but the fresh wizard is now waiting for its first answer.
+        // IsRunning must be false while paused, and the old completion cannot reopen the pipeline gate.
+        Assert.Equal(SetupStep.ChoosingOcrModels, coordinator.Step);
+        Assert.False(coordinator.IsComplete);
         Assert.False(coordinator.IsRunning);
+        Assert.Null(ReadSetupJson().Dets);
+        Assert.Single(_uvFake.SyncCalls); // phase 1 only; the fresh rerun has not entered the pipeline
     }
 
     [Fact]
@@ -2091,7 +2249,7 @@ public class SetupCoordinatorTests : IDisposable
     // ── Task 2: rerun/artifact integrity, Applying và deletion ─────────────────────────────────────
 
     [Fact]
-    public async Task ForceRerun_PreservesAnswersAndRepairsOnlyMissingArtifacts()
+    public async Task ForceRerun_ReanswersAndRepairsOnlyMissingArtifacts()
     {
         const string mediumDet = "PP-OCRv6_medium_det";
         const string otherLlm = "Hy-MT2-7B-Q5_K_M";
@@ -2100,6 +2258,14 @@ public class SetupCoordinatorTests : IDisposable
             activeDet: FakeCoreBridge.DetModel,
             llmModels: [FakeCoreBridge.LlmCatalogNames[0], otherLlm],
             activeLlm: FakeCoreBridge.LlmCatalogNames[0]);
+        _settings.Save(AppSettings.Default with
+        {
+            ApiKey = "fixture-key",
+            OcrDet = FakeCoreBridge.DetModel,
+            OcrRec = FakeCoreBridge.RecModel,
+            LlmActiveModel = FakeCoreBridge.LlmCatalogNames[0],
+        });
+        string settingsBefore = File.ReadAllText(_settingsJson);
         _bridge.Installed.Add(FakeCoreBridge.DetModel);
         _bridge.Installed.Add(FakeCoreBridge.RecModel);
         _bridge.LlmInstalled.Add(FakeCoreBridge.LlmCatalogNames[0]);
@@ -2110,6 +2276,31 @@ public class SetupCoordinatorTests : IDisposable
             modelDirExists: path => !HasModelDir(path, mediumDet));
 
         await coordinator.StartAsync(force: true, TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.ChoosingOcrModels, coordinator.Step);
+        SetupState fresh = ReadSetupJson();
+        Assert.Null(fresh.Dets);
+        Assert.Null(fresh.Recs);
+        Assert.Null(fresh.Langs);
+        Assert.Null(fresh.LlmModels);
+        Assert.Equal(settingsBefore, File.ReadAllText(_settingsJson));
+        Assert.Empty(_bridge.Downloaded);
+        Assert.Empty(_bridge.LlmDownloaded);
+        Assert.Empty(_uvFake.SyncCalls);
+
+        await coordinator.ContinueWithOcrModelsAsync(
+            [FakeCoreBridge.DetModel, mediumDet], FakeCoreBridge.DetModel,
+            [FakeCoreBridge.RecModel], FakeCoreBridge.RecModel, TestContext.Current.CancellationToken);
+        Assert.Equal(SetupStep.ChoosingLanguages, coordinator.Step);
+        Assert.Empty(_bridge.Downloaded);
+
+        await coordinator.ContinueWithLanguagesAsync([], null, TestContext.Current.CancellationToken);
+        Assert.Equal(SetupStep.ChoosingLlmModels, coordinator.Step);
+        Assert.Empty(_bridge.LlmDownloaded);
+
+        await coordinator.ContinueWithLlmModelsAsync(
+            [FakeCoreBridge.LlmCatalogNames[0], otherLlm], FakeCoreBridge.LlmCatalogNames[0],
+            TestContext.Current.CancellationToken);
 
         Assert.Equal(SetupStep.Done, coordinator.Step);
         SetupState state = ReadSetupJson();
@@ -2122,6 +2313,8 @@ public class SetupCoordinatorTests : IDisposable
         Assert.Equal([mediumDet], _bridge.Downloaded);
         Assert.Equal([otherLlm], _bridge.LlmDownloaded);
         Assert.Empty(_bridge.LlmRuntimeDownloads);
+        Assert.Equal("fixture-key", _settings.Load().ApiKey);
+        Assert.Empty(_bridge.DeleteCalls);
     }
 
     [Fact]
@@ -2664,12 +2857,12 @@ public class SetupCoordinatorTests : IDisposable
         var logger = new RecordingLogger<SetupCoordinator>();
         var coordinator = NewCoordinator(logger: logger);
         SetupMessage? publishedError = null;
-        bool? runningAtFailurePublish = null;
+        var runningAtFailurePublishes = new List<bool>();
         coordinator.Changed += () =>
         {
             if (coordinator.Step != SetupStep.Failed) return;
             publishedError = coordinator.Error;
-            runningAtFailurePublish = coordinator.IsRunning;
+            runningAtFailurePublishes.Add(coordinator.IsRunning);
         };
 
         await coordinator.StartAsync(ct: TestContext.Current.CancellationToken);
@@ -2678,7 +2871,7 @@ public class SetupCoordinatorTests : IDisposable
         Assert.Equal("setup.fail.unexpected", coordinator.Error?.Key);
         Assert.NotEqual("setup.fail.unexpected", Text(coordinator.Error));
         Assert.NotNull(publishedError);
-        Assert.Equal(true, runningAtFailurePublish); // Failed is observable before EndRun releases the button.
+        Assert.Equal([true, false], runningAtFailurePublishes); // failure first, then the idle completion notification
         Assert.False(coordinator.IsRunning);
         Assert.Contains(logger.Entries, entry => entry.Level == LogLevel.Error && entry.Exception is not null);
     }
@@ -2696,10 +2889,13 @@ public class SetupCoordinatorTests : IDisposable
         }
         var coordinator = NewCoordinator(stateFactory: StateFactory);
         Assert.Equal(SetupStep.Done, coordinator.Step);
+        string setupBefore = File.ReadAllText(_setupJson);
 
         await coordinator.StartAsync(force: true, TestContext.Current.CancellationToken);
         Assert.Equal(SetupStep.Failed, coordinator.Step);
+        Assert.Equal(setupBefore, File.ReadAllText(_setupJson)); // no fresh reset when loading the old state failed
 
+        // Retry keeps ordinary resume semantics; this is not a second forced reset.
         await coordinator.RetryAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal(SetupStep.Done, coordinator.Step);
@@ -2720,6 +2916,17 @@ public class SetupCoordinatorTests : IDisposable
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
 
         await coordinator.StartAsync(force: true, deadline.Token);
+        Assert.Equal(SetupStep.ChoosingOcrModels, coordinator.Step);
+        Assert.Null(ReadSetupJson().Dets);
+        Assert.False(File.Exists(_settingsJson)); // reset and question screens do not rewrite app settings
+        Assert.Empty(_uvFake.SyncCalls);
+
+        await coordinator.ContinueWithOcrModelsAsync([FakeCoreBridge.DetModel], FakeCoreBridge.DetModel,
+            [FakeCoreBridge.RecModel], FakeCoreBridge.RecModel, deadline.Token);
+        Assert.Equal(SetupStep.ChoosingLanguages, coordinator.Step);
+        await coordinator.ContinueWithLanguagesAsync([], null, deadline.Token);
+        Assert.Equal(SetupStep.ChoosingLlmModels, coordinator.Step);
+        await coordinator.ContinueWithLlmModelsAsync([], null, deadline.Token);
 
         Assert.False(deadline.IsCancellationRequested); // no poll-interval or 60-minute wait after the failure
         Assert.Equal(SetupStep.Failed, coordinator.Step);
@@ -2728,6 +2935,58 @@ public class SetupCoordinatorTests : IDisposable
             _bridge.Downloaded.Count(name => name == FakeCoreBridge.DetModel));
         Assert.Equal(1, _bridge.Downloaded.Count(name => name == FakeCoreBridge.RecModel));
         Assert.False(coordinator.IsRunning);
+    }
+
+    [Fact]
+    public async Task ForceRerun_AfterFailedDownload_ClearsStaleErrorDownloadsAndEma()
+    {
+        WriteCompleteSetup();
+        SetupState incomplete = ReadSetupJson() with { IsComplete = false };
+        incomplete.Save();
+        _bridge.OcrDownloadErrors[FakeCoreBridge.DetModel] = "first download run failed";
+        _bridge.OcrDownloadProgress[FakeCoreBridge.DetModel] = (50, 100, 100d);
+        var coordinator = NewCoordinator();
+        var previousSpeeds = new List<double?>();
+        coordinator.Changed += () =>
+        {
+            if (coordinator.Step != SetupStep.DownloadingModels) return;
+            previousSpeeds.AddRange(coordinator.Downloads.Select(download => download.BytesPerSec));
+        };
+
+        await coordinator.StartAsync(ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.Failed, coordinator.Step);
+        Assert.Equal("setup.fail.models", coordinator.Error?.Key);
+        Assert.Contains(100d, previousSpeeds); // the failed run really populated the EMA
+        Assert.Empty(coordinator.Downloads);
+
+        _bridge.OcrDownloadErrors.Remove(FakeCoreBridge.DetModel);
+        _bridge.OcrDownloadProgress[FakeCoreBridge.DetModel] = (75, 100, 200d);
+        await coordinator.StartAsync(force: true, ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.ChoosingOcrModels, coordinator.Step);
+        Assert.Null(coordinator.Error);
+        Assert.Empty(coordinator.Downloads);
+        var freshSnapshots = new List<SetupDownloadInfo>();
+        coordinator.Changed += () =>
+        {
+            if (coordinator.Step == SetupStep.DownloadingModels)
+                freshSnapshots.AddRange(coordinator.Downloads);
+        };
+
+        await coordinator.ContinueWithOcrModelsAsync([FakeCoreBridge.DetModel], FakeCoreBridge.DetModel,
+            [FakeCoreBridge.RecModel], FakeCoreBridge.RecModel, TestContext.Current.CancellationToken);
+        Assert.Equal(SetupStep.ChoosingLanguages, coordinator.Step);
+        await coordinator.ContinueWithLanguagesAsync([], null, TestContext.Current.CancellationToken);
+        Assert.Equal(SetupStep.ChoosingLlmModels, coordinator.Step);
+        await coordinator.ContinueWithLlmModelsAsync([], null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.Done, coordinator.Step);
+        SetupDownloadInfo fresh = Assert.Single(freshSnapshots);
+        Assert.Equal(FakeCoreBridge.DetModel, fresh.Name);
+        // A stale EMA would smooth 200 with the failed run's 100 and publish 130 instead.
+        Assert.Equal(200d, fresh.BytesPerSec);
+        Assert.Empty(coordinator.Downloads);
     }
 
     private sealed class RecordingLogger<T> : ILogger<T>
@@ -2831,6 +3090,10 @@ public class SetupCoordinatorTests : IDisposable
 
         /// <summary>Failed idle OCR downloads exposed by the catalog. Các lượt tải OCR đã dừng và báo lỗi trong catalog.</summary>
         public Dictionary<string, string> OcrDownloadErrors { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Optional progress retained on OCR catalog entries. Tiến độ tùy chọn còn giữ trên các mục catalog OCR.</summary>
+        public Dictionary<string, (long ReceivedBytes, long TotalBytes, double? BytesPerSec)> OcrDownloadProgress { get; } =
+            new(StringComparer.Ordinal);
 
         /// <summary>OCR pairs accepted via ocr.models.set, in order. Cặp OCR nhận qua ocr.models.set, theo thứ tự.</summary>
         public List<(string Det, string Rec)> OcrSetCalls { get; } = [];
@@ -3126,6 +3389,8 @@ public class SetupCoordinatorTests : IDisposable
             var catalog = new JsonArray();
             foreach (string name in CatalogNames)
             {
+                bool hasProgress = OcrDownloadProgress.TryGetValue(
+                    name, out (long ReceivedBytes, long TotalBytes, double? BytesPerSec) progress);
                 catalog.Add(new JsonObject
                 {
                     ["name"] = name,
@@ -3133,6 +3398,14 @@ public class SetupCoordinatorTests : IDisposable
                     ["installed"] = Installed.Contains(name),
                     ["downloading"] = false,
                     ["downloadError"] = OcrDownloadErrors.TryGetValue(name, out string? error) ? error : null,
+                    ["progress"] = hasProgress
+                        ? new JsonObject
+                        {
+                            ["receivedBytes"] = progress.ReceivedBytes,
+                            ["totalBytes"] = progress.TotalBytes,
+                            ["bytesPerSec"] = progress.BytesPerSec,
+                        }
+                        : null,
                 });
             }
 
