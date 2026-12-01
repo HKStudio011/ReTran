@@ -22,7 +22,7 @@ description: "Task list for OBS overlay parity"
 
 **Purpose**: Thêm các field optional dùng chung mà không thay đổi behavior hiện có.
 
-- [ ] T002 Viết failing default/round-trip tests cho `AppSettings.OverlayCornerTicks`, `OverlayFrame.CornerTicks` và `AnnotSnapshot.CornerTicks` theo `data-model.md` trong `ReTran.Tests/AppSettingsServiceTests.cs`, `ReTran.Tests/OverlayStateTests.cs` và `ReTran.Tests/AnnotationSnapshotTests.cs`; chạy từng test để ghi RED.
+- [x] T002 Viết failing default/round-trip tests cho `AppSettings.OverlayCornerTicks`, `OverlayFrame.CornerTicks` và `AnnotSnapshot.CornerTicks` theo `data-model.md` trong `ReTran.Tests/AppSettingsServiceTests.cs`, `ReTran.Tests/OverlayStateTests.cs` và `ReTran.Tests/AnnotationSnapshotTests.cs`; chạy từng test để ghi RED.
 - [ ] T003 Implement các optional field ở cuối record với default `true` trong `ReTran.App/Services/AppSettingsService.cs`, `ReTran.App/Core/OverlayState.cs` và `ReTran.Core/Serve/AnnotationSnapshot.cs`, theo `data-model.md` cho `AppSettings.OverlayCornerTicks`, `OverlayFrame.CornerTicks` và `AnnotSnapshot.CornerTicks`; giữ positional compatibility và chạy lại tests đến GREEN.
 
 **Checkpoint**: Các model có field mới nhưng toàn bộ behavior/render vẫn như baseline.
