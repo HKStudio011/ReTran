@@ -18,6 +18,25 @@ public class OverlayStateTests
     }
 
     [Fact]
+    public void OverlayFrame_OldPositionalCall_DefaultsCornerTicksTrue()
+    {
+        var frame = new OverlayFrame(640, 360, DateTime.UnixEpoch, []);
+
+        Assert.True(frame.CornerTicks);
+    }
+
+    [Fact]
+    public void Publish_FrameWithCornerTicksFalse_PreservesFlag()
+    {
+        var state = new OverlayState();
+        var frame = new OverlayFrame(640, 360, DateTime.UnixEpoch, [], CornerTicks: false);
+
+        state.Publish(frame);
+
+        Assert.False(state.Latest!.CornerTicks);
+    }
+
+    [Fact]
     public void Clear_ResetsLatest_AndRaisesOnce()
     {
         var state = new OverlayState();

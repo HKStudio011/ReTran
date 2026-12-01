@@ -1,3 +1,4 @@
+using System.Text.Json;
 using ReTran_App.Services;
 
 public class AppSettingsServiceTests : IDisposable
@@ -39,6 +40,15 @@ public class AppSettingsServiceTests : IDisposable
     }
 
     [Fact]
+    public void OverlayCornerTicks_DefaultAndOldPositionalCall_DefaultTrue()
+    {
+        var positional = new AppSettings("deepl", "en", "ja", "secret-key");
+
+        Assert.True(AppSettings.Default.OverlayCornerTicks);
+        Assert.True(positional.OverlayCornerTicks);
+    }
+
+    [Fact]
     public void SaveThenLoad_Roundtrips()
     {
         var service = new AppSettingsService(_path);
@@ -67,6 +77,18 @@ public class AppSettingsServiceTests : IDisposable
         // File cũ không có cặp model OCR → nhận cặp mặc định small.
         Assert.Equal("PP-OCRv6_small_det", settings.OcrDet);
         Assert.Equal("PP-OCRv6_small_rec", settings.OcrRec);
+    }
+
+    [Fact]
+    public void LegacyFile_WithoutOverlayCornerTicks_DefaultsTrue()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(_path, """{"provider":"google","src":"auto","dst":"vi"}""");
+        var service = new AppSettingsService(_path);
+
+        AppSettings settings = service.Load();
+
+        Assert.True(settings.OverlayCornerTicks);
     }
 
     [Fact]
@@ -107,6 +129,21 @@ public class AppSettingsServiceTests : IDisposable
         service.Save(saved);
 
         Assert.Equal(saved, service.Load());
+    }
+
+    [Fact]
+    public void OverlayCornerTicks_SaveThenLoad_RoundTripsFalse()
+    {
+        var service = new AppSettingsService(_path);
+        var saved = AppSettings.Default with { OverlayCornerTicks = false };
+
+        service.Save(saved);
+        AppSettings loaded = service.Load();
+
+        using JsonDocument json = JsonDocument.Parse(File.ReadAllText(_path));
+        Assert.False(json.RootElement.GetProperty("overlayCornerTicks").GetBoolean());
+        Assert.False(loaded.OverlayCornerTicks);
+        Assert.Equal(saved, loaded);
     }
 
     [Fact]
