@@ -1,7 +1,7 @@
 # Thiết kế: Đồng bộ OBS với overlay game và tùy chọn bốn tick góc
 
 - Ngày: 2026-12-01
-- Trạng thái: **Chờ user duyệt**
+- Trạng thái: **Đã duyệt**
 - Phạm vi: hotfix độc lập trước khi tách `ReTran.UI`.
 - Quyết định của user: nút bật/tắt tick áp dụng cho **cả preview Core, overlay game và OBS**.
 
