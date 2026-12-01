@@ -22,7 +22,8 @@ public sealed record AnnotBox(double X, double Y, double W, double H, string Tex
 /// <param name="FrameWidth">Captured frame width in pixels. Chiều rộng khung chụp (pixel).</param>
 /// <param name="FrameHeight">Captured frame height in pixels. Chiều cao khung chụp (pixel).</param>
 /// <param name="Boxes">All visible text regions (may be empty). Toàn bộ vùng text đang thấy (có thể rỗng).</param>
-public sealed record AnnotSnapshot(int FrameWidth, int FrameHeight, IReadOnlyList<AnnotBox> Boxes);
+/// <param name="CornerTicks">Whether this snapshot requests four corner ticks around its text boxes. Snapshot này có yêu cầu bốn tick góc quanh các hộp văn bản hay không.</param>
+public sealed record AnnotSnapshot(int FrameWidth, int FrameHeight, IReadOnlyList<AnnotBox> Boxes, bool CornerTicks = true);
 
 /// <summary>
 /// Thread-safe hand-off slot between the translation cycle (writer) and the annotation loop

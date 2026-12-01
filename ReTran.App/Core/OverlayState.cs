@@ -21,7 +21,8 @@ public sealed record OverlayBox(double X, double Y, double W, double H, string T
 /// <param name="FrameHeight">Frame height in pixels. / Chiều cao khung hình theo pixel.</param>
 /// <param name="TimestampUtc">Capture time in UTC. / Thời điểm chụp theo giờ UTC.</param>
 /// <param name="Boxes">Text boxes spotted on this frame. / Các hộp văn bản phát hiện trên khung hình này.</param>
-public sealed record OverlayFrame(int FrameWidth, int FrameHeight, DateTime TimestampUtc, IReadOnlyList<OverlayBox> Boxes);
+/// <param name="CornerTicks">Whether this frame requests four corner ticks around its text boxes. / Khung hình này có yêu cầu bốn tick góc quanh các hộp văn bản hay không.</param>
+public sealed record OverlayFrame(int FrameWidth, int FrameHeight, DateTime TimestampUtc, IReadOnlyList<OverlayBox> Boxes, bool CornerTicks = true);
 
 /// <summary>
 /// Single source of truth every UI surface reads for the latest overlay frame.
