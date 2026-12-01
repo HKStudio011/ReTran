@@ -14,7 +14,7 @@ description: "Task list for OBS overlay parity"
 
 ## Phase 1: Setup (Shared Infrastructure)
 
-- [ ] T001 Xác nhận branch/worktree, approved design và baseline `1169 total / 0 failed / 6 environment skips` theo `specs/002-obs-overlay-parity/quickstart.md`.
+- [x] T001 Xác nhận branch/worktree, approved design và baseline `1169 total / 0 failed / 6 environment skips` theo `specs/002-obs-overlay-parity/quickstart.md`.
 
 ---
 
