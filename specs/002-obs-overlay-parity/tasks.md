@@ -44,7 +44,7 @@ description: "Task list for OBS overlay parity"
 
 - [x] T006 [US1] Implement dimensions trong `ReTran.App/Services/OverlayFeed/OverlayFeedServer.cs` theo `contracts/README.md` và `data-model.md` cho `SSE frame payload.frameWidth` cùng `SSE frame payload.frameHeight`, giữ `seq` và empty payload semantics; chạy `OverlayFeedServerTests` đến GREEN.
 - [x] T007 [US1] Implement frame-aware content rect, map/clamp, latest-payload render và RAF-coalesced resize trong `ReTran.App/wwwroot/overlay-feed/overlay.js`; chạy Node regressions đến GREEN cho geometry/fallback/resize.
-- [ ] T008 [US1] Đồng bộ inset 4 px, căn trái/trên và font-fit theo inner dimensions trong `ReTran.App/wwwroot/overlay-feed/overlay.css` và `ReTran.App/wwwroot/overlay-feed/overlay.js`; giữ shrink/grow hiện có và kiểm tra computed style bằng browser harness.
+- [x] T008 [US1] Đồng bộ inset 4 px, căn trái/trên và font-fit theo inner dimensions trong `ReTran.App/wwwroot/overlay-feed/overlay.css` và `ReTran.App/wwwroot/overlay-feed/overlay.js`; giữ shrink/grow hiện có và kiểm tra computed style bằng browser harness.
 - [ ] T009 [US1] Chạy lại toàn bộ US1 tests và browser acceptance trong `specs/002-obs-overlay-parity/quickstart.md`, ghi số đo rồi commit increment `ReTran.App`, `ReTran.Tests` và `specs/002-obs-overlay-parity`.
 
 **Checkpoint**: US1 có thể demo độc lập; OBS không còn stretch/center khác native và vẫn mặc định bốn tick.
