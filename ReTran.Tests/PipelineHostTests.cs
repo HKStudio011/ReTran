@@ -80,8 +80,13 @@ public class PipelineHostTests
         public int Width { get; set; } = 2;
         public int Height { get; set; } = 2;
 
-        public AnnotatedFrame Annotate(Frame frame, AnnotSnapshot? snapshot) =>
-            new(Result, Width, Height);
+        public ConcurrentQueue<AnnotSnapshot> Snapshots { get; } = new();
+
+        public AnnotatedFrame Annotate(Frame frame, AnnotSnapshot? snapshot)
+        {
+            if (snapshot is not null) Snapshots.Enqueue(snapshot);
+            return new AnnotatedFrame(Result, Width, Height);
+        }
     }
 
     /// <summary>
@@ -319,6 +324,12 @@ public class PipelineHostTests
         return found;
     }
 
+    private static void AssertCornerTicks(JsonNode? payload, bool expected)
+    {
+        Assert.NotNull(payload);
+        Assert.Equal(expected, payload["cornerTicks"]?.GetValue<bool>());
+    }
+
     [Fact]
     public async Task Start_InvalidSourceKind_InvalidParams()
     {
@@ -335,6 +346,118 @@ public class PipelineHostTests
         var ex = await Assert.ThrowsAsync<RpcMethodException>(
             () => host.StartAsync(StartParams(provider: "deepl"), CancellationToken.None));
         Assert.Equal(RpcErrorCodes.InvalidParams, ex.Code);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Start_OverlayCornerTicksMissing_DefaultsTrue(bool includeOverlay)
+    {
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() },
+            RegistryWith(new CountingTranslator()), peer.Server, sources);
+
+        JsonObject parameters = StartParams();
+        if (includeOverlay) parameters["overlay"] = new JsonObject();
+        JsonNode? started = await host.StartAsync(parameters, CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+
+        JsonNode? frame = await WaitForNotificationAsync(peer, "frame.translated");
+        AssertCornerTicks(frame, true);
+    }
+
+    [Fact]
+    public async Task Start_OverlayCornerTicksFalse_UsesSameFlagForSnapshotAndWire()
+    {
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        var annotator = new FakeAnnotator();
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() },
+            RegistryWith(new CountingTranslator()), peer.Server, sources,
+            annotator: annotator, previewMapName: UniquePreviewMapName("corner-ticks"));
+
+        JsonObject parameters = StartParams();
+        parameters["overlay"] = new JsonObject { ["cornerTicks"] = false };
+        JsonNode? started = await host.StartAsync(parameters, CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+
+        JsonNode? frame = await WaitForNotificationAsync(peer, "frame.translated");
+        // A later frame lets the annotation loop observe the snapshot published by the first cycle.
+        sources[^1].Raise(TinyFrame());
+        await WaitUntilAsync(() => !annotator.Snapshots.IsEmpty, "annotation snapshot");
+
+        (bool? Wire, bool? Snapshot) expected = (false, false);
+        (bool? Wire, bool? Snapshot) actual = (
+            frame?["cornerTicks"]?.GetValue<bool>(),
+            annotator.Snapshots.Last().CornerTicks);
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public async Task Start_OverlayCornerTicksChange_AppliesOnlyToNextSession()
+    {
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() },
+            RegistryWith(new CountingTranslator()), peer.Server, sources);
+
+        JsonObject parameters = StartParams();
+        parameters["overlay"] = new JsonObject { ["cornerTicks"] = false };
+        JsonNode? started = await host.StartAsync(parameters, CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+        JsonNode? firstPayload = await WaitForNotificationAsync(peer, "frame.translated");
+        AssertCornerTicks(firstPayload, false);
+
+        // Mutating the input object for a later start must not change the active session.
+        parameters["overlay"]!["cornerTicks"] = true;
+        int beforeCurrent = NotificationsOf(peer, "frame.translated").Count;
+        sources[^1].Raise(TinyFrame());
+        await WaitUntilAsync(() => NotificationsOf(peer, "frame.translated").Count > beforeCurrent,
+            "current-session frame after overlay input change");
+        JsonNode? currentPayload = NotificationsOf(peer, "frame.translated")[beforeCurrent];
+        AssertCornerTicks(currentPayload, false);
+        AssertCornerTicks(firstPayload, false);
+
+        await host.StopAsync(null, CancellationToken.None);
+        int beforeNext = NotificationsOf(peer, "frame.translated").Count;
+        started = await host.StartAsync(parameters, CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+        await WaitUntilAsync(() => NotificationsOf(peer, "frame.translated").Count > beforeNext,
+            "next-session frame with changed overlay input");
+
+        JsonNode? nextPayload = NotificationsOf(peer, "frame.translated")[beforeNext];
+        AssertCornerTicks(nextPayload, true);
+        AssertCornerTicks(firstPayload, false);
+        AssertCornerTicks(currentPayload, false);
+    }
+
+    [Fact]
+    public async Task Start_OverlayCornerTicksNonBoolean_InvalidParams()
+    {
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() },
+            RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: _ => new FakeCaptureSource());
+
+        JsonObject parameters = StartParams();
+        parameters["overlay"] = new JsonObject { ["cornerTicks"] = "false" };
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.StartAsync(parameters, CancellationToken.None));
+
+        Assert.Equal(RpcErrorCodes.InvalidParams, ex.Code);
+        Assert.Contains("overlay.cornerTicks", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
