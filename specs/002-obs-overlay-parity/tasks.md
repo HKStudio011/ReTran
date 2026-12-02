@@ -38,7 +38,7 @@ description: "Task list for OBS overlay parity"
 ### Tests for User Story 1
 
 - [x] T004 [P] [US1] Tạo Node VM/fake-DOM regressions trong `ReTran.Tests/Overlay/overlay-renderer.test.cjs` cho reference geometry, fallback dimensions, clamp/zero-area, malformed payload giữ scene, empty payload clear, resize burst dùng payload mới nhất và một RAF; chạy `node --test ReTran.Tests/Overlay/overlay-renderer.test.cjs` để ghi RED.
-- [ ] T005 [P] [US1] Thêm SSE contract tests cho `frameWidth`, `frameHeight` và payload rỗng trong `ReTran.Tests/Overlay/OverlayFeedServerTests.cs`; chạy class để ghi RED.
+- [x] T005 [P] [US1] Thêm SSE contract tests cho `frameWidth`, `frameHeight` và payload rỗng trong `ReTran.Tests/Overlay/OverlayFeedServerTests.cs`; chạy class để ghi RED.
 
 ### Implementation for User Story 1
 
