@@ -59,7 +59,7 @@ description: "Task list for OBS overlay parity"
 
 ### Tests for User Story 2
 
-- [ ] T010 [P] [US2] Viết failing Core tests cho `core.start.overlay.cornerTicks`, `frame.translated.cornerTicks`, annotation snapshot và annotator off trong `ReTran.Tests/PipelineHostTests.cs`, `ReTran.Tests/TranslateCycleSinkTests.cs` và `ReTran.Tests/FrameAnnotatorTests.cs`; gồm non-boolean bị từ chối và session hiện tại giữ nguyên cờ khi settings đổi, chỉ session mới nhận giá trị mới; ghi RED bằng focused runner.
+- [x] T010 [P] [US2] Viết failing Core tests cho `core.start.overlay.cornerTicks`, `frame.translated.cornerTicks`, annotation snapshot và annotator off trong `ReTran.Tests/PipelineHostTests.cs`, `ReTran.Tests/TranslateCycleSinkTests.cs` và `ReTran.Tests/FrameAnnotatorTests.cs`; gồm non-boolean bị từ chối và session hiện tại giữ nguyên cờ khi settings đổi, chỉ session mới nhận giá trị mới; ghi RED bằng focused runner.
 - [ ] T011 [P] [US2] Viết failing App tests cho `core.start`, `OverlayFrame` propagation, native render off và SSE flag trong `ReTran.Tests/PipelineControllerTests.cs`, `ReTran.Tests/Overlay/OverlayLayoutTests.cs`, `ReTran.Tests/Overlay/Win32OverlayHostRenderTests.cs` và `ReTran.Tests/Overlay/OverlayFeedServerTests.cs`; gồm `AppSettings` đổi giữa session không làm `OverlayFrame`/native/OBS của session đó thay đổi; ghi RED.
 - [ ] T012 [P] [US2] Thêm renderer cases `cornerTicks=false`, field vắng và pill/text không đổi trong `ReTran.Tests/Overlay/overlay-renderer.test.cjs`; chạy Node test để ghi RED.
 
