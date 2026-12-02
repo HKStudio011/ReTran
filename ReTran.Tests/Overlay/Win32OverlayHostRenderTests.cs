@@ -8,7 +8,7 @@ namespace ReTran.Tests;
 
 public class Win32OverlayHostRenderTests
 {
-    private static Bitmap Render(params DrawBox[] boxes)
+    internal static Bitmap Render(params DrawBox[] boxes)
     {
         var bitmap = new Bitmap(1280, 720, PixelFormat.Format32bppPArgb);
         using Graphics g = Graphics.FromImage(bitmap);
@@ -27,7 +27,49 @@ public class Win32OverlayHostRenderTests
 
     private static bool IsDark(Color c) => c.R < 100 && c.G < 100 && c.B < 100;
 
-    private static bool IsWhite(Color c) => c.R > 220 && c.G > 220 && c.B > 220;
+    private static int CountTeal(Bitmap bitmap)
+    {
+        int count = 0;
+        for (int y = 0; y < bitmap.Height; y++)
+            for (int x = 0; x < bitmap.Width; x++)
+                if (IsTeal(bitmap.GetPixel(x, y))) count++;
+        return count;
+    }
+
+    private static bool IsTickMask(int x, int y, IReadOnlyList<(int X, int Y)> corners)
+    {
+        const int radius = 12;
+        foreach ((int cx, int cy) in corners)
+        {
+            if (Math.Abs(x - cx) <= radius && Math.Abs(y - cy) <= radius) return true;
+        }
+        return false;
+    }
+
+    internal static void AssertBitmapsEqual(
+        Bitmap expected,
+        Bitmap actual,
+        IReadOnlyList<(int X, int Y)>? excludedTickCorners = null)
+    {
+        Assert.Equal(expected.Width, actual.Width);
+        Assert.Equal(expected.Height, actual.Height);
+        int differences = 0;
+        string? first = null;
+        for (int y = 0; y < expected.Height; y++)
+        {
+            for (int x = 0; x < expected.Width; x++)
+            {
+                if (excludedTickCorners is not null && IsTickMask(x, y, excludedTickCorners)) continue;
+                int expectedArgb = expected.GetPixel(x, y).ToArgb();
+                int actualArgb = actual.GetPixel(x, y).ToArgb();
+                if (expectedArgb == actualArgb) continue;
+                differences++;
+                first ??= $"({x},{y}): expected ARGB {expectedArgb:X8}, actual {actualArgb:X8}";
+            }
+        }
+        Assert.True(differences == 0,
+            $"Expected identical native bitmap pixels; {differences} differed. First difference: {first}");
+    }
 
     /// <summary>Vertical extent of dark pill pixels inside a y-band (x 100..340). Khoảng dọc của pixel pill tối trong dải y (x 100..340).</summary>
     private static int PillHeight(Bitmap bitmap, int top, int bottom)
@@ -83,47 +125,20 @@ public class Win32OverlayHostRenderTests
     public void DrawBoxes_CornerTicksFalse_SkipsOnlyTicksAndKeepsPillAndText()
     {
         var frame = new OverlayFrame(1280, 720, DateTime.UtcNow,
-            [new OverlayBox(0.1, 0.1, 0.3, 0.1, "HELLO", "Xin chào")], CornerTicks: false);
-        DrawBox box = Assert.Single(OverlayLayout.Render(frame, 1280, 720));
+            [new OverlayBox(0.1, 0.1, 0.3, 0.1, "HELLO", "Xin chào")], CornerTicks: true);
+        DrawBox ticksOnBox = Assert.Single(OverlayLayout.Render(frame, 1280, 720));
+        DrawBox ticksOffBox = Assert.Single(OverlayLayout.Render(
+            frame with { CornerTicks = false }, 1280, 720));
 
-        using Bitmap bitmap = Render(box);
+        using Bitmap ticksOn = Render(ticksOnBox);
+        using Bitmap ticksOff = Render(ticksOffBox);
 
-        int dark = 0, maxRun = 0;
-        int pxMin = int.MaxValue, pxMax = 0, pyMin = int.MaxValue, pyMax = 0;
-        for (int y = 74; y <= 142; y++)
-        {
-            int run = 0;
-            for (int x = 126; x <= 514; x++)
-            {
-                if (IsDark(bitmap.GetPixel(x, y)))
-                {
-                    dark++;
-                    run++;
-                    maxRun = Math.Max(maxRun, run);
-                    pxMin = Math.Min(pxMin, x); pxMax = Math.Max(pxMax, x);
-                    pyMin = Math.Min(pyMin, y); pyMax = Math.Max(pyMax, y);
-                }
-                else run = 0;
-            }
-        }
-        Assert.True(dark > 400, $"pill: expected >400 dark pixels with ticks off, got {dark}");
-        Assert.True(maxRun >= 30, $"pill: expected a solid rectangle with ticks off, got run {maxRun}");
+        Assert.True(CountTeal(ticksOn) > 20, "The baseline frame must contain visible corner ticks.");
+        Assert.Equal(0, CountTeal(ticksOff));
 
-        int textWhite = 0;
-        for (int y = pyMin + 1; y < pyMax; y++)
-            for (int x = pxMin + 1; x < pxMax; x++)
-                if (IsWhite(bitmap.GetPixel(x, y))) textWhite++;
-        Assert.True(textWhite > 10, $"text: expected >10 white pixels with ticks off, got {textWhite}");
-
-        int teal = 0;
+        // Every pill border/fill/text pixel outside the four tick masks must remain byte-identical.
         (int X, int Y)[] corners = [(128, 72), (512, 72), (512, 144), (128, 144)];
-        foreach ((int cx, int cy) in corners)
-        {
-            for (int y = cy - 9; y <= cy + 9; y++)
-                for (int x = cx - 9; x <= cx + 9; x++)
-                    if (IsTeal(bitmap.GetPixel(x, y))) teal++;
-        }
-        Assert.Equal(0, teal);
+        AssertBitmapsEqual(ticksOn, ticksOff, corners);
     }
 
     [Fact]

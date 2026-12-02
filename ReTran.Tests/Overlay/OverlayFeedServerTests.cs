@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Drawing;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -452,23 +453,25 @@ public sealed class OverlayFeedServerTests
         await using var events = await SseCollector.OpenAsync(http, harness.Server.Port);
         await events.NextEventAsync("snapshot before the pipeline ran");
         await harness.StartPipelineAsync();
+        harness.StartNativeOverlay();
         harness.PushTranslatedFrame("HELLO", cornerTicks: false);
         string beforeChange = await events.NextBoxEventAsync("session frame before the setting change");
         Assert.NotNull(harness.State.Latest);
         OverlayFrame sessionFrame = harness.State.Latest!;
-        DrawBox[] nativeBefore = [.. OverlayLayout.Render(sessionFrame, 1000, 1000)];
+        Assert.Equal(1, harness.NativeHost.DrawCount);
+        using Bitmap nativeBefore = harness.NativeHost.Snapshot();
 
         harness.Settings.Save(harness.Settings.Load() with { OverlayCornerTicks = true });
 
         Assert.Same(sessionFrame, harness.State.Latest);
         await events.AssertSilenceAsync(TimeSpan.FromMilliseconds(300),
             "changing the tick preference must not publish a mid-session OBS update");
+        using Bitmap nativeAfter = harness.NativeHost.Snapshot();
         await using var lateEvents = await SseCollector.OpenAsync(http, harness.Server.Port);
         string currentSnapshot = await lateEvents.NextBoxEventAsync("current OBS snapshot after the setting change");
-        DrawBox[] nativeAfter = [.. OverlayLayout.Render(harness.State.Latest!, 1000, 1000)];
 
+        Win32OverlayHostRenderTests.AssertBitmapsEqual(nativeBefore, nativeAfter);
         Assert.False(sessionFrame.CornerTicks);
-        Assert.Equal(nativeBefore, nativeAfter);
         Assert.False(CornerTicksOf(beforeChange));
         Assert.False(CornerTicksOf(currentSnapshot));
         Assert.Equal("HELLO", FirstBoxText(currentSnapshot));
@@ -1154,6 +1157,8 @@ public sealed class OverlayFeedServerTests
         public PipelineController Pipeline { get; }
         public OverlayVisibility Visibility { get; }
         public OverlayFeedServer Server { get; }
+        public RecordingNativeHost NativeHost { get; } = new();
+        public OverlayWindowService NativeWindow { get; }
 
         public PipelineFeedHarness()
         {
@@ -1174,12 +1179,27 @@ public sealed class OverlayFeedServerTests
                 new TranslationCache(new RetranDbContext(dbOptions)),
                 State,
                 NullLogger<PipelineController>.Instance);
+            NativeWindow = new OverlayWindowService(
+                State,
+                Pipeline,
+                NativeHost,
+                new FixedAnchorTracker(),
+                new NoopForegroundWatcher(),
+                Settings,
+                NullLogger<OverlayWindowService>.Instance,
+                redrawInterval: TimeSpan.Zero);
             Visibility = new OverlayVisibility(Settings, Pipeline, NullLogger<OverlayVisibility>.Instance);
             Server = new OverlayFeedServer(State, FreePort(), visibility: Visibility);
         }
 
         public Task StartPipelineAsync()
             => Pipeline.StartAsync(new SourceSelection(UseWindow: false, Monitor: 0, HwndHex: null), CancellationToken.None);
+
+        public void StartNativeOverlay()
+        {
+            NativeWindow.SetEnabled(true);
+            NativeWindow.TickAnchor();
+        }
 
         /// <summary>
         /// Pushes one <c>frame.translated</c> through the wired handler so the feed has real boxes to
@@ -1204,12 +1224,66 @@ public sealed class OverlayFeedServerTests
 
         public async ValueTask DisposeAsync()
         {
+            NativeWindow.Dispose();
             await Server.DisposeAsync();
             Visibility.Dispose();
             try { File.Delete(_settingsPath); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
+    }
+
+    /// <summary>
+    /// Native output boundary: OverlayWindowService owns the Draw call, while this host keeps the
+    /// bitmap produced by the real Win32 drawing routine as the currently visible native output.
+    /// </summary>
+    private sealed class RecordingNativeHost : IOverlayHost
+    {
+        private Bitmap? _current;
+
+        public bool IsCreated { get; private set; }
+        public int DrawCount { get; private set; }
+
+        public void Create() => IsCreated = true;
+
+        public void Show(int x, int y, int width, int height) { }
+
+        public void Hide() { }
+
+        public void Draw(IReadOnlyList<DrawBox> boxes)
+        {
+            DrawCount++;
+            Bitmap next = Win32OverlayHostRenderTests.Render([.. boxes]);
+            _current?.Dispose();
+            _current = next;
+        }
+
+        public Bitmap Snapshot()
+        {
+            Assert.NotNull(_current);
+            return (Bitmap)_current!.Clone();
+        }
+
+        public void Dispose()
+        {
+            _current?.Dispose();
+            _current = null;
+        }
+    }
+
+    private sealed class FixedAnchorTracker : IAnchorTracker
+    {
+        public (int X, int Y, int Width, int Height)? GetAnchorRect(SourceSelection source) =>
+            (0, 0, 1280, 720);
+
+        public bool IsSourceForeground(SourceSelection source, nint? foregroundWindow = null) => true;
+    }
+
+    private sealed class NoopForegroundWatcher : IForegroundWatcher
+    {
+        public void Start(Action<nint> onForegroundChanged) { }
+
+        public void Dispose() { }
     }
 
     private sealed class FakeCorePeer : ICorePeer
