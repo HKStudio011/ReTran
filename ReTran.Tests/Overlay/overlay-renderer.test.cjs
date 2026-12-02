@@ -204,12 +204,27 @@ function onlyBox(renderer) {
   return renderedBoxes[0];
 }
 
-function boxText(box) {
-  const pill = box.children.find((child) =>
+function ticks(element) {
+  const matches = [];
+  for (const child of element.children) {
+    if (child.className.split(/\s+/).includes("tick")) {
+      matches.push(child);
+    }
+    matches.push(...ticks(child));
+  }
+  return matches;
+}
+
+function pill(box) {
+  const renderedPill = box.children.find((child) =>
     child.className.split(/\s+/).includes("pill"),
   );
-  assert.ok(pill, "rendered box must contain its pill");
-  return pill.textContent;
+  assert.ok(renderedPill, "rendered box must contain its pill");
+  return renderedPill;
+}
+
+function boxText(box) {
+  return pill(box).textContent;
 }
 
 function styleLength(element, property, viewportLength) {
@@ -447,3 +462,52 @@ test("font fit measures the inner rectangle after the native 4px inset", () => {
     `first measurement must use the 196px inner width minus horizontal padding; got ${measurements[0].width}px`,
   );
 });
+
+test("cornerTicks=false removes ticks without changing the rendered box", () => {
+  const enabledRenderer = createRenderer(1000, 1000);
+  enabledRenderer.source.emit(payload([REFERENCE_BOX]));
+  const enabledBox = onlyBox(enabledRenderer);
+
+  const disabledRenderer = createRenderer(1000, 1000);
+  disabledRenderer.source.emit({
+    ...payload([REFERENCE_BOX]),
+    cornerTicks: false,
+  });
+  const disabledBox = onlyBox(disabledRenderer);
+
+  assert.equal(ticks(disabledBox).length, 0);
+  assert.deepEqual(
+    geometry(disabledRenderer, disabledBox),
+    geometry(enabledRenderer, enabledBox),
+  );
+  assert.deepEqual(pill(disabledBox).style, pill(enabledBox).style);
+  assert.equal(boxText(disabledBox), boxText(enabledBox));
+  assert.equal(boxText(disabledBox), REFERENCE_BOX.translated);
+});
+
+const missingCornerTicksPayload = payload([REFERENCE_BOX, FALLBACK_BOX]);
+delete missingCornerTicksPayload.cornerTicks;
+
+const cornerTickEnabledCases = [
+  {
+    name: "missing cornerTicks defaults to four ticks per rendered box",
+    value: missingCornerTicksPayload,
+  },
+  {
+    name: "explicit cornerTicks=true renders four ticks per rendered box",
+    value: payload([REFERENCE_BOX, FALLBACK_BOX]),
+  },
+];
+
+for (const tickCase of cornerTickEnabledCases) {
+  test(tickCase.name, () => {
+    const renderer = createRenderer(1000, 1000);
+    renderer.source.emit(tickCase.value);
+
+    const renderedBoxes = boxes(renderer);
+    assert.equal(renderedBoxes.length, 2);
+    for (const box of renderedBoxes) {
+      assert.equal(ticks(box).length, 4);
+    }
+  });
+}
