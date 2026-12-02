@@ -12,6 +12,7 @@
 
   // Mirror of BoxAnnotationStyle constants (Core/App): change all three together.
   // Bản sao hằng số BoxAnnotationStyle (Core/App): sửa thì sửa cả ba nơi.
+  var INSET_PX = 4;
   var MIN_FONT_PX = 9;
   var MAX_FONT_PX = 40;
   var FONT_HEIGHT_RATIO = 0.5;
@@ -113,7 +114,9 @@
     el.style.height = (height / viewHeight * 100) + "%";
 
     var text = box.translated ? box.translated : box.text;
-    var fontPx = fitFont(text, width, height, height);
+    var innerWidth = Math.max(1, width - INSET_PX);
+    var innerHeight = Math.max(1, height - 2 * INSET_PX);
+    var fontPx = fitFont(text, innerWidth, innerHeight, height);
 
     var pill = document.createElement("div");
     pill.className = "pill";

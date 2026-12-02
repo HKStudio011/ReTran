@@ -410,3 +410,40 @@ test("a resize burst keeps one pending RAF and renders the final viewport geomet
     height: 225,
   });
 });
+
+test("font fit measures the inner rectangle after the native 4px inset", () => {
+  const renderer = createRenderer(1000, 1000);
+  const measureElement = renderer.window.document.body.children.find(
+    (child) => child !== renderer.stage,
+  );
+  assert.ok(measureElement, "renderer must create its text measurement element");
+
+  const measurements = [];
+  Object.defineProperty(measureElement, "offsetHeight", {
+    get() {
+      const fontSize = Number.parseFloat(this.style.fontSize);
+      measurements.push({
+        fontSize,
+        width: Number.parseFloat(this.style.width),
+      });
+      return fontSize * 6;
+    },
+  });
+
+  renderer.source.emit(
+    payload(
+      [{ ...REFERENCE_BOX, x: 0, y: 0, w: 0.2, h: 0.2, translated: "Six lines" }],
+      { frameWidth: 1000, frameHeight: 1000 },
+    ),
+  );
+
+  const pill = onlyBox(renderer).children.find((child) =>
+    child.className.split(/\s+/).includes("pill"),
+  );
+  assert.ok(pill, "rendered box must contain its pill");
+  assert.equal(pill.style.fontSize, "30px");
+  assert.ok(
+    Math.abs(measurements[0].width - 174.3) < 0.001,
+    `first measurement must use the 196px inner width minus horizontal padding; got ${measurements[0].width}px`,
+  );
+});
