@@ -349,6 +349,8 @@ public sealed class OverlayFeedServerTests
         var payload = await ReadNextDataLineAsync(reader);
 
         using var doc = JsonDocument.Parse(payload);
+        Assert.Equal(0, doc.RootElement.GetProperty("frameWidth").GetInt32());
+        Assert.Equal(0, doc.RootElement.GetProperty("frameHeight").GetInt32());
         Assert.Empty(doc.RootElement.GetProperty("boxes").EnumerateArray());
     }
 
@@ -372,6 +374,8 @@ public sealed class OverlayFeedServerTests
         var payload = await ReadNextDataLineAsync(reader);
         using var doc = JsonDocument.Parse(payload);
         Assert.True(doc.RootElement.GetProperty("seq").GetInt64() > 0);
+        Assert.Equal(1920, doc.RootElement.GetProperty("frameWidth").GetInt32());
+        Assert.Equal(1080, doc.RootElement.GetProperty("frameHeight").GetInt32());
         var box = doc.RootElement.GetProperty("boxes")[0];
         Assert.Equal(0.5, box.GetProperty("x").GetDouble());
         Assert.Equal(0.25, box.GetProperty("y").GetDouble());
@@ -615,7 +619,11 @@ public sealed class OverlayFeedServerTests
         Assert.Equal("A", FirstBoxText(await events.NextEventAsync("published box A")));
 
         visibility.Shown = false; // one edge ⇒ exactly one clear payload / một edge ⇒ đúng một payload xóa
-        Assert.Equal(0, BoxCount(await events.NextEventAsync("the hidden edge")));
+        string hidden = await events.NextEventAsync("the hidden edge");
+        using var hiddenDoc = JsonDocument.Parse(hidden);
+        Assert.Equal(0, hiddenDoc.RootElement.GetProperty("frameWidth").GetInt32());
+        Assert.Equal(0, hiddenDoc.RootElement.GetProperty("frameHeight").GetInt32());
+        Assert.Empty(hiddenDoc.RootElement.GetProperty("boxes").EnumerateArray());
 
         for (var i = 0; i < 3; i++)
         {
