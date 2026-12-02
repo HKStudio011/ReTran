@@ -71,19 +71,49 @@
     return el;
   }
 
-  /* One box: percentage geometry from 0-1 coordinates, dark pill + four teal corner ticks. */
-  function renderBox(box, viewWidth, viewHeight) {
+  /* Native OverlayLayout.ContentRect: preserve frame aspect or use the full viewport as fallback. */
+  function contentRect(payload, viewWidth, viewHeight) {
+    var frameWidth = payload.frameWidth;
+    var frameHeight = payload.frameHeight;
+    if (!Number.isFinite(frameWidth) || !Number.isFinite(frameHeight) ||
+        frameWidth <= 0 || frameHeight <= 0) {
+      return { x: 0, y: 0, w: viewWidth, h: viewHeight };
+    }
+
+    var scale = Math.min(viewWidth / frameWidth, viewHeight / frameHeight);
+    var width = frameWidth * scale;
+    var height = frameHeight * scale;
+    return {
+      x: (viewWidth - width) / 2,
+      y: (viewHeight - height) / 2,
+      w: width,
+      h: height,
+    };
+  }
+
+  function clamp(value, min, max) {
+    return Math.max(min, Math.min(value, max));
+  }
+
+  /* Map and clamp exactly like native OverlayLayout; null means the box has no drawable area. */
+  function renderBox(box, content, viewWidth, viewHeight) {
+    var right = content.x + content.w;
+    var bottom = content.y + content.h;
+    var x = clamp(content.x + box.x * content.w, content.x, right);
+    var y = clamp(content.y + box.y * content.h, content.y, bottom);
+    var width = Math.min(box.w * content.w, right - x);
+    var height = Math.min(box.h * content.h, bottom - y);
+    if (width <= 0 || height <= 0) return null;
+
     var el = document.createElement("div");
     el.className = "box";
-    el.style.left = (box.x * 100) + "%";
-    el.style.top = (box.y * 100) + "%";
-    el.style.width = (box.w * 100) + "%";
-    el.style.height = (box.h * 100) + "%";
+    el.style.left = (x / viewWidth * 100) + "%";
+    el.style.top = (y / viewHeight * 100) + "%";
+    el.style.width = (width / viewWidth * 100) + "%";
+    el.style.height = (height / viewHeight * 100) + "%";
 
     var text = box.translated ? box.translated : box.text;
-    var pxWidth = box.w * viewWidth;
-    var pxHeight = box.h * viewHeight;
-    var fontPx = fitFont(text, pxWidth, pxHeight, pxHeight);
+    var fontPx = fitFont(text, width, height, height);
 
     var pill = document.createElement("div");
     pill.className = "pill";
@@ -99,25 +129,46 @@
     return el;
   }
 
-  /* Each event replaces the whole scene: clear, then render every box fresh. */
+  var latestPayload = null;
+  var pendingResize = null;
+
+  /* Both SSE and resize render the latest valid payload through this one path. */
+  function render() {
+    clearStage();
+    if (!latestPayload) return;
+
+    var boxes = latestPayload.boxes || [];
+    var viewWidth = window.innerWidth;
+    var viewHeight = window.innerHeight;
+    var content = contentRect(latestPayload, viewWidth, viewHeight);
+    var fragment = document.createDocumentFragment();
+    for (var i = 0; i < boxes.length; i++) {
+      var el = renderBox(boxes[i], content, viewWidth, viewHeight);
+      if (el) fragment.appendChild(el);
+    }
+    stage.appendChild(fragment);
+  }
+
+  /* Each valid event replaces the whole scene; malformed JSON leaves it untouched. */
   function onMessage(event) {
     var payload;
     try {
       payload = JSON.parse(event.data);
     } catch (error) {
-      return; // malformed frame — keep showing the last rendered one
+      return;
     }
 
-    clearStage();
-    var boxes = payload.boxes || [];
-    var viewWidth = window.innerWidth;
-    var viewHeight = window.innerHeight;
-    var fragment = document.createDocumentFragment();
-    for (var i = 0; i < boxes.length; i++) {
-      fragment.appendChild(renderBox(boxes[i], viewWidth, viewHeight));
-    }
-    stage.appendChild(fragment);
+    latestPayload = payload;
+    render();
   }
+
+  window.addEventListener("resize", function () {
+    if (pendingResize !== null) return;
+    pendingResize = window.requestAnimationFrame(function () {
+      pendingResize = null;
+      render();
+    });
+  });
 
   var source = new EventSource("/events");
   source.onmessage = onMessage;
