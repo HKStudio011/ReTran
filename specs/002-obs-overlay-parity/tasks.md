@@ -65,7 +65,7 @@ description: "Task list for OBS overlay parity"
 
 ### Implementation for User Story 2
 
-- [ ] T013 [US2] Implement Core propagation trong `ReTran.Core/Serve/PipelineHost.cs`, `ReTran.Core/Serve/TranslateCycleSink.cs` và `ReTran.Core/Serve/FrameAnnotator.cs`; dùng optional constructor/field defaults theo `data-model.md` cho `core.start.overlay.cornerTicks` và `AnnotSnapshot.CornerTicks`, rồi chạy Core tests đến GREEN.
+- [x] T013 [US2] Implement Core propagation trong `ReTran.Core/Serve/PipelineHost.cs`, `ReTran.Core/Serve/TranslateCycleSink.cs` và `ReTran.Core/Serve/FrameAnnotator.cs`; dùng optional constructor/field defaults theo `data-model.md` cho `core.start.overlay.cornerTicks` và `AnnotSnapshot.CornerTicks`, rồi chạy Core tests đến GREEN.
 - [ ] T014 [US2] Implement App propagation trong `ReTran.App/Core/PipelineController.cs`, `ReTran.App/Services/OverlayWindow/OverlayLayout.cs`, `ReTran.App/Services/OverlayWindow/Win32OverlayHost.cs` và `ReTran.App/Services/OverlayFeed/OverlayFeedServer.cs`, theo `data-model.md` cho `OverlayFrame.CornerTicks`, `DrawBox.CornerTicks` và `SSE frame payload.cornerTicks`; chạy App/Node tests đến GREEN.
 - [ ] T015 [US2] Thêm nhóm Overlay, checkbox lưu `OverlayCornerTicks` theo `data-model.md` cho `AppSettings.OverlayCornerTicks` và hint “phiên capture tiếp theo” trong `ReTran.App/Components/Shared/SettingsPanel.razor` cùng chuỗi VI/EN trong `ReTran.App/Services/I18nStrings.cs`; không restart pipeline.
 - [ ] T016 [US2] Chạy focused C# suites, Node test và acceptance đổi setting giữa session rồi bật/tắt qua hai sessions trong `specs/002-obs-overlay-parity/quickstart.md`; commit increment `ReTran.Core`, `ReTran.App`, `ReTran.Tests` và `specs/002-obs-overlay-parity`.
