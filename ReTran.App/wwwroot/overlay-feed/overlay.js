@@ -97,7 +97,7 @@
   }
 
   /* Map and clamp exactly like native OverlayLayout; null means the box has no drawable area. */
-  function renderBox(box, content, viewWidth, viewHeight) {
+  function renderBox(box, content, viewWidth, viewHeight, cornerTicks) {
     var right = content.x + content.w;
     var bottom = content.y + content.h;
     var x = clamp(content.x + box.x * content.w, content.x, right);
@@ -125,10 +125,12 @@
     pill.textContent = text;
     el.appendChild(pill);
 
-    el.appendChild(tick("t1"));
-    el.appendChild(tick("t2"));
-    el.appendChild(tick("t3"));
-    el.appendChild(tick("t4"));
+    if (cornerTicks !== false) {
+      el.appendChild(tick("t1"));
+      el.appendChild(tick("t2"));
+      el.appendChild(tick("t3"));
+      el.appendChild(tick("t4"));
+    }
     return el;
   }
 
@@ -146,7 +148,7 @@
     var content = contentRect(latestPayload, viewWidth, viewHeight);
     var fragment = document.createDocumentFragment();
     for (var i = 0; i < boxes.length; i++) {
-      var el = renderBox(boxes[i], content, viewWidth, viewHeight);
+      var el = renderBox(boxes[i], content, viewWidth, viewHeight, latestPayload.cornerTicks);
       if (el) fragment.appendChild(el);
     }
     stage.appendChild(fragment);

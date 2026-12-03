@@ -37,9 +37,9 @@ namespace ReTran_App.Services.OverlayFeed;
 /// latest frame (empty <c>boxes</c> when nothing was published yet, when the session was cleared with
 /// <see cref="OverlayState.Clear"/>, or while the visibility gate hides the overlay), then one <c>data:</c>
 /// event per <see cref="OverlayState.Changed"/> with payload
-/// <c>{"seq":n,"frameWidth":w,"frameHeight":h,"boxes":[{"x":..,"y":..,"w":..,"h":..,"text":"..","translated":"..","paragraph":false}]}</c>
-/// (lowercase keys, 0–1 normalized coordinates), with <c>0</c> for both frame dimensions on empty/hidden
-/// payloads, plus <c>:ping</c> comment heartbeats every
+/// <c>{"seq":n,"frameWidth":w,"frameHeight":h,"cornerTicks":t,"boxes":[{"x":..,"y":..,"w":..,"h":..,"text":"..","translated":"..","paragraph":false}]}</c>
+/// (lowercase keys, 0–1 normalized coordinates), with <c>0</c> for both frame dimensions and
+/// <c>cornerTicks:true</c> on empty/hidden payloads, plus <c>:ping</c> comment heartbeats every
 /// <c>heartbeat</c> (default 15 s) to keep the stream alive. There is no <c>translatedLang</c> field (spec C12).
 /// The snapshot is composed and registered while holding the same lock broadcasts copy the client list
 /// under, so a publish that lands while a client connects can no longer be missed.
@@ -49,7 +49,7 @@ namespace ReTran_App.Services.OverlayFeed;
 /// mới nhất (<c>boxes</c> rỗng khi chưa có gì được xuất bản, khi phiên bị <see cref="OverlayState.Clear"/>
 /// xóa, hoặc khi gate hiển thị đang ẩn overlay), rồi một sự kiện <c>data:</c> cho mỗi
 /// <see cref="OverlayState.Changed"/> với payload như trên (key chữ thường, tọa độ chuẩn hóa 0–1; payload
-/// rỗng/ẩn có cả hai kích thước khung hình bằng <c>0</c>), cộng chú thích
+/// rỗng/ẩn có cả hai kích thước khung hình bằng <c>0</c> và <c>cornerTicks:true</c>), cộng chú thích
 /// <c>:ping</c> mỗi <c>heartbeat</c> (mặc định 15 giây) để giữ luồng sống. Không có trường <c>translatedLang</c>
 /// (spec C12). Snapshot được soạn và đăng ký khi giữ cùng khóa mà broadcast copy danh sách client, nên một
 /// publish rơi vào lúc client đang connect không còn có thể bị lỡ.
@@ -720,6 +720,7 @@ public sealed class OverlayFeedServer : IAsyncDisposable
             ["seq"] = seq,
             ["frameWidth"] = frame?.FrameWidth ?? 0,
             ["frameHeight"] = frame?.FrameHeight ?? 0,
+            ["cornerTicks"] = frame?.CornerTicks ?? true,
             ["boxes"] = boxes,
         };
         return "data: " + payload.ToJsonString() + "\n\n";
