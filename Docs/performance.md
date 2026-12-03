@@ -1149,3 +1149,96 @@ Fixture OCR có source/cache nhân bản; chạy qua `uv run --frozen`, venv s�
 4. Không đo game + streaming, model hàng trăm GB, HTTP timeout thật hoặc stall 600 s thật; các trường hợp controlled fake nằm trong test suite, không lặp bằng real wait/download.
 
 Raw JSON/CSV/stderr và hai harness tạm nằm trong fixture `%TEMP%` nêu trên; report đầy đủ ở `.superpowers/sdd/2026-11-21-settings-setup-reliability/task-6-report.md`.
+
+---
+
+## OBS overlay parity — annotate + Chromium/OBS Browser Source (2026-12-03)
+
+### Phạm vi và commit đo
+
+- Commit code/assets: `69b79b02ffba530bd6d74b651806da99ea364cdd` (`docs: mark OBS verification task complete`). Mẫu T017 chạy ở `780f85f`, trước commit docs-only `69b79b0`; production assets không đổi giữa hai commit này.
+- Benchmark dùng `FrameAnnotator` thật, synthetic BGRA 1920×1080, 3 warm-up + 20 reps/N, build **Debug**. Browser dùng nguyên `ReTran.App/wwwroot/overlay-feed/overlay.js` và `overlay.css` tại commit đo.
+- Không sửa production behavior, không tối ưu để làm số đẹp và không loại mẫu nào khỏi bảng. Máy dev không được cô lập khỏi tải nền; các số dưới đây không phải quiet-machine baseline.
+
+### Annotate 63 box — tất cả mẫu T017/T018
+
+Lệnh chạy từ repo root cho mỗi mẫu T018 (không `-c Release`, output xác nhận `Debug build`):
+
+```powershell
+dotnet run --project "Tools/Perf/annotbench/annotbench.csproj"
+```
+
+| Mẫu | avg (ms/khung) | p50 (ms) | min (ms) | So budget avg ≤40 ms |
+| --- | ---: | ---: | ---: | --- |
+| T017, đã báo trong `task-17-report.md` | 39.93 | 35.91 | 34.10 | PASS sát ngưỡng (+0.07 ms headroom) |
+| T018 run 1 | 31.42 | 30.89 | 29.16 | PASS |
+| T018 run 2 | 66.25 | 69.53 | 46.92 | **FAIL** |
+| T018 run 3 | 54.29 | 58.22 | 36.82 | **FAIL** |
+| T018 run 4 | 34.36 | 31.90 | 30.55 | PASS |
+| T018 run 5 | 44.10 | 39.82 | 33.96 | **FAIL** |
+
+- Năm mẫu T018 có avg trải **31.42–66.25 ms**; **3/5 vượt 40 ms**. Tính cả T017 thì **3/6 mẫu vượt**. Do đó **không xác nhận được gate annotate ổn định ≤40 ms**; mẫu T017 39.93 ms không được dùng như bằng chứng ổn định.
+- Đây là kết quả đo biến động thật, không phải số đã chọn lọc hay làm tròn để pass. Cần một defect/investigation riêng nếu muốn tối ưu hoặc đổi production; mọi fix phải có tests/review và đo lại variance.
+- Log T017: `%LOCALAPPDATA%\Temp\opencode\obs-overlay-parity-tests\annotbench.log`. Log T018: `%LOCALAPPDATA%\Temp\opencode\obs-overlay-parity-t018\annotbench-t018-run{1..5}.log`.
+
+### Chromium thật — computed style và renderer acceptance
+
+- Browser: **Chrome/Chromium 156.0.8078.76**, headless, điều khiển bằng CDP với profile riêng trong TEMP. Chỉ `EventSource` được fake để phát payload xác định; DOM renderer, CSS, font-fit, resize/RAF đều là production assets thật. CSS và JS đều trả HTTP 200.
+- Reference frame 1920×1080, viewport 1000×1000, box normalized `(0.5,0.5,0.5,0.5)`:
+
+| Check | Kết quả đo |
+| --- | --- |
+| Box rect | **`(500,500,500,281.25)`** — đúng reference, trong ±1 px |
+| Pill rect | `(504,504,496,273.25)`; actual inset trái/trên/phải/dưới = `4/4/0/4` px |
+| Computed pill | `left=4px`, `top=4px`, `right=0px`, `bottom=4px`, `inset=4px 0px 4px 4px` |
+| Alignment | `text-align:left`, `align-items:flex-start`, `justify-content:flex-start` |
+| Default ticks / text | 4 tick; `Xin chào` |
+
+- Resize cùng payload 1000×1000 → 800×600: box **`(400,300,400,225)`**, `messageCount` vẫn **1**. Viewport 16:9 1280×720: box **`(640,360,640,360)`**, vẫn `messageCount=1`.
+- Resize về 640×640 với payload mới nhất frame 1280×720: box **`(160,230,320,180)`**, text `Mới nhất`, không còn text `Cũ`; `messageCount=3` đúng số payload đã phát.
+- `cornerTicks=false` → **0 tick**; explicit `true` → **4 tick**; field vắng → **4 tick**. Pill rect, text và computed style giữ nguyên giữa ba payload.
+- Mọi checkpoint đều `invalidStyles=[]`, rects hữu hạn; không có `NaN`/`Infinity` trong inline style. `consoleErrors=[]`, `pageErrors=[]`; tổng hợp `allPass=true`.
+- Ảnh: `chromium-reference.png`, `chromium-latest-resize.png`, `chromium-ticks-off.png`, `chromium-ticks-default.png`. Raw JSON: `chromium-evidence.json`; tất cả nằm trong thư mục evidence T018 nêu trên. **Đây là Chromium evidence, không tự thân là OBS manual acceptance.**
+
+Lệnh chạy (harness session-scoped ngoài repo):
+
+```powershell
+$evidence = Join-Path $env:LOCALAPPDATA "Temp\opencode\obs-overlay-parity-t018"
+node "$evidence\browser-server.cjs" "$PWD\ReTran.App\wwwroot\overlay-feed" 49318
+node "$evidence\chromium-acceptance.cjs"
+```
+
+### OBS proper — Browser Source + SSE thật + screenshot pixel checks
+
+- OBS desktop **33.0.3**, `obs-browser` 2.27.6 / CEF 150.0.7871.287, WebSocket 5.7.6. Chạy từ bản sao **portable** trong `%LOCALAPPDATA%\Temp\opencode\obs-overlay-parity-t018\obs-portable`; profile `T018`, config và logs nằm dưới bản portable này, không dùng scene collection/settings OBS thật của user.
+- Browser Source thật trỏ tới HTTP server phục vụ nguyên production assets. Khác harness Chromium, đường OBS dùng **SSE `/events` thật**, payload được thay bằng HTTP POST; không fake `EventSource`. Scene/input được tạo và resize qua OBS WebSocket; ảnh lấy bằng `GetSourceScreenshot` ở đúng kích thước source.
+- `GetVersion`, `GetInputSettings`, kích thước video 1000×1000@30 và một SSE client đều được xác nhận. Request-level `requestPass=true`; resize không có payload mới giữ `payloadWrites=1`, `eventWrites=1`.
+
+| OBS screenshot | Kết quả pixel/render thật |
+| --- | --- |
+| Reference 1000×1000 | 4 connected teal components, 176 px; extents `(500,500)…(999,780)` ⇒ box raster 500×281 px, khớp `(500,500,500,281.25)` ±1 px. Pill/text đều hiện |
+| Resize 800×600, không payload mới | 4 components; extents `(400,300)…(799,524)` ⇒ 400×225 px; `payloadWrites/eventWrites` vẫn `1/1` |
+| Latest payload + resize 640×640 | 4 components; extents `(160,230)…(479,409)` ⇒ 320×180 px; text `Mới nhất` |
+| `cornerTicks=false` | **0 teal pixel / 0 component**; pill và text vẫn hiện |
+| Explicit `true` và field vắng | Mỗi trường hợp **176 teal pixel / 4 components**, cùng extents `(160,230)…(479,409)` |
+
+- Off/on có **0 pixel khác nhau ngoài bốn vùng tick 12×12**; pill/text không đổi. Ảnh explicit-on và missing-flag byte-identical (SHA-256 `F88B4F7E…B415`). Pixel analyzer trả `referencePass/resizePass/latestPass/offPass/onPass/missingPass/obsPixelPass=true`.
+- Raw evidence: `obs-evidence.json`, `obs-pixel-evidence.json`, `obs-reference.png`, `obs-resize.png`, `obs-latest-resize.png`, `obs-ticks-{off,on,missing}.png` trong thư mục evidence T018.
+
+Lệnh chính của acceptance OBS (sau khi copy installation vào TEMP và tạo profile/config portable):
+
+```powershell
+node "$evidence\obs-server.cjs" "$PWD\ReTran.App\wwwroot\overlay-feed" 49321
+& "$evidence\obs-portable\bin\64bit\obs64.exe" --portable --multi --disable-updater `
+  --disable-shutdown-check --disable-missing-files-check --profile T018 `
+  --websocket_port 49320 --websocket_ipv4_only --websocket_debug
+node "$evidence\obs-acceptance.cjs"
+& "$evidence\analyze-obs-images.ps1"
+```
+
+### Giới hạn còn lại
+
+1. Annotate là micro-benchmark synthetic với tải nền không kiểm soát, không phải đo app-driven game + streaming; variance vượt budget là blocker của kết luận ổn định, chưa được quy thành regression do feature này nếu chưa có A/B điều tra.
+2. Chromium chạy headless với SSE fake; OBS proper chạy desktop với SSE thật nhưng screenshot nền đen, chưa composite lên game. Không stream/record và không đo CPU/RAM/VRAM trong task này.
+3. Không chạy checklist OBS thủ công bằng thao tác UI, không kiểm chứng độ trễ tương tác trên stream/record. Những mục manual đó vẫn **chưa chạy**; evidence ở đây là Chromium tự động và **OBS proper tự động qua WebSocket + rendered screenshots**, không được mở rộng thành manual/game acceptance.
+4. OBS/Chrome test processes và SSE server đã được đóng sau khi lấy evidence; không cài package mới và không thay đổi user OBS configuration.
