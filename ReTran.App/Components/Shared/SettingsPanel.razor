@@ -463,6 +463,16 @@
 </section>
 
 <section class="rt-sect">
+    <h3>@(L["deck.settings.section.overlay"])</h3>
+    <div class="rt-srow">
+        <span>@(L["deck.settings.overlay.cornerTicks"])</span>
+        <input type="checkbox" @bind="_overlayCornerTicks" @bind:after="SaveOverlayCornerTicks"
+               aria-label="@(L["deck.settings.overlay.cornerTicks"])" />
+        <p class="rt-hint">@(L["deck.settings.overlay.cornerTicksHint"])</p>
+    </div>
+</section>
+
+<section class="rt-sect">
     <h3>@(L["deck.settings.section.look"])</h3>
     <div class="rt-srow">
         <span>@(L["deck.settings.theme"])</span>
@@ -537,6 +547,7 @@
     private bool _checking;
     private string _themeSetting = "system";
     private bool _appearanceLoaded;
+    private bool _overlayCornerTicks = true;
 
     // OCR model manager: null = chưa nạp catalog; _ocrBusy chặn bấm chồng khi RPC đang chạy.
     private static readonly TimeSpan OcrDownloadPollInterval = TimeSpan.FromSeconds(2);
@@ -627,6 +638,7 @@
         _mergeGapText = FormatThreshold(current.OcrMergeGap);
         _mergeHeightText = FormatThreshold(current.OcrMergeHeight);
         _mergeOverlapText = FormatThreshold(current.OcrMergeOverlap);
+        _overlayCornerTicks = current.OverlayCornerTicks;
         _llmMode = current.LlmMode;
         _llmBaseUrl = current.LlmBaseUrl;
         _llmApiKey = current.LlmApiKey ?? string.Empty;
@@ -720,6 +732,19 @@
         catch (Exception)
         {
             _statusKind = "saveFailed";
+        }
+    }
+
+    // Chỉ lưu preference; pipeline và frame của phiên hiện tại giữ nguyên tới core.start tiếp theo.
+    private void SaveOverlayCornerTicks()
+    {
+        try
+        {
+            SettingsStore.Update(current => current with { OverlayCornerTicks = _overlayCornerTicks });
+        }
+        catch (Exception)
+        {
+            // Ghi file fail không được phá UI — giữ lựa chọn trong RAM cho lần start sau.
         }
     }
 
