@@ -1181,6 +1181,40 @@ dotnet run --project "Tools/Perf/annotbench/annotbench.csproj"
 - Đây là kết quả đo biến động thật, không phải số đã chọn lọc hay làm tròn để pass. Cần một defect/investigation riêng nếu muốn tối ưu hoặc đổi production; mọi fix phải có tests/review và đo lại variance.
 - Log T017: `%LOCALAPPDATA%\Temp\opencode\obs-overlay-parity-tests\annotbench.log`. Log T018: `%LOCALAPPDATA%\Temp\opencode\obs-overlay-parity-t018\annotbench-t018-run{1..5}.log`.
 
+### A/B diagnosis — baseline `42fb3d7` so với feature (2026-12-03)
+
+- Baseline `42fb3d7` chạy trong detached worktree riêng; feature chạy tại `7b9a4e5` (docs-only sau production `69b79b0`). Cả hai forced rebuild **Debug**, .NET SDK 10.0.404, 0 warnings/0 errors, output và TEMP/TMP riêng; không sửa user master checkout.
+- Mười cặp A/B dùng cùng exact `dotnet run --project "Tools/Perf/annotbench/annotbench.csproj"`, pair lẻ baseline→feature và pair chẵn feature→baseline. Tất cả 20/20 run exit 0; không loại sample.
+
+| Thống kê 63-box run averages | Baseline | Feature |
+| --- | ---: | ---: |
+| Mean | 36.357 ms | 33.054 ms |
+| Median | 29.575 ms | 29.105 ms |
+| Min–max | 27.70–67.07 ms | 27.67–50.54 ms |
+| Runs avg >40 ms | 2/10 | 1/10 |
+
+- Paired delta feature−baseline: mean **−3.303 ms**, median **+0.065 ms**; mỗi bên nhanh hơn **5/10 pairs**. Mean bị kéo bởi baseline outliers; paired distribution không cho thấy feature regression.
+- CPU toàn máy trước/sau tương quan với avg63 ở **r=0.709** cho 20 runs (baseline 0.805, feature 0.569). Cả hai bên đều có outliers khi tải tăng; đây là quan sát tương quan, không phải attribution nhân quả cho một process.
+- Hot-path chỉ thêm `if (snapshot.CornerTicks)` trước `DrawTicks`, default `true`; benchmark và phần drawing còn lại giống nhau. Probe 63-box cho JPEG **byte-identical** 281.931 byte, SHA-256 `9A7100E9ACB536F2F894A9FB3747344ACF8248AA37F59437F7CC7D2BC5FEBBE0` ở cả hai commits.
+- Kết luận giới hạn: **không phát hiện regression lớn do feature và loại trừ stale build/input mismatch cho A/B này**. Evidence ủng hộ time-varying host contention/scheduling làm latency dao động; không loại trừ delta nhỏ dưới noise floor và không chứng minh budget trong mọi môi trường.
+- Raw commands/logs/JSON: `%LOCALAPPDATA%\Temp\opencode\obs-overlay-parity-t018-diagnosis\evidence\` (`ab-runs.json`, `ab-summary.json`, `build-order.json`, `hash-comparison.json` và từng `ab-run-*.log`). Toàn bộ 20 mẫu avg/p50/min được giữ trong `task-18-report.md`.
+
+### Bounded quiet-window verification (2026-12-03)
+
+- Không kill, đổi priority hay thao tác lên unrelated workloads. Quiet admission được chốt trước khi chạy: 7 samples CPU 1 giây, yêu cầu **mean ≤35% và max ≤50%**. Window 16:39:02–16:39:10 (+07) có samples `26.04, 33.53, 30.70, 30.43, 28.75, 35.89, 45.98` ⇒ **mean 33.05%, max 45.98%, admitted**.
+- Chạy current feature `7b9a4e5`, Debug, exact command ở trên; tối đa năm batch, dừng ngay khi có ba avg63 liên tiếp ≤40 ms. Mọi batch đều được giữ, kể cả batch fail đầu window.
+
+| Batch | Start (+07) | avg63 (ms) | p50 (ms) | min (ms) | CPU trước→sau | Kết quả / chuỗi PASS |
+| ---: | --- | ---: | ---: | ---: | --- | --- |
+| 1 | 16:42:55.431 | **40.56** | 31.44 | 26.01 | 28.70→29.09% | **FAIL** / 0 |
+| 2 | 16:43:12.293 | **27.42** | 27.43 | 26.69 | 28.69→42.68% | PASS / 1 |
+| 3 | 16:43:30.015 | **28.95** | 28.35 | 26.42 | 21.82→17.69% | PASS / 2 |
+| 4 | 16:43:48.741 | **27.88** | 27.79 | 26.51 | 20.41→35.14% | PASS / 3 |
+
+- Cả 4/4 batch exit 0; batch 5 **không chạy** vì tiêu chí dừng đã đạt. Ba kết quả liên tiếp **27.42 / 28.95 / 27.88 ms** xác lập **VERIFIED cho bounded quiet window này**. Batch 1 40.56 ms vẫn là FAIL và không bị loại; các mẫu variance trước ở bảng trên cũng được giữ nguyên.
+- Đây không phải tuyên bố budget pass dưới tải cao hoặc game + streaming. Phạm vi pass chỉ là ba batch liên tiếp trong window với admission và load observations đã ghi.
+- Raw evidence: `%LOCALAPPDATA%\Temp\opencode\obs-overlay-parity-t018-quiet\evidence\` (`quiet-admission.json`, `quiet-batches.json`, `quiet-outcome.json`, `quiet-batch-{1..4}.{log,json}`, `quiet-console.log`). Runner: `%LOCALAPPDATA%\Temp\opencode\obs-overlay-parity-t018-quiet\invoke-quiet.ps1`.
+
 ### Chromium thật — computed style và renderer acceptance
 
 - Browser: **Chrome/Chromium 156.0.8078.76**, headless, điều khiển bằng CDP với profile riêng trong TEMP. Chỉ `EventSource` được fake để phát payload xác định; DOM renderer, CSS, font-fit, resize/RAF đều là production assets thật. CSS và JS đều trả HTTP 200.
@@ -1238,7 +1272,7 @@ node "$evidence\obs-acceptance.cjs"
 
 ### Giới hạn còn lại
 
-1. Annotate là micro-benchmark synthetic với tải nền không kiểm soát, không phải đo app-driven game + streaming; variance vượt budget là blocker của kết luận ổn định, chưa được quy thành regression do feature này nếu chưa có A/B điều tra.
+1. Annotate là micro-benchmark synthetic với tải nền không kiểm soát, không phải đo app-driven game + streaming. Các mẫu variance vượt budget được giữ nguyên; A/B không ủng hộ regression lớn do feature nhưng không xóa những failures đó. Quiet-window VERIFIED chỉ áp cho ba batch liên tiếp trong window đã ghi (batch 1 vẫn 40.56 ms FAIL), không suy ra pass dưới tải cao, mọi quiet window khác hoặc game + streaming.
 2. Chromium chạy headless với SSE fake; OBS proper chạy desktop với SSE thật nhưng screenshot nền đen, chưa composite lên game. Không stream/record và không đo CPU/RAM/VRAM trong task này.
 3. Không chạy checklist OBS thủ công bằng thao tác UI, không kiểm chứng độ trễ tương tác trên stream/record. Những mục manual đó vẫn **chưa chạy**; evidence ở đây là Chromium tự động và **OBS proper tự động qua WebSocket + rendered screenshots**, không được mở rộng thành manual/game acceptance.
 4. OBS/Chrome test processes và SSE server đã được đóng sau khi lấy evidence; không cài package mới và không thay đổi user OBS configuration.
