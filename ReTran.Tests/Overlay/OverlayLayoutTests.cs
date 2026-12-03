@@ -55,6 +55,24 @@ public class OverlayLayoutTests
         Assert.Equal(281.25, box.H, 3);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Subtitle_PreservesFrameCornerTicksFlag(bool cornerTicks)
+    {
+        OverlayFrame frame = Frame((0.1, 0.2, 0.3, 0.05, "HELLO", "Xin chào")) with
+        {
+            CornerTicks = cornerTicks,
+        };
+
+        DrawBox box = Assert.Single(OverlayLayout.Render(frame, 1920, 1080));
+
+        // Keep the missing contract as a runnable RED instead of a compile error masking other tests.
+        var property = typeof(DrawBox).GetProperty("CornerTicks");
+        Assert.NotNull(property);
+        Assert.Equal(cornerTicks, Assert.IsType<bool>(property!.GetValue(box)));
+    }
+
     [Fact]
     public void Subtitle_SkipsEmptyTranslation()
     {

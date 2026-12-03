@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Drawing;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -11,6 +12,7 @@ using ReTran_App.Core;
 using ReTran_App.Data;
 using ReTran_App.Services;
 using ReTran_App.Services.OverlayFeed;
+using ReTran_App.Services.OverlayWindow;
 
 namespace ReTran.Tests;
 
@@ -253,6 +255,16 @@ public sealed class OverlayFeedServerTests
         return doc.RootElement.GetProperty("seq").GetInt64();
     }
 
+    private static bool CornerTicksOf(string payload)
+    {
+        using var doc = JsonDocument.Parse(payload);
+        Assert.True(doc.RootElement.TryGetProperty("cornerTicks", out JsonElement flag),
+            $"Expected a root cornerTicks field in the SSE payload: {payload}");
+        Assert.True(flag.ValueKind is JsonValueKind.True or JsonValueKind.False,
+            $"Expected cornerTicks to be a JSON boolean: {payload}");
+        return flag.GetBoolean();
+    }
+
     // One frame holding a single named box — the name is what a test matches the SSE payload against.
     // Một khung hình chứa đúng một box có tên — tên là thứ test dùng để so với payload SSE.
     private static OverlayFrame FrameWithBox(string text) => new(1920, 1080, DateTime.UtcNow,
@@ -349,6 +361,8 @@ public sealed class OverlayFeedServerTests
         var payload = await ReadNextDataLineAsync(reader);
 
         using var doc = JsonDocument.Parse(payload);
+        Assert.Equal(0, doc.RootElement.GetProperty("frameWidth").GetInt32());
+        Assert.Equal(0, doc.RootElement.GetProperty("frameHeight").GetInt32());
         Assert.Empty(doc.RootElement.GetProperty("boxes").EnumerateArray());
     }
 
@@ -372,6 +386,8 @@ public sealed class OverlayFeedServerTests
         var payload = await ReadNextDataLineAsync(reader);
         using var doc = JsonDocument.Parse(payload);
         Assert.True(doc.RootElement.GetProperty("seq").GetInt64() > 0);
+        Assert.Equal(1920, doc.RootElement.GetProperty("frameWidth").GetInt32());
+        Assert.Equal(1080, doc.RootElement.GetProperty("frameHeight").GetInt32());
         var box = doc.RootElement.GetProperty("boxes")[0];
         Assert.Equal(0.5, box.GetProperty("x").GetDouble());
         Assert.Equal(0.25, box.GetProperty("y").GetDouble());
@@ -383,6 +399,82 @@ public sealed class OverlayFeedServerTests
         var para = doc.RootElement.GetProperty("boxes")[1];
         Assert.Equal("D", para.GetProperty("translated").GetString());
         Assert.True(para.GetProperty("paragraph").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Events_PublishesRootCornerTicksFromSessionFrame(bool cornerTicks)
+    {
+        var state = new OverlayState();
+        await using var server = new OverlayFeedServer(state, FreePort());
+        await server.StartAsync(CancellationToken.None);
+
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        await using var events = await SseCollector.OpenAsync(http, server.Port);
+        await events.NextEventAsync("initial snapshot");
+
+        state.Publish(FrameWithBox("ticks") with { CornerTicks = cornerTicks });
+
+        string payload = await events.NextBoxEventAsync("frame with the session tick flag");
+        Assert.Equal(cornerTicks, CornerTicksOf(payload));
+    }
+
+    [Fact]
+    public async Task Events_EmptyPayloads_DefaultCornerTicksTrue()
+    {
+        var state = new OverlayState();
+        await using var server = new OverlayFeedServer(state, FreePort());
+        await server.StartAsync(CancellationToken.None);
+
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        await using var events = await SseCollector.OpenAsync(http, server.Port);
+        string initial = await events.NextEventAsync("initial empty snapshot");
+
+        state.Publish(FrameWithBox("ticks-off") with { CornerTicks = false });
+        await events.NextBoxEventAsync("non-empty frame before Clear");
+        state.Clear();
+        string cleared = await events.NextEventAsync("empty Clear payload");
+
+        Assert.Equal(0, BoxCount(initial));
+        Assert.True(CornerTicksOf(initial));
+        Assert.Equal(0, BoxCount(cleared));
+        Assert.True(CornerTicksOf(cleared));
+    }
+
+    [Fact]
+    public async Task SettingsChangeAfterPayload_KeepsSessionFrameNativeAndObsOutput()
+    {
+        await using var harness = new PipelineFeedHarness();
+        harness.Settings.Save(harness.Settings.Load() with { OverlayCornerTicks = false });
+        await harness.Server.StartAsync(CancellationToken.None);
+
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        await using var events = await SseCollector.OpenAsync(http, harness.Server.Port);
+        await events.NextEventAsync("snapshot before the pipeline ran");
+        await harness.StartPipelineAsync();
+        harness.StartNativeOverlay();
+        harness.PushTranslatedFrame("HELLO", cornerTicks: false);
+        string beforeChange = await events.NextBoxEventAsync("session frame before the setting change");
+        Assert.NotNull(harness.State.Latest);
+        OverlayFrame sessionFrame = harness.State.Latest!;
+        Assert.Equal(1, harness.NativeHost.DrawCount);
+        using Bitmap nativeBefore = harness.NativeHost.Snapshot();
+
+        harness.Settings.Save(harness.Settings.Load() with { OverlayCornerTicks = true });
+
+        Assert.Same(sessionFrame, harness.State.Latest);
+        await events.AssertSilenceAsync(TimeSpan.FromMilliseconds(300),
+            "changing the tick preference must not publish a mid-session OBS update");
+        using Bitmap nativeAfter = harness.NativeHost.Snapshot();
+        await using var lateEvents = await SseCollector.OpenAsync(http, harness.Server.Port);
+        string currentSnapshot = await lateEvents.NextBoxEventAsync("current OBS snapshot after the setting change");
+
+        Win32OverlayHostRenderTests.AssertBitmapsEqual(nativeBefore, nativeAfter);
+        Assert.False(sessionFrame.CornerTicks);
+        Assert.False(CornerTicksOf(beforeChange));
+        Assert.False(CornerTicksOf(currentSnapshot));
+        Assert.Equal("HELLO", FirstBoxText(currentSnapshot));
     }
 
     [Fact]
@@ -615,7 +707,11 @@ public sealed class OverlayFeedServerTests
         Assert.Equal("A", FirstBoxText(await events.NextEventAsync("published box A")));
 
         visibility.Shown = false; // one edge ⇒ exactly one clear payload / một edge ⇒ đúng một payload xóa
-        Assert.Equal(0, BoxCount(await events.NextEventAsync("the hidden edge")));
+        string hidden = await events.NextEventAsync("the hidden edge");
+        using var hiddenDoc = JsonDocument.Parse(hidden);
+        Assert.Equal(0, hiddenDoc.RootElement.GetProperty("frameWidth").GetInt32());
+        Assert.Equal(0, hiddenDoc.RootElement.GetProperty("frameHeight").GetInt32());
+        Assert.Empty(hiddenDoc.RootElement.GetProperty("boxes").EnumerateArray());
 
         for (var i = 0; i < 3; i++)
         {
@@ -1061,6 +1157,8 @@ public sealed class OverlayFeedServerTests
         public PipelineController Pipeline { get; }
         public OverlayVisibility Visibility { get; }
         public OverlayFeedServer Server { get; }
+        public RecordingNativeHost NativeHost { get; } = new();
+        public OverlayWindowService NativeWindow { get; }
 
         public PipelineFeedHarness()
         {
@@ -1081,6 +1179,15 @@ public sealed class OverlayFeedServerTests
                 new TranslationCache(new RetranDbContext(dbOptions)),
                 State,
                 NullLogger<PipelineController>.Instance);
+            NativeWindow = new OverlayWindowService(
+                State,
+                Pipeline,
+                NativeHost,
+                new FixedAnchorTracker(),
+                new NoopForegroundWatcher(),
+                Settings,
+                NullLogger<OverlayWindowService>.Instance,
+                redrawInterval: TimeSpan.Zero);
             Visibility = new OverlayVisibility(Settings, Pipeline, NullLogger<OverlayVisibility>.Instance);
             Server = new OverlayFeedServer(State, FreePort(), visibility: Visibility);
         }
@@ -1088,30 +1195,95 @@ public sealed class OverlayFeedServerTests
         public Task StartPipelineAsync()
             => Pipeline.StartAsync(new SourceSelection(UseWindow: false, Monitor: 0, HwndHex: null), CancellationToken.None);
 
+        public void StartNativeOverlay()
+        {
+            NativeWindow.SetEnabled(true);
+            NativeWindow.TickAnchor();
+        }
+
         /// <summary>
         /// Pushes one <c>frame.translated</c> through the wired handler so the feed has real boxes to
         /// lose. Đẩy một <c>frame.translated</c> qua handler đã gắn để feed có box thật cần mất.
         /// </summary>
-        public void PushTranslatedFrame(string text) => Peer.RaiseNotification("frame.translated", new JsonObject
+        public void PushTranslatedFrame(string text, bool? cornerTicks = null)
         {
-            ["seq"] = 1,
-            ["w"] = 1920,
-            ["h"] = 1080,
-            ["boxes"] = new JsonArray(new JsonObject
+            var payload = new JsonObject
             {
-                ["x"] = 0.10, ["y"] = 0.20, ["w"] = 0.30, ["h"] = 0.05,
-                ["text"] = text, ["translated"] = "dịch của " + text,
-            }),
-        });
+                ["seq"] = 1,
+                ["w"] = 1920,
+                ["h"] = 1080,
+                ["boxes"] = new JsonArray(new JsonObject
+                {
+                    ["x"] = 0.10, ["y"] = 0.20, ["w"] = 0.30, ["h"] = 0.05,
+                    ["text"] = text, ["translated"] = "dịch của " + text,
+                }),
+            };
+            if (cornerTicks is bool enabled) payload["cornerTicks"] = enabled;
+            Peer.RaiseNotification("frame.translated", payload);
+        }
 
         public async ValueTask DisposeAsync()
         {
+            NativeWindow.Dispose();
             await Server.DisposeAsync();
             Visibility.Dispose();
             try { File.Delete(_settingsPath); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
+    }
+
+    /// <summary>
+    /// Native output boundary: OverlayWindowService owns the Draw call, while this host keeps the
+    /// bitmap produced by the real Win32 drawing routine as the currently visible native output.
+    /// </summary>
+    private sealed class RecordingNativeHost : IOverlayHost
+    {
+        private Bitmap? _current;
+
+        public bool IsCreated { get; private set; }
+        public int DrawCount { get; private set; }
+
+        public void Create() => IsCreated = true;
+
+        public void Show(int x, int y, int width, int height) { }
+
+        public void Hide() { }
+
+        public void Draw(IReadOnlyList<DrawBox> boxes)
+        {
+            DrawCount++;
+            Bitmap next = Win32OverlayHostRenderTests.Render([.. boxes]);
+            _current?.Dispose();
+            _current = next;
+        }
+
+        public Bitmap Snapshot()
+        {
+            Assert.NotNull(_current);
+            return (Bitmap)_current!.Clone();
+        }
+
+        public void Dispose()
+        {
+            _current?.Dispose();
+            _current = null;
+        }
+    }
+
+    private sealed class FixedAnchorTracker : IAnchorTracker
+    {
+        public (int X, int Y, int Width, int Height)? GetAnchorRect(SourceSelection source) =>
+            (0, 0, 1280, 720);
+
+        public bool IsSourceForeground(SourceSelection source, nint? foregroundWindow = null) => true;
+    }
+
+    private sealed class NoopForegroundWatcher : IForegroundWatcher
+    {
+        public void Start(Action<nint> onForegroundChanged) { }
+
+        public void Dispose() { }
     }
 
     private sealed class FakeCorePeer : ICorePeer

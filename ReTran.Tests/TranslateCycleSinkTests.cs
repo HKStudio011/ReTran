@@ -202,6 +202,24 @@ public class TranslateCycleSinkTests
     }
 
     [Fact]
+    public async Task Cycle_CornerTicksDefaultTrue_MatchesSnapshotAndWire()
+    {
+        var notifier = new StubNotifier();
+        var snapshot = new AnnotationSnapshot();
+        var sink = Create(new StubTranslator(), new StubCache(), notifier, snapshot: snapshot);
+
+        await sink.OnCycleAsync(1, 1000, 500, Result(), CancellationToken.None);
+
+        AnnotSnapshot? latest = snapshot.TryGet();
+        Assert.NotNull(latest);
+        (bool? Wire, bool? Snapshot) expected = (true, true);
+        (bool? Wire, bool? Snapshot) actual = (
+            notifier.Single("frame.translated")?["cornerTicks"]?.GetValue<bool>(),
+            latest!.CornerTicks);
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
     public async Task Cycle_MergedSpot_SingleBoxWithParagraphFlag()
     {
         var n = new StubNotifier();

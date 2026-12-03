@@ -366,12 +366,14 @@ public sealed class PipelineController : IPipelineControl
     /// and the given source: OCR/capture rhythm (<c>ocrFps</c>/<c>captureFps</c>) and the
     /// configured det/rec pair — which Core verifies against the sidecar catalog before any
     /// loop starts — plus the persisted engine overrides as <c>ocr.params</c> whenever any are
-    /// set (Core drops unknown keys).
+    /// set (Core drops unknown keys). The persisted corner-tick choice is captured as
+    /// <c>overlay.cornerTicks</c> for this session.
     /// Đảm bảo core đang chạy, gắn handler Core→App một lần, rồi gửi <c>core.start</c> dựng từ
     /// cài đặt đã lưu (qua <see cref="AppSettingsService.Load"/>) và nguồn đã cho: nhịp
     /// OCR/capture (<c>ocrFps</c>/<c>captureFps</c>) và cặp det/rec đã cấu hình — Core kiểm tra
     /// cặp này với catalog sidecar trước khi loop nào chạy — kèm các tham số engine đã lưu dưới
-    /// dạng <c>ocr.params</c> khi có ghi đè (khóa lạ bị Core bỏ).
+    /// dạng <c>ocr.params</c> khi có ghi đè (khóa lạ bị Core bỏ). Tùy chọn tick góc đã lưu được
+    /// chụp vào <c>overlay.cornerTicks</c> cho phiên này.
     /// </summary>
     /// <remarks>
     /// Starting a session clears the wire-seq guard before <c>core.start</c> is sent, because Core
@@ -553,6 +555,7 @@ public sealed class PipelineController : IPipelineControl
                     : new JsonObject { ["kind"] = "screen", ["monitor"] = source.Monitor },
                 ["translate"] = translate,
                 ["ocr"] = ocr,
+                ["overlay"] = new JsonObject { ["cornerTicks"] = settings.OverlayCornerTicks },
                 ["ocrFps"] = settings.OcrFps,
                 ["captureFps"] = settings.CaptureFps,
             };
@@ -1484,7 +1487,8 @@ public sealed class PipelineController : IPipelineControl
             ReadInt(p, "w"),
             ReadInt(p, "h"),
             DateTime.UtcNow,
-            boxes));
+            boxes,
+            ReadBool(p, "cornerTicks", fallback: true)));
     }
 
     private void HandlePipelineState(JsonNode? @params)

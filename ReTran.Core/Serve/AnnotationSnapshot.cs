@@ -22,7 +22,8 @@ public sealed record AnnotBox(double X, double Y, double W, double H, string Tex
 /// <param name="FrameWidth">Captured frame width in pixels. Chiều rộng khung chụp (pixel).</param>
 /// <param name="FrameHeight">Captured frame height in pixels. Chiều cao khung chụp (pixel).</param>
 /// <param name="Boxes">All visible text regions (may be empty). Toàn bộ vùng text đang thấy (có thể rỗng).</param>
-public sealed record AnnotSnapshot(int FrameWidth, int FrameHeight, IReadOnlyList<AnnotBox> Boxes);
+/// <param name="CornerTicks">Whether this snapshot requests four corner ticks around its text boxes. Snapshot này có yêu cầu bốn tick góc quanh các hộp văn bản hay không.</param>
+public sealed record AnnotSnapshot(int FrameWidth, int FrameHeight, IReadOnlyList<AnnotBox> Boxes, bool CornerTicks = true);
 
 /// <summary>
 /// Thread-safe hand-off slot between the translation cycle (writer) and the annotation loop
@@ -41,11 +42,13 @@ public sealed class AnnotationSnapshot
     /// <param name="frameWidth">Captured frame width in pixels. Chiều rộng khung chụp (pixel).</param>
     /// <param name="frameHeight">Captured frame height in pixels. Chiều cao khung chụp (pixel).</param>
     /// <param name="boxes">Text regions (copied, so callers may reuse their list). Vùng text (được sao chép, người gọi dùng lại list cũng không sao).</param>
+    /// <param name="cornerTicks">Whether this snapshot requests four corner ticks around its text boxes. Snapshot này có yêu cầu bốn tick góc quanh các hộp văn bản hay không.</param>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="boxes"/> is null. Ném khi <paramref name="boxes"/> là null.</exception>
-    public void Publish(int frameWidth, int frameHeight, IReadOnlyList<AnnotBox> boxes)
+    public void Publish(int frameWidth, int frameHeight, IReadOnlyList<AnnotBox> boxes,
+        bool cornerTicks = true)
     {
         ArgumentNullException.ThrowIfNull(boxes);
-        var snapshot = new AnnotSnapshot(frameWidth, frameHeight, boxes.ToArray());
+        var snapshot = new AnnotSnapshot(frameWidth, frameHeight, boxes.ToArray(), cornerTicks);
         lock (_sync) _latest = snapshot;
     }
 

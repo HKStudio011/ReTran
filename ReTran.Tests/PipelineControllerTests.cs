@@ -98,6 +98,35 @@ public class PipelineControllerTests : IDisposable
     }
 
     [Fact]
+    public async Task Start_OverlayCornerTicksChange_AppliesOnlyToNextSession()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { OverlayCornerTicks = false });
+        PipelineController controller = CreateController(peer, new OverlayState());
+        var source = new SourceSelection(UseWindow: false, Monitor: 0, HwndHex: null);
+
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonObject firstStart = Assert.Single(peer.Calls).Params!.AsObject();
+        JsonNode? firstOverlay = firstStart["overlay"];
+        Assert.NotNull(firstOverlay);
+        Assert.False(firstOverlay!["cornerTicks"]!.GetValue<bool>());
+
+        // The RPC payload belongs to the active session; saving a newer preference cannot rewrite it.
+        settings.Save(settings.Load() with { OverlayCornerTicks = true });
+        Assert.Single(peer.Calls, call => call.Method == "core.start");
+        Assert.False(firstOverlay["cornerTicks"]!.GetValue<bool>());
+
+        await controller.StopAsync(CancellationToken.None);
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonObject nextStart = peer.Calls.Last(call => call.Method == "core.start").Params!.AsObject();
+        Assert.True(nextStart["overlay"]!["cornerTicks"]!.GetValue<bool>());
+        Assert.False(firstOverlay["cornerTicks"]!.GetValue<bool>());
+    }
+
+    [Fact]
     public async Task Start_SendsConfiguredOcrPair_FromSettings()
     {
         var peer = new FakeCorePeer { IsStarted = true };
@@ -305,6 +334,44 @@ public class PipelineControllerTests : IDisposable
         Assert.Equal("Xin chào", frame.Boxes[0].Translated);
         // translated:null keeps the source text so UI/OBS always have something to show.
         Assert.Equal("PENDING", frame.Boxes[1].Translated);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(null, true)]
+    public async Task FrameTranslated_CornerTicks_BecomesOverlayFrameOrDefaultsTrue(
+        bool? cornerTicks, bool expected)
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var overlay = new OverlayState();
+        PipelineController controller = CreateController(peer, overlay);
+        await controller.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+
+        RaiseTranslatedFrame(peer, cornerTicks);
+
+        Assert.NotNull(overlay.Latest);
+        Assert.Equal(expected, overlay.Latest!.CornerTicks);
+    }
+
+    [Fact]
+    public async Task FrameTranslated_SettingsChangeAfterPayload_DoesNotMutateCurrentSessionFrames()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { OverlayCornerTicks = false });
+        var overlay = new OverlayState();
+        PipelineController controller = CreateController(peer, overlay);
+        await controller.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+        RaiseTranslatedFrame(peer, cornerTicks: false);
+        Assert.NotNull(overlay.Latest);
+        OverlayFrame sessionFrame = overlay.Latest!;
+
+        settings.Save(settings.Load() with { OverlayCornerTicks = true });
+
+        Assert.Same(sessionFrame, overlay.Latest);
+        RaiseTranslatedFrame(peer, cornerTicks: false);
+        Assert.False(sessionFrame.CornerTicks);
+        Assert.False(overlay.Latest!.CornerTicks);
     }
 
     [Fact]
@@ -1864,8 +1931,9 @@ public class PipelineControllerTests : IDisposable
     /// a frame to lose. Đẩy một thông báo <c>frame.translated</c> qua handler đã gắn để overlay có
     /// khung hình cần xóa.
     /// </summary>
-    private static void RaiseTranslatedFrame(FakeCorePeer peer)
-        => peer.RaiseNotification("frame.translated", new JsonObject
+    private static void RaiseTranslatedFrame(FakeCorePeer peer, bool? cornerTicks = null)
+    {
+        var payload = new JsonObject
         {
             ["seq"] = 1,
             ["w"] = 1920,
@@ -1876,7 +1944,10 @@ public class PipelineControllerTests : IDisposable
                     ["x"] = 0.10, ["y"] = 0.20, ["w"] = 0.30, ["h"] = 0.05,
                     ["text"] = "HELLO", ["translated"] = "Xin chào",
                 }),
-        });
+        };
+        if (cornerTicks is bool enabled) payload["cornerTicks"] = enabled;
+        peer.RaiseNotification("frame.translated", payload);
+    }
 
     private sealed class FakeCorePeer : ICorePeer
     {

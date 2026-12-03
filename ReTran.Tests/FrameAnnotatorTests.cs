@@ -160,6 +160,58 @@ public class FrameAnnotatorTests
     }
 
     [Fact]
+    public void Annotate_CornerTicksFalse_SkipsOnlyTicks()
+    {
+        using Frame frame = SolidFrame(640, 360, 255, 255, 255);
+        var snapshot = new AnnotSnapshot(640, 360,
+            [new AnnotBox(0.1, 0.1, 0.3, 0.1, "Hello", "Xin chào")], CornerTicks: false);
+
+        AnnotatedFrame annotated = new FrameAnnotator().Annotate(frame, snapshot);
+        using Bitmap decoded = Decode(annotated.Jpeg);
+
+        Assert.Equal(640, decoded.Width);
+        Assert.Equal(360, decoded.Height);
+        int dark = 0, maxRun = 0;
+        int pxMin = int.MaxValue, pxMax = 0, pyMin = int.MaxValue, pyMax = 0;
+        for (int y = 36; y <= 72; y++)
+        {
+            int run = 0;
+            for (int x = 60; x <= 260; x++)
+            {
+                if (IsDark(decoded.GetPixel(x, y)))
+                {
+                    dark++;
+                    run++;
+                    if (run > maxRun) maxRun = run;
+                    pxMin = Math.Min(pxMin, x); pxMax = Math.Max(pxMax, x);
+                    pyMin = Math.Min(pyMin, y); pyMax = Math.Max(pyMax, y);
+                }
+                else run = 0;
+            }
+        }
+
+        Assert.True(dark > 300, $"pill: expected >300 dark pixels with ticks off, got {dark}");
+        Assert.True(maxRun >= 30, $"pill: expected a solid rectangle with ticks off, got run {maxRun}");
+        int textWhite = 0;
+        for (int y = pyMin + 1; y < pyMax; y++)
+            for (int x = pxMin + 1; x < pxMax; x++)
+                if (IsWhite(decoded.GetPixel(x, y))) textWhite++;
+        Assert.True(textWhite > 10, $"text: expected >10 white pixels with ticks off, got {textWhite}");
+
+        // System text rasterization can create teal-like glyph fringes unrelated to box decoration,
+        // so inspect all four tick regions without asserting on the pill/text pixels.
+        (int X, int Y)[] corners = [(64, 36), (256, 36), (256, 72), (64, 72)];
+        int teal = 0;
+        foreach ((int cx, int cy) in corners)
+        {
+            for (int y = Math.Max(0, cy - 10); y <= Math.Min(decoded.Height - 1, cy + 10); y++)
+                for (int x = Math.Max(0, cx - 10); x <= Math.Min(decoded.Width - 1, cx + 10); x++)
+                    if (IsTeal(decoded.GetPixel(x, y))) teal++;
+        }
+        Assert.Equal(0, teal);
+    }
+
+    [Fact]
     public void Annotate_PillHeightGrowsWithBoxHeight()
     {
         using Frame frame = SolidFrame(640, 360, 255, 255, 255);

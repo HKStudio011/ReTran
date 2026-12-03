@@ -67,6 +67,7 @@ namespace ReTran_App.Services;
 /// <param name="LlmActiveModel">Catalog name of the installed GGUF used in local mode. Tên catalog của GGUF đã cài dùng ở chế độ local.</param>
 /// <param name="LlmSystemPrompt">System prompt override; <see langword="null"/> keeps the Hy-MT2 default (empty). System prompt ghi đè; <see langword="null"/> giữ mặc định Hy-MT2 (rỗng).</param>
 /// <param name="LlmUserPrompt">User prompt template override; <see langword="null"/> keeps the Hy-MT2 default. Template user prompt ghi đè; <see langword="null"/> giữ mặc định Hy-MT2.</param>
+/// <param name="OverlayCornerTicks">Stored preference for four corner ticks around overlay text boxes; defaults to <see langword="true"/> when omitted. Tùy chọn đã lưu cho bốn tick góc quanh hộp văn bản overlay; mặc định <see langword="true"/> khi field bị bỏ qua.</param>
 public sealed record AppSettings(
     string Provider, string Src, string Dst, string? ApiKey,
     bool OverlayOnGame = false,
@@ -92,7 +93,8 @@ public sealed record AppSettings(
     string LlmApiModel = "Hy-MT2-1.8B",
     string LlmActiveModel = "Hy-MT2-1.8B-UD-Q4_K_XL",
     string? LlmSystemPrompt = null,
-    string? LlmUserPrompt = null)
+    string? LlmUserPrompt = null,
+    bool OverlayCornerTicks = true)
 {
     /// <summary>
     /// Factory default: Google Translate, auto source, Vietnamese target, no API key.

@@ -494,13 +494,13 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
     }
 
     /// <summary>
-    /// Draws the overlay boxes onto an existing graphics surface: teal corner ticks on each
+    /// Draws the overlay boxes onto an existing graphics surface: optional teal corner ticks on each
     /// source box plus a dark rounded pill inside it holding the translation (font size = largest
     /// that fits the box interior, wrapped without a line cap; the pill grows below the box when
     /// even the floor size does not fit, and only truncates at the viewport edge). Exposed
     /// internally so tests can pixel-check the real drawing path.
-    /// Vẽ các box overlay lên surface đã có: tick teal 4 góc trên box gốc kèm pill bo góc tối bên
-    /// trong chứa bản dịch (cỡ chữ = lớn nhất vừa lòng box, wrap không trần dòng; pill nở xuống
+    /// Vẽ các box overlay lên surface đã có: tick teal 4 góc tùy chọn trên box gốc kèm pill bo góc tối
+    /// bên trong chứa bản dịch (cỡ chữ = lớn nhất vừa lòng box, wrap không trần dòng; pill nở xuống
     /// dưới box khi ngay cả cỡ sàn cũng không vừa, chỉ cắt khi chạm mép viewport). Mở nội bộ để
     /// test kiểm tra pixel của đúng đường vẽ thật.
     /// </summary>
@@ -528,7 +528,8 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
             var rect = new SD.RectangleF((float)box.X, (float)box.Y, (float)box.W, (float)box.H);
             if (rect.Width < 1f || rect.Height < 1f) continue;
 
-            BoxAnnotationStyle.DrawTicks(g, tickPen, rect, MathF.Max(3f, 7f * ui));
+            if (box.CornerTicks)
+                BoxAnnotationStyle.DrawTicks(g, tickPen, rect, MathF.Max(3f, 7f * ui));
 
             string text = box.Text;
             if (string.IsNullOrWhiteSpace(text)) continue;
