@@ -23,8 +23,8 @@ Expected: FAIL vì OBS hiện stretch box theo viewport, luôn tạo tick và kh
 ```powershell
 dotnet build "ReTran.Tests/ReTran.Tests.csproj" --nologo -p:WindowsAppSdkBootstrapInitialize=false
 dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" `
-  -class "ReTran.Tests.AppSettingsServiceTests" `
-  -class "ReTran.Tests.PipelineControllerTests" `
+  -class "AppSettingsServiceTests" `
+  -class "PipelineControllerTests" `
   -class "RetranCore.Tests.PipelineHostTests" `
   -class "RetranCore.Tests.TranslateCycleSinkTests" `
   -class "RetranCore.Tests.AnnotationSnapshotTests" `
