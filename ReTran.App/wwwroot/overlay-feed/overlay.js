@@ -154,7 +154,24 @@
     stage.appendChild(fragment);
   }
 
-  /* Each valid event replaces the whole scene; malformed JSON leaves it untouched. */
+  function isValidPayload(payload) {
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload) ||
+        !Array.isArray(payload.boxes)) {
+      return false;
+    }
+
+    for (var i = 0; i < payload.boxes.length; i++) {
+      var box = payload.boxes[i];
+      if (box === null || typeof box !== "object" || Array.isArray(box) ||
+          !Number.isFinite(box.x) || !Number.isFinite(box.y) ||
+          !Number.isFinite(box.w) || !Number.isFinite(box.h)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /* Each valid event replaces the whole scene; malformed JSON or structure leaves it untouched. */
   function onMessage(event) {
     var payload;
     try {
@@ -163,6 +180,7 @@
       return;
     }
 
+    if (!isValidPayload(payload)) return;
     latestPayload = payload;
     render();
   }

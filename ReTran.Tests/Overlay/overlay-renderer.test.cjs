@@ -369,6 +369,65 @@ test("malformed JSON keeps the previous scene", () => {
   assertGeometry(renderer, keptBox, { x: 80, y: 120, width: 240, height: 150 });
 });
 
+function nonFiniteGeometryPayload(property) {
+  return JSON.stringify(payload([REFERENCE_BOX])).replace(
+    `"${property}":0.5`,
+    `"${property}":1e309`,
+  );
+}
+
+const missingGeometryBox = { ...REFERENCE_BOX };
+delete missingGeometryBox.x;
+
+const malformedStructureCases = [
+  { name: "null root", value: "null" },
+  { name: "array root", value: "[]" },
+  { name: "string root", value: '"not a payload"' },
+  { name: "number root", value: "42" },
+  { name: "null boxes", value: { ...payload([REFERENCE_BOX]), boxes: null } },
+  { name: "object boxes", value: { ...payload([REFERENCE_BOX]), boxes: {} } },
+  { name: "string boxes", value: { ...payload([REFERENCE_BOX]), boxes: "invalid" } },
+  { name: "null box entry", value: payload([null]) },
+  { name: "array box entry", value: payload([[]]) },
+  { name: "string box entry", value: payload(["invalid"]) },
+  { name: "non-finite x", value: nonFiniteGeometryPayload("x") },
+  { name: "non-finite y", value: nonFiniteGeometryPayload("y") },
+  { name: "non-finite w", value: nonFiniteGeometryPayload("w") },
+  { name: "non-finite h", value: nonFiniteGeometryPayload("h") },
+  {
+    name: "numeric-string geometry",
+    value: payload([{ ...REFERENCE_BOX, x: "0.5" }]),
+  },
+  { name: "missing geometry", value: payload([missingGeometryBox]) },
+];
+
+for (const malformedCase of malformedStructureCases) {
+  test(`malformed structure preserves the latest valid scene through resize: ${malformedCase.name}`, () => {
+    const renderer = createRenderer(1000, 1000);
+    renderer.source.emit(
+      payload([{ ...REFERENCE_BOX, translated: "Last valid payload" }]),
+    );
+    const validBox = onlyBox(renderer);
+
+    assert.doesNotThrow(
+      () => renderer.source.emit(malformedCase.value),
+      `${malformedCase.name} must be rejected without throwing`,
+    );
+    assert.strictEqual(
+      onlyBox(renderer),
+      validBox,
+      `${malformedCase.name} must not clear or replace the valid scene`,
+    );
+
+    renderer.resize(800, 600);
+    renderer.flushAnimationFrame();
+
+    const resizedBox = onlyBox(renderer);
+    assert.equal(boxText(resizedBox), "Last valid payload");
+    assertGeometry(renderer, resizedBox, { x: 400, y: 300, width: 400, height: 225 });
+  });
+}
+
 test("a valid empty payload clears the previous scene", () => {
   const renderer = createRenderer();
   renderer.source.emit(payload([REFERENCE_BOX]));
@@ -380,6 +439,17 @@ test("a valid empty payload clears the previous scene", () => {
     cornerTicks: true,
     boxes: [],
   });
+
+  assert.equal(boxes(renderer).length, 0);
+});
+
+test("a valid empty payload stays empty after resize", () => {
+  const renderer = createRenderer();
+  renderer.source.emit(payload([REFERENCE_BOX]));
+  renderer.source.emit(payload([]));
+
+  renderer.resize(800, 600);
+  renderer.flushAnimationFrame();
 
   assert.equal(boxes(renderer).length, 0);
 });
