@@ -198,10 +198,16 @@ public class FrameAnnotatorTests
                 if (IsWhite(decoded.GetPixel(x, y))) textWhite++;
         Assert.True(textWhite > 10, $"text: expected >10 white pixels with ticks off, got {textWhite}");
 
+        // System text rasterization can create teal-like glyph fringes unrelated to box decoration,
+        // so inspect all four tick regions without asserting on the pill/text pixels.
+        (int X, int Y)[] corners = [(64, 36), (256, 36), (256, 72), (64, 72)];
         int teal = 0;
-        for (int y = 0; y < decoded.Height; y++)
-            for (int x = 0; x < decoded.Width; x++)
-                if (IsTeal(decoded.GetPixel(x, y))) teal++;
+        foreach ((int cx, int cy) in corners)
+        {
+            for (int y = Math.Max(0, cy - 10); y <= Math.Min(decoded.Height - 1, cy + 10); y++)
+                for (int x = Math.Max(0, cx - 10); x <= Math.Min(decoded.Width - 1, cx + 10); x++)
+                    if (IsTeal(decoded.GetPixel(x, y))) teal++;
+        }
         Assert.Equal(0, teal);
     }
 

@@ -61,7 +61,6 @@ public sealed class FrameAnnotator : IFrameAnnotator
                 g.CompositingMode = CompositingMode.SourceCopy;
                 g.DrawImage(source, 0, 0, outW, outH);
                 g.CompositingMode = CompositingMode.SourceOver;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
                 if (snapshot is not null)
                     DrawBoxes(g, snapshot, scale, outW, outH);
             }
