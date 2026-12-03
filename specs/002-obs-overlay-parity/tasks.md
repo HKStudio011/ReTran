@@ -77,7 +77,7 @@ description: "Task list for OBS overlay parity"
 ## Phase 5: Polish & Cross-Cutting Concerns
 
 - [x] T017 Chạy full C# suite, Node test, frontend build và Release solution build theo `specs/002-obs-overlay-parity/quickstart.md`; ghi rõ environment skips và không tính chúng là pass.
-- [ ] T018 Chạy `Tools/Perf/annotbench/annotbench.csproj` và browser/OBS acceptance, sau đó ghi số đo annotate 63-box và kết quả geometry/resize/tick vào `Docs/performance.md`.
+- [x] T018 Chạy `Tools/Perf/annotbench/annotbench.csproj` và browser/OBS acceptance, sau đó ghi số đo annotate 63-box và kết quả geometry/resize/tick vào `Docs/performance.md`.
 - [ ] T019 Chạy `/speckit.converge` đối chiếu `specs/002-obs-overlay-parity/spec.md`, `plan.md`, `tasks.md`, xử lý gaps, cập nhật trạng thái artifacts và hoàn tất independent review trước PR.
 
 ---
