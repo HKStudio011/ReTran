@@ -548,6 +548,7 @@
     private string _themeSetting = "system";
     private bool _appearanceLoaded;
     private bool _overlayCornerTicks = true;
+    private bool _overlayCornerTicksPersisted = true;
 
     // OCR model manager: null = chưa nạp catalog; _ocrBusy chặn bấm chồng khi RPC đang chạy.
     private static readonly TimeSpan OcrDownloadPollInterval = TimeSpan.FromSeconds(2);
@@ -639,6 +640,7 @@
         _mergeHeightText = FormatThreshold(current.OcrMergeHeight);
         _mergeOverlapText = FormatThreshold(current.OcrMergeOverlap);
         _overlayCornerTicks = current.OverlayCornerTicks;
+        _overlayCornerTicksPersisted = current.OverlayCornerTicks;
         _llmMode = current.LlmMode;
         _llmBaseUrl = current.LlmBaseUrl;
         _llmApiKey = current.LlmApiKey ?? string.Empty;
@@ -735,17 +737,19 @@
         }
     }
 
-    // Chỉ lưu preference; pipeline và frame của phiên hiện tại giữ nguyên tới core.start tiếp theo.
+    // Chỉ nhận lựa chọn mới sau khi persisted; lỗi lưu khôi phục baseline và hiện error toast.
+    // Không gọi pipeline: giá trị mới chỉ được đọc ở core.start tiếp theo.
     private void SaveOverlayCornerTicks()
     {
-        try
+        (bool value, bool saved) = SettingsPanelSync.SaveOverlayCornerTicks(
+            SettingsStore, _overlayCornerTicksPersisted, _overlayCornerTicks);
+        _overlayCornerTicks = value;
+        if (saved)
         {
-            SettingsStore.Update(current => current with { OverlayCornerTicks = _overlayCornerTicks });
+            _overlayCornerTicksPersisted = value;
+            return;
         }
-        catch (Exception)
-        {
-            // Ghi file fail không được phá UI — giữ lựa chọn trong RAM cho lần start sau.
-        }
+        Toast.Show(L["settings.status.saveFailed"], ToastSeverity.Error);
     }
 
     // Trùng mặc định (hoặc rỗng/toàn khoảng trắng = Core coi như không ghi đè) → lưu null để giữ

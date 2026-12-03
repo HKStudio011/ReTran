@@ -173,6 +173,44 @@ public class SettingsPanelSyncTests
         Assert.Equal(expected, SettingsPanelSync.NormalizeProvider(provider));
     }
 
+    [Fact]
+    public void OverlayCornerTicksSave_UpdateFailure_RestoresBaselineAndReportsFailure()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"retran-overlay-settings-{Guid.NewGuid():N}.json");
+        var service = new AppSettingsService(
+            path,
+            fileExists: _ => true,
+            readText: _ => throw new IOException("fixture read failure"));
+
+        (bool value, bool saved) = SettingsPanelSync.SaveOverlayCornerTicks(
+            service, persistedValue: true, requestedValue: false);
+
+        Assert.False(saved);
+        Assert.True(value);
+    }
+
+    [Fact]
+    public void OverlayCornerTicksSave_UpdateSuccess_ReturnsPersistedSelection()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"retran-overlay-settings-{Guid.NewGuid():N}");
+        string path = Path.Combine(dir, "settings.json");
+        try
+        {
+            var service = new AppSettingsService(path);
+
+            (bool value, bool saved) = SettingsPanelSync.SaveOverlayCornerTicks(
+                service, persistedValue: true, requestedValue: false);
+
+            Assert.True(saved);
+            Assert.False(value);
+            Assert.False(service.Load().OverlayCornerTicks);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData("cuda", "cuda", 3, 3, true)]
     [InlineData("cuda", "cpu", 3, 3, false)]

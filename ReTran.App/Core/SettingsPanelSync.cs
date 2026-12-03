@@ -5,8 +5,8 @@ using ReTran_App.Services;
 namespace ReTran_App.Core;
 
 /// <summary>
-/// Pure state transitions for Settings catalog reloads and wizard completion.
-/// Các chuyển trạng thái thuần khi Settings nạp catalog hoặc wizard hoàn tất.
+/// State transitions and persistence outcomes for Settings catalog, wizard and overlay options.
+/// Các chuyển trạng thái và kết quả persistence cho catalog, wizard và tùy chọn overlay trong Settings.
 /// </summary>
 internal static class SettingsPanelSync
 {
@@ -41,6 +41,28 @@ internal static class SettingsPanelSync
     internal static (IReadOnlyList<LlmModelInfo>? Models, bool Failed) LlmCatalogReload(
         IReadOnlyList<LlmModelInfo>? current, IReadOnlyList<LlmModelInfo> incoming) =>
         incoming.Count == 0 ? (current, true) : (incoming, false);
+
+    /// <summary>
+    /// Persists the corner-tick choice, or returns the previous persisted baseline when the update fails.
+    /// Lưu lựa chọn tick góc, hoặc trả về baseline đã persisted trước đó khi cập nhật thất bại.
+    /// </summary>
+    internal static (bool Value, bool Saved) SaveOverlayCornerTicks(
+        AppSettingsService settingsStore, bool persistedValue, bool requestedValue)
+    {
+        try
+        {
+            AppSettings saved = settingsStore.Update(current => current with
+            {
+                OverlayCornerTicks = requestedValue,
+            });
+            return (saved.OverlayCornerTicks, true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or System.Text.Json.JsonException or InvalidOperationException)
+        {
+            return (persistedValue, false);
+        }
+    }
 
     /// <summary>
     /// Builds the settings saved after a successful OCR config update, preserving unrelated fields.
