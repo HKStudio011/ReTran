@@ -128,14 +128,16 @@ public sealed class PipelineHost : IAsyncDisposable
     /// <param name="@params">
     /// <c>{source:{kind:"screen",monitor}|"window",hwnd}, translate:{provider,src,dst},
     /// ocr?:{det,rec,params,mergeLines?,mergeGapRatio?,mergeHeightRatio?,mergeOverlapRatio?},
-    /// ocrFps?, captureFps?}</c> — missing fps values fall
+    /// ocrFps?, captureFps?, overlay?:{cornerTicks?}}</c> — missing fps values fall
     /// back to <see cref="CoreConfig"/> defaults; a missing <c>ocr</c> keeps the sidecar's
     /// current pair and engine config (no <c>ocr.models.*</c>/<c>ocr.config.set</c> call); a
-    /// missing merge threshold keeps the shipped default (0.6 / 1.35 / 0.5).
+    /// missing merge threshold keeps the shipped default (0.6 / 1.35 / 0.5). A missing overlay
+    /// flag defaults to <see langword="true"/>; a present flag must be a JSON boolean.
     /// Tham số theo hợp đồng spec §3.1 — fps thiếu thì lấy default từ
     /// <see cref="CoreConfig"/>; thiếu <c>ocr</c> thì giữ cặp model và cấu hình engine hiện
     /// tại của sidecar (không gọi <c>ocr.models.*</c>/<c>ocr.config.set</c>); thiếu ngưỡng gộp
-    /// thì giữ mặc định gốc (0.6 / 1.35 / 0.5).
+    /// thì giữ mặc định gốc (0.6 / 1.35 / 0.5). Cờ overlay thiếu mặc định là
+    /// <see langword="true"/>; nếu có thì phải là boolean JSON.
     /// </param>
     /// <param name="ct">Caller token; the session runs on its own token. Token của caller; phiên chạy bằng token riêng.</param>
     /// <returns><c>{"running": true}</c>. Kết quả <c>{"running": true}</c>.</returns>
@@ -230,7 +232,7 @@ public sealed class PipelineHost : IAsyncDisposable
             var pipeline = new OcrPipeline(rpc, new OcrDiff(), spec.MergeLines, spec.Merge);
             var snapshot = new AnnotationSnapshot();
             var sink = new TranslateCycleSink(context, spec.Src, spec.Dst, spec.Translator,
-                new JsonRpcCacheChannel(_server), _server, _stderr, snapshot);
+                new JsonRpcCacheChannel(_server), _server, _stderr, snapshot, spec.CornerTicks);
 
             var session = new Session(source, snapshot, trackAnnotatedFrames: _annotator is not null);
             _session = session;
@@ -740,6 +742,23 @@ public sealed class PipelineHost : IAsyncDisposable
                 ?? throw new RpcMethodException(RpcErrorCodes.InvalidParams,
                     $"unknown translate.provider \"{provider}\".");
 
+        bool cornerTicks = true;
+        if (p.TryGetPropertyValue("overlay", out JsonNode? overlayNode))
+        {
+            if (overlayNode is not JsonObject overlay)
+                throw new RpcMethodException(RpcErrorCodes.InvalidParams,
+                    "'overlay' must be an object ({cornerTicks?}).");
+            if (overlay.TryGetPropertyValue("cornerTicks", out JsonNode? cornerNode))
+            {
+                if (cornerNode is not JsonValue cornerValue
+                    || !cornerValue.TryGetValue<bool>(out cornerTicks))
+                {
+                    throw new RpcMethodException(RpcErrorCodes.InvalidParams,
+                        "'overlay.cornerTicks' must be a boolean.");
+                }
+            }
+        }
+
         CoreConfig config = CoreConfig.LoadFrom(CoreConfig.DefaultPath);
         int ocrFps = config.OcrFps;
         if (p["ocrFps"] is JsonValue fpsValue
@@ -824,7 +843,7 @@ public sealed class PipelineHost : IAsyncDisposable
         }
 
         return new StartSpec(useWindow, monitor, hwnd, provider, src, dst, translator, ocrFps,
-            captureFps, detModel, recModel, ocrParams, mergeLines, merge);
+            captureFps, detModel, recModel, ocrParams, mergeLines, merge, cornerTicks);
     }
 
     /// <summary>
@@ -1236,6 +1255,10 @@ public sealed class PipelineHost : IAsyncDisposable
     /// đã được <c>ParseStart</c> kiểm tra dải, và đúng bằng <see cref="MergeThresholds.Default"/> khi
     /// thiếu các key.
     /// </param>
+    /// <param name="CornerTicks">
+    /// Whether this session requests four corner ticks around translated text boxes.
+    /// Phiên này có yêu cầu bốn tick góc quanh các hộp văn bản đã dịch hay không.
+    /// </param>
     private sealed record StartSpec(
         bool UseWindow,
         int Monitor,
@@ -1250,7 +1273,8 @@ public sealed class PipelineHost : IAsyncDisposable
         string? RecModel,
         JsonObject? OcrParams,
         bool MergeLines,
-        MergeThresholds Merge)
+        MergeThresholds Merge,
+        bool CornerTicks = true)
     {
         /// <summary>
         /// Builds the loop options; <see cref="StartSpec.CaptureFps"/> only cadences the capture

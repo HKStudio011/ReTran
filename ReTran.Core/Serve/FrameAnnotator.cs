@@ -9,12 +9,12 @@ using Frame = ReTran.Core.Capture.Frame;
 
 /// <summary>
 /// GDI+ implementation of <see cref="IFrameAnnotator"/>: downscales (max 1280 wide, never
-/// upscale) by wrapping the captured BGRA buffer in place (pinned, no pixel copy), draws teal
-/// corner ticks around each source box plus a dark pill holding the translated text (font size
+/// upscale) by wrapping the captured BGRA buffer in place (pinned, no pixel copy), draws optional
+/// teal corner ticks around each source box plus a dark pill holding the translated text (font size
 /// scales with the box height), encodes JPEG quality 70.
 /// Bản hiện GDI+ của <see cref="IFrameAnnotator"/>: thu nhỏ (tối đa 1280 rộng, không phóng to)
 /// bằng cách quấn buffer BGRA đã chụp tại chỗ (pin trong chỗ, không sao chép pixel), vẽ tick
-/// teal 4 góc quanh mỗi box gốc kèm nền pill tối chứa bản dịch (cỡ chữ scale theo chiều cao
+/// teal 4 góc tùy chọn quanh mỗi box gốc kèm nền pill tối chứa bản dịch (cỡ chữ scale theo chiều cao
 /// box), mã hoá JPEG quality 70.
 /// </summary>
 /// <remarks>
@@ -61,6 +61,7 @@ public sealed class FrameAnnotator : IFrameAnnotator
                 g.CompositingMode = CompositingMode.SourceCopy;
                 g.DrawImage(source, 0, 0, outW, outH);
                 g.CompositingMode = CompositingMode.SourceOver;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
                 if (snapshot is not null)
                     DrawBoxes(g, snapshot, scale, outW, outH);
             }
@@ -76,11 +77,11 @@ public sealed class FrameAnnotator : IFrameAnnotator
     }
 
     /// <summary>
-    /// Draws every box: teal corner ticks on the source box, then a dark rounded pill inside
-    /// the box holding the translation (font size = largest that fits the box interior, wrapped
-    /// without a line cap; the pill grows below the box when even the floor size does not fit,
-    /// and only truncates at the viewport edge — spec 2026-11-13).
-    /// Vẽ mọi box: tick teal 4 góc trên box gốc, rồi pill bo góc tối bên trong box chứa bản dịch
+    /// Draws every box: optional teal corner ticks on the source box, then a dark rounded pill
+    /// inside the box holding the translation (font size = largest that fits the box interior,
+    /// wrapped without a line cap; the pill grows below the box when even the floor size does not
+    /// fit, and only truncates at the viewport edge — spec 2026-11-13).
+    /// Vẽ mọi box: tick teal 4 góc tùy chọn trên box gốc, rồi pill bo góc tối bên trong box chứa bản dịch
     /// (cỡ chữ = lớn nhất vừa lòng box, wrap không trần dòng; pill nở xuống dưới box khi ngay cả
     /// cỡ sàn cũng không vừa, chỉ cắt khi chạm mép viewport — spec 2026-11-13).
     /// </summary>
@@ -107,7 +108,8 @@ public sealed class FrameAnnotator : IFrameAnnotator
             float h = (float)(box.H * snapshot.FrameHeight) * scale;
             if (w < 1f || h < 1f) continue;
 
-            BoxAnnotationStyle.DrawTicks(g, tickPen, new RectangleF(x, y, w, h), MathF.Max(3f, 7f * ui));
+            if (snapshot.CornerTicks)
+                BoxAnnotationStyle.DrawTicks(g, tickPen, new RectangleF(x, y, w, h), MathF.Max(3f, 7f * ui));
 
             string label = string.IsNullOrEmpty(box.Translated) ? box.Text : box.Translated;
             if (string.IsNullOrWhiteSpace(label)) continue;
