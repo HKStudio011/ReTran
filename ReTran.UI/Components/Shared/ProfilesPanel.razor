@@ -1,9 +1,7 @@
-@using System.Diagnostics
-@using Microsoft.Maui.Devices
-@using Microsoft.Maui.Storage
 @using ReTran_App.Services
 @inject I18nService L
-@inject ProfileStore Store
+@inject IProfileStore Store
+@inject IProfileFileAdapter Files
 @inject ToastService Toast
 @implements IDisposable
 
@@ -281,16 +279,11 @@ else
     {
         try
         {
-            string dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "ReTran", "exports");
-            Directory.CreateDirectory(dir);
-            string path = Path.Combine(dir,
-                $"profiles-{Slug(context ?? "all")}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-            await using (FileStream fs = File.Create(path))
-            {
-                await Store.ExportAsync(fs, context, CancellationToken.None);
-            }
+            string fileName = $"profiles-{Slug(context ?? "all")}-{DateTime.Now:yyyyMMdd-HHmmss}.json";
+            string path = await Files.WriteExportAsync(
+                fileName,
+                (stream, ct) => Store.ExportAsync(stream, context, ct),
+                CancellationToken.None);
             _lastExportPath = path;
             Toast.Show(L.Fmt("profiles.exportedTo", path));
         }
@@ -309,10 +302,7 @@ else
         if (_lastExportPath is null) return;
         try
         {
-            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{_lastExportPath}\"")
-            {
-                UseShellExecute = true,
-            });
+            Files.OpenExportFolder(_lastExportPath);
         }
         catch (Exception)
         {
@@ -324,17 +314,10 @@ else
     {
         try
         {
-            FileResult? file = await FilePicker.Default.PickAsync(new PickOptions
-            {
-                PickerTitle = L["profiles.import"],
-                FileTypes = new FilePickerFileType(new Dictionary<DevicePlatform, IEnumerable<string>>
-                {
-                    { DevicePlatform.WinUI, new[] { ".json" } },
-                }),
-            });
-            if (file is null) return;
+            await using Stream? stream = await Files.PickImportJsonAsync(
+                L["profiles.import"], CancellationToken.None);
+            if (stream is null) return;
 
-            await using Stream stream = await file.OpenReadAsync();
             ProfileImportResult result = await Store.ImportAsync(stream, CancellationToken.None);
             Toast.Show(L.Fmt("profiles.importDone", result.Added, result.Updated, result.Skipped));
             await LoadContextsAsync();

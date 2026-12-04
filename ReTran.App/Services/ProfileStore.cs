@@ -5,35 +5,6 @@ using ReTran_App.Data;
 namespace ReTran_App.Services;
 
 /// <summary>
-/// One translation-cache context ("profile") with its entry count. Một ngữ cảnh cache dịch
-/// ("profile") kèm số entry.
-/// </summary>
-/// <param name="Context">Content-context key, e.g. <c>notepad.exe</c> or <c>screen:0</c>. Key ngữ cảnh nội dung, vd <c>notepad.exe</c> hoặc <c>screen:0</c>.</param>
-/// <param name="Count">Number of cached entries for the context. Số entry đã cache của ngữ cảnh.</param>
-public sealed record ProfileContextInfo(string Context, int Count);
-
-/// <summary>
-/// One cached translation row as shown in the profiles sheet. Một dòng bản dịch đã cache như hiển
-/// thị trong sheet profiles.
-/// </summary>
-/// <param name="Context">Content-context key. Key ngữ cảnh nội dung.</param>
-/// <param name="Text">Source text. Văn bản nguồn.</param>
-/// <param name="Src">Source language code. Mã ngôn ngữ nguồn.</param>
-/// <param name="Dst">Target language code. Mã ngôn ngữ đích.</param>
-/// <param name="Translated">Translated text. Văn bản dịch.</param>
-/// <param name="CreatedAtUtc">Row creation time in UTC. Thời điểm tạo dòng (UTC).</param>
-public sealed record ProfileEntryInfo(string Context, string Text, string Src, string Dst, string Translated, DateTime CreatedAtUtc);
-
-/// <summary>
-/// Outcome of one JSON import: inserted, updated and skipped rows. Kết quả một lượt import JSON:
-/// số dòng thêm mới, cập nhật và bị bỏ.
-/// </summary>
-/// <param name="Added">Rows inserted. Số dòng được chèn.</param>
-/// <param name="Updated">Existing keys whose translation was replaced. Số key đã có được thay bản dịch.</param>
-/// <param name="Skipped">Invalid rows ignored (missing fields, non-string values, duplicates inside the file). Số dòng bỏ qua (thiếu field, sai kiểu, trùng trong file).</param>
-public sealed record ProfileImportResult(int Added, int Updated, int Skipped);
-
-/// <summary>
 /// App-owned browse/edit surface over the translation cache, used by the profiles sheet. Shares
 /// the app's <see cref="RetranDbContext"/> with <see cref="TranslationCache"/> but never joins the
 /// pipeline's write paths — cache edits touch the database only.
@@ -42,7 +13,7 @@ public sealed record ProfileImportResult(int Added, int Updated, int Skipped);
 /// đường ghi của pipeline — sửa cache chỉ đụng database.
 /// </summary>
 /// <param name="db">Context used for all profile access. Context dùng cho mọi thao tác profile.</param>
-public sealed class ProfileStore(RetranDbContext db)
+public sealed class ProfileStore(RetranDbContext db) : IProfileStore
 {
     /// <summary>Import/export file format version written by <see cref="ExportAsync"/>. Phiên bản định dạng file import/export do <see cref="ExportAsync"/> ghi.</summary>
     public const int FormatVersion = 1;

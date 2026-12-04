@@ -122,7 +122,7 @@ namespace ReTran_App
             builder.Services.AddSingleton<CoreProcessClient>();
             builder.Services.AddSingleton<ICorePeer>(sp => sp.GetRequiredService<CoreProcessClient>());
             builder.Services.AddSingleton<TranslationCache>();
-            builder.Services.AddSingleton<ProfileStore>();
+            AddProfileServices(builder.Services);
             AddPipelineServices(builder.Services);
 
             AddUpdateServices(builder.Services);
@@ -268,6 +268,18 @@ namespace ReTran_App
             MauiApp app = builder.Build();
             MigrateDatabase(app.Services, dbPath);
             return app;
+        }
+
+        /// <summary>
+        /// Registers the App-owned profile store and file adapter, forwarding the UI contract to the same store singleton.
+        /// Đăng ký profile store và file adapter do App sở hữu, forward UI contract tới đúng store singleton.
+        /// </summary>
+        /// <param name="services">The application service collection. Service collection của app.</param>
+        internal static void AddProfileServices(IServiceCollection services)
+        {
+            services.AddSingleton<ProfileStore>();
+            services.AddSingleton<IProfileStore>(sp => sp.GetRequiredService<ProfileStore>());
+            services.AddSingleton<IProfileFileAdapter, MauiProfileFileAdapter>();
         }
 
         /// <summary>
