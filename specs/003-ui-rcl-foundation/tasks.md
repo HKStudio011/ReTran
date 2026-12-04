@@ -14,7 +14,7 @@ description: "Task list for ReTran.UI extraction"
 
 ## Phase 1: Setup
 
-- [ ] T001 Xác nhận branch/worktree, approved design và baseline `1197 total / 0 failed` cùng Node `36/36` trong `specs/003-ui-rcl-foundation/quickstart.md`; commit approved design và SpecKit artifacts, không sửa production code.
+- [x] T001 Xác nhận branch/worktree, approved design và baseline `1197 total / 0 failed` cùng Node `36/36` trong `specs/003-ui-rcl-foundation/quickstart.md`; commit approved design và SpecKit artifacts, không sửa production code.
 
 ---
 
