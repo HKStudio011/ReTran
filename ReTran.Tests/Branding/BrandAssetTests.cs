@@ -82,6 +82,35 @@ public class BrandAssetTests
             "be-vietnam-pro-400-vi.woff2")));
     }
 
+    [Fact]
+    public void HostIndex_LoadsOneSharedFrontendModuleFromUiStaticAssets()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        string markup = File.ReadAllText(Path.Combine(
+            repositoryRoot, "ReTran.App", "wwwroot", "index.html"));
+        const string moduleUrl = "_content/ReTran.UI/build/assets/main.js";
+
+        Assert.Contains("href=\"_content/ReTran.UI/build/assets/styles.css\"", markup, StringComparison.Ordinal);
+        Assert.Contains($"type=\"module\" src=\"{moduleUrl}\"", markup, StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(markup, moduleUrl));
+        Assert.DoesNotContain("href=\"build/assets/styles.css\"", markup, StringComparison.Ordinal);
+        Assert.DoesNotContain("src=\"build/assets/main.js\"", markup, StringComparison.Ordinal);
+        Assert.DoesNotContain("ReTran.UI.styles.css", markup, StringComparison.Ordinal);
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        int count = 0;
+        for (int index = text.IndexOf(value, StringComparison.Ordinal);
+             index >= 0;
+             index = text.IndexOf(value, index + value.Length, StringComparison.Ordinal))
+        {
+            count++;
+        }
+
+        return count;
+    }
+
     private static string FindRepositoryRoot()
     {
         for (DirectoryInfo? directory = new(AppContext.BaseDirectory);

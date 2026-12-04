@@ -6,12 +6,13 @@ Kiểm tra release ReTran self-contained và có thể gộp output publish củ
 .DESCRIPTION
 When CorePublishDir is supplied, records App payload SHA-256 hashes, copies only the four
 Core artifacts plus Llm/**, and verifies that the App payload remains byte-identical.
-The publish gate checks all required files and non-empty includedFrameworks, then runs
-Core capture list-monitors and verifies that updater no-args prints usage and exits 1.
+The publish gate checks all required files, including the UI assembly, host index and RCL
+static assets, plus non-empty includedFrameworks. It then runs Core capture list-monitors and
+verifies that updater no-args prints usage and exits 1.
 Khi có CorePublishDir, script ghi hash SHA-256 của payload App, chỉ copy bốn artifact Core
-cùng Llm/**, rồi xác nhận payload App không đổi. Publish gate kiểm tra mọi file bắt buộc và
-includedFrameworks không rỗng, sau đó chạy Core capture list-monitors và xác nhận updater
-không tham số in usage rồi thoát với mã 1.
+cùng Llm/**, rồi xác nhận payload App không đổi. Publish gate kiểm tra mọi file bắt buộc, gồm
+UI assembly, host index và RCL static assets, cùng includedFrameworks không rỗng; sau đó chạy
+Core capture list-monitors và xác nhận updater không tham số in usage rồi thoát với mã 1.
 
 .PARAMETER OutputDir
 Path to the App publish directory, or the merged package after Core copy.
@@ -183,6 +184,7 @@ function Assert-PublishGate {
         "ReTran.App.deps.json",
         "ReTran.Core.deps.json",
         "ReTran.Updater.deps.json",
+        "ReTran.UI.dll",
         "hostfxr.dll",
         "hostpolicy.dll",
         "Vortice.Direct3D11.dll",
@@ -194,7 +196,10 @@ function Assert-PublishGate {
         "ReTran.OCR/pyproject.toml",
         "ReTran.OCR/uv.lock",
         "runtimes/win-x64/uv.exe",
-        "Llm/llm-models.json"
+        "Llm/llm-models.json",
+        "wwwroot/index.html",
+        "wwwroot/_content/ReTran.UI/build/assets/main.js",
+        "wwwroot/_content/ReTran.UI/build/assets/styles.css"
     )
 
     $missing = @()
@@ -223,7 +228,7 @@ function Assert-PublishGate {
         }
     }
 
-    Write-Host "Publish gate passed: executables, dependencies, self-contained runtime, OCR and LLM payload present."
+    Write-Host "Publish gate passed: executables, dependencies, UI assembly/static assets, self-contained runtime, OCR and LLM payload present."
 }
 
 function Invoke-NativeCheck {
