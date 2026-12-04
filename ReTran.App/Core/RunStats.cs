@@ -22,7 +22,7 @@ namespace ReTran_App.Core;
 /// đường: dừng đột xuất (<see cref="IPipelineControl.PipelineStateChanged"/>) và Stop do người dùng
 /// (<see cref="IPipelineControl.StateChanged"/> với <c>IsRunning == false</c>).
 /// </remarks>
-public sealed class RunStats : IDisposable
+public sealed class RunStats : IDisposable, IRunStats
 {
     /// <summary>Default fps window / timer interval: 1 s. Cửa sổ đo fps / chu kỳ timer mặc định: 1 s.</summary>
     private static readonly TimeSpan DefaultWindow = TimeSpan.FromSeconds(1);

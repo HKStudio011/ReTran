@@ -146,7 +146,7 @@ public class UiProjectBoundaryTests
     }
 
     [Fact]
-    public void LlmStartupContract_ExposesOnlyTheMinimalModalSurface()
+    public void PipelineUiContract_KeepsLlmStartupAndAddsOnlyTheHomeMethods()
     {
         Type contract = typeof(ReTran_App.Core.IPipelineUi);
         string[] properties = contract.GetProperties().Select(property => property.Name).Order().ToArray();
@@ -155,8 +155,14 @@ public class UiProjectBoundaryTests
 
         Assert.Equal(["LlmStartup"], properties);
         Assert.Equal(["LlmStartupChanged"], events);
-        MethodInfo cancel = Assert.Single(methods);
-        Assert.Equal("CancelLlmStartupAsync", cancel.Name);
+        Assert.Contains(typeof(ReTran_App.Core.IPipelineControl), contract.GetInterfaces());
+        Assert.Equal(
+            [
+                "CancelLlmStartupAsync", "GetLlmRuntimeStatusAsync", "IsLlmComponentMissing",
+                "IsOcrModelMissing", "ListLlmModelsAsync", "ListOcrModelsAsync",
+            ],
+            methods.Select(method => method.Name).Order().ToArray());
+        MethodInfo cancel = Assert.Single(methods, method => method.Name == "CancelLlmStartupAsync");
         Assert.Equal(typeof(Task), cancel.ReturnType);
         Assert.Equal(
             [typeof(long), typeof(CancellationToken)],

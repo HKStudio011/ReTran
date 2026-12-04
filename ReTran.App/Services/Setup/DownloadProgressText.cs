@@ -1,15 +1,6 @@
 namespace ReTran_App.Services.Setup;
 
 /// <summary>
-/// Byte-level progress of one in-flight model download — the wizard vòng 2 inputs for % + ETA.
-/// Tiến độ theo byte của một lượt tải model — đầu vào % + ETA của wizard vòng 2.
-/// </summary>
-/// <param name="ReceivedBytes">Bytes received so far. Số byte đã nhận.</param>
-/// <param name="TotalBytes">Total bytes, or 0 when unknown. Tổng byte, hoặc 0 khi chưa biết.</param>
-/// <param name="BytesPerSec">Current speed in bytes/second, or <see langword="null"/>. Tốc độ hiện tại (byte/giây), hoặc <see langword="null"/>.</param>
-public sealed record DownloadProgress(long ReceivedBytes, long TotalBytes, double? BytesPerSec);
-
-/// <summary>
 /// Pure formatting math for download progress: percent and remaining time. No i18n strings here —
 /// the UI combines the numbers with its own keys. Tolerant by design: an unknown total, a missing
 /// speed or out-of-range byte counts yield <see langword="null"/> parts instead of NaN or negatives.

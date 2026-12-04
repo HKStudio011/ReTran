@@ -141,7 +141,7 @@ public sealed record SetupDownloadInfo(
 /// chuyển CPU thay vì đường cụt. R59: <c>uv sync</c> fail có thể để lại không còn venv, nên mỗi lần
 /// retry là full re-sync và màn hình lỗi trích <see cref="UvSyncRunner.LastOutputTail"/>.
 /// </summary>
-public sealed class SetupCoordinator
+public sealed class SetupCoordinator : ISetupUi
 {
     /// <summary>
     /// Retries per soft step after the first attempt (4 attempts total). Hằng số theo spec §3.

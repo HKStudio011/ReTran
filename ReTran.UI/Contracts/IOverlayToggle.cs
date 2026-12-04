@@ -1,10 +1,10 @@
 namespace ReTran_App.Services.OverlayWindow;
 
 /// <summary>
-/// The overlay surface the floating menu needs: current state plus a toggle. Implemented by
-/// <see cref="OverlayWindowService"/> so the menu can be tested without the native window machinery.
-/// Bề mặt lớp phủ mà menu nổi cần: trạng thái hiện tại cộng công tắc bật/tắt. Do
-/// <see cref="OverlayWindowService"/> implement để menu kiểm thử được mà không cần bộ máy cửa sổ native.
+/// The overlay surface the floating menu needs: current state plus a toggle. The App-owned
+/// overlay window service implements it so the menu can be tested without native window machinery.
+/// Bề mặt lớp phủ mà menu nổi cần: trạng thái hiện tại cộng công tắc bật/tắt. Service cửa sổ
+/// overlay do App sở hữu implement để menu kiểm thử được mà không cần bộ máy cửa sổ native.
 /// </summary>
 public interface IOverlayToggle
 {

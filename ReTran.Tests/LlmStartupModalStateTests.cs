@@ -257,9 +257,15 @@ public class LlmStartupModalStateTests
     {
         public LlmStartupInfo? LlmStartup { get; set; }
 
+        public bool IsRunning => false;
+
+        public SourceSelection? ActiveSource => null;
+
         public List<long> CancelledGenerations { get; } = [];
 
         public event Action? LlmStartupChanged;
+        public event Action? StateChanged { add { } remove { } }
+        public event Action<bool, string?>? PipelineStateChanged { add { } remove { } }
 
         public Task CancelLlmStartupAsync(long generation, CancellationToken ct)
         {
@@ -275,6 +281,17 @@ public class LlmStartupModalStateTests
             LlmStartup = info;
             LlmStartupChanged?.Invoke();
         }
+
+        public Task StartAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
+        public Task StopAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task<(IReadOnlyList<MonitorInfo> Monitors, IReadOnlyList<WindowInfo> Windows)> ListSourcesAsync(CancellationToken ct) =>
+            throw new NotSupportedException();
+        public Task<IReadOnlyList<OcrModelInfo>> ListOcrModelsAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task<IReadOnlyList<LlmModelInfo>> ListLlmModelsAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task<LlmRuntimeStatusInfo> GetLlmRuntimeStatusAsync(CancellationToken ct, string? flavor = null) =>
+            throw new NotSupportedException();
+        public bool IsOcrModelMissing(Exception? ex) => false;
+        public bool IsLlmComponentMissing(Exception? ex) => false;
     }
 
     private sealed class NoopCorePeer : ICorePeer

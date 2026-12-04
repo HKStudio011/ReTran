@@ -3,18 +3,16 @@
 @using ReTran_App.Core
 @using ReTran_App.Services
 @using ReTran_App.Services.OverlayFeed
-@inject PreviewState Preview
-@inject OverlayFeedServer Feed
+@inject IPreviewState Preview
+@inject IOverlayFeed Feed
 @inject JsInteropService Js
 @inject I18nService L
-@inject AppSettingsService SettingsStore
-@inject PipelineController Pipeline
-@inject RunStats Stats
-@inject ReTran_App.Services.FloatingMenu.FloatingMenuService MenuSvc
-@* Fully-qualified: the Setup namespace also defines OcrModelInfo, which would clash with
-   ReTran_App.Core.OcrModelInfo used in CheckOcrModelsAsync below. *@
-@inject ReTran_App.Services.Setup.SetupCoordinator Setup
-@inject ReTran_App.Services.OverlayWindow.OverlayWindowService OverlaySvc
+@inject IAppSettingsStore SettingsStore
+@inject IPipelineUi Pipeline
+@inject IRunStats Stats
+@inject ReTran_App.Services.FloatingMenu.IFloatingMenuControl MenuSvc
+@inject ReTran_App.Services.Setup.ISetupUi Setup
+@inject ReTran_App.Services.OverlayWindow.IOverlayToggle OverlaySvc
 @inject ToastService Toast
 @implements IDisposable
 
@@ -362,14 +360,14 @@
         base.OnInitialized();
     }
 
-    // Feed overlay OBS start một lần mỗi phiên app (singleton). Vào lại trang thì StartAsync ném
-    // "already started" — chỉ nuốt đúng trường hợp đó (Feed.Started == true); start thất bại
-    // (hết cổng loopback) phải hiện lên card, không được lặng lẽ copy URL chết.
+    // Feed overlay OBS start một lần mỗi phiên app (singleton). Vào lại trang với Started == true
+    // thì không gọi StartAsync nữa; catch chỉ xử lý race đã start hoặc mặc lỗi start thật (hết cổng
+    // loopback) hiện lên card, không được lặng lẽ copy URL chết.
     protected override async Task OnInitializedAsync()
     {
         try
         {
-            await Feed.StartAsync(CancellationToken.None);
+            if (!Feed.Started) await Feed.StartAsync(CancellationToken.None);
         }
         catch (InvalidOperationException) when (Feed.Started)
         {
@@ -530,9 +528,9 @@
         catch (Exception ex)
         {
             // Cặp model OCR chưa tải — bật notice first-run dẫn tới mục Model OCR trong Cài đặt.
-            if (PipelineController.IsOcrModelMissing(ex)) _showOcrNotice = true;
+            if (Pipeline.IsOcrModelMissing(ex)) _showOcrNotice = true;
             // LLM local thiếu runtime/model — notice tương tự dẫn tới mục LLM (spec 2026-11-14).
-            if (PipelineController.IsLlmComponentMissing(ex)) _showLlmNotice = true;
+            if (Pipeline.IsLlmComponentMissing(ex)) _showLlmNotice = true;
             _pipelineError = L.Fmt("deck.error.start", ex.Message);
         }
         finally
@@ -566,7 +564,7 @@
     private void OnPipelineStateChanged(bool running, string? reason) =>
         _ = InvokeAsync(() =>
         {
-            if (reason == PipelineController.CoreExitedReason)
+            if (reason == IPipelineUi.CoreExitedReason)
             {
                 _pipelineState = "stopped";
                 _pipelineError = L.Fmt("home.status.coreError", reason);

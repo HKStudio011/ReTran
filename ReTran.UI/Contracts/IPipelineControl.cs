@@ -2,9 +2,9 @@ namespace ReTran_App.Core;
 
 /// <summary>
 /// The pipeline surface the floating menu and stats consume: start/stop, source listing, run state.
-/// Implemented by <see cref="PipelineController"/> so both can be faked in tests.
+/// The App-owned pipeline controller implements it so both consumers can be faked in tests.
 /// Bề mặt pipeline mà menu nổi và thống kê dùng: start/dừng, liệt kê nguồn, trạng thái chạy.
-/// Do <see cref="PipelineController"/> implement để test fake được.
+/// Pipeline controller do App sở hữu implement để test fake được.
 /// </summary>
 public interface IPipelineControl
 {

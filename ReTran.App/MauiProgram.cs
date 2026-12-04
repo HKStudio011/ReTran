@@ -80,7 +80,6 @@ namespace ReTran_App
             // The floating menu reaches the overlay through IOverlayToggle, forwarded to the same
             // OverlayWindowService instance the control page and the tray already use — the on/off state
             // must exist in exactly one place.
-            builder.Services.AddSingleton<IOverlayToggle>(sp => sp.GetRequiredService<OverlayWindowService>());
 
             // Menu nổi (kế hoạch floating menu): RunStats là nguồn số DUY NHẤT cho cả rail thống kê
             // trang điều khiển lẫn vùng thống kê của menu; FloatingMenuService đứng sau switch trong
@@ -162,6 +161,7 @@ namespace ReTran_App
                     _ = sp.GetRequiredService<ITrayExit>().ExitAsync(CancellationToken.None);
                 },
                 logger: sp.GetRequiredService<ILogger<SetupCoordinator>>()));
+            AddHomeUiServices(builder.Services);
 
 #if DEBUG
     		builder.Services.AddBlazorWebViewDeveloperTools();
@@ -296,6 +296,22 @@ namespace ReTran_App
             // closed form would build a second controller (run state and active source would split in two).
             services.AddSingleton<IPipelineControl>(sp => sp.GetRequiredService<PipelineController>());
             services.AddSingleton<IPipelineUi>(sp => sp.GetRequiredService<PipelineController>());
+        }
+
+        /// <summary>
+        /// Forwards Home's UI contracts to the existing concrete singletons without creating additional state, subscriptions, or native windows.
+        /// Forward các UI contract của Home tới các concrete singleton hiện có mà không tạo thêm state, subscription hoặc cửa sổ native.
+        /// </summary>
+        /// <param name="services">The application service collection. Service collection của app.</param>
+        internal static void AddHomeUiServices(IServiceCollection services)
+        {
+            services.AddSingleton<IPreviewState>(sp => sp.GetRequiredService<PreviewState>());
+            services.AddSingleton<IOverlayFeed>(sp => sp.GetRequiredService<OverlayFeedServer>());
+            services.AddSingleton<IRunStats>(sp => sp.GetRequiredService<RunStats>());
+            services.AddSingleton<IFloatingMenuControl>(sp => sp.GetRequiredService<FloatingMenuService>());
+            services.AddSingleton<IAppSettingsStore>(sp => sp.GetRequiredService<AppSettingsService>());
+            services.AddSingleton<ISetupUi>(sp => sp.GetRequiredService<SetupCoordinator>());
+            services.AddSingleton<IOverlayToggle>(sp => sp.GetRequiredService<OverlayWindowService>());
         }
 
         /// <summary>

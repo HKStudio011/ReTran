@@ -31,11 +31,40 @@ internal static class LlmStartupModalState
 }
 
 /// <summary>
-/// Exposes the local LLM startup display state and generation-scoped cancellation needed by the UI.
-/// Expose trạng thái khởi động LLM local và thao tác hủy theo generation mà UI cần.
+/// Extends pipeline control with the model/runtime queries, start-error classification, and local LLM startup state used by the UI.
+/// Mở rộng pipeline control với các truy vấn model/runtime, phân loại lỗi start và trạng thái khởi động LLM local mà UI dùng.
 /// </summary>
-public interface IPipelineUi
+public interface IPipelineUi : IPipelineControl
 {
+    /// <summary>Stop reason relayed when the Core process ends on its own. Lý do dừng được chuyển tiếp khi tiến trình Core tự kết thúc.</summary>
+    const string CoreExitedReason = "core-exited";
+
+    /// <summary>Lists the OCR catalog with installed and active-state flags. Liệt kê catalog OCR kèm cờ đã cài và đang dùng.</summary>
+    /// <param name="ct">Token used to cancel the call. Token hủy lời gọi.</param>
+    /// <returns>The catalog entries in sidecar order. Các mục catalog theo thứ tự sidecar.</returns>
+    Task<IReadOnlyList<OcrModelInfo>> ListOcrModelsAsync(CancellationToken ct);
+
+    /// <summary>Lists the local GGUF catalog with installed and active-state flags. Liệt kê catalog GGUF local kèm cờ đã cài và đang dùng.</summary>
+    /// <param name="ct">Token used to cancel the call. Token hủy lời gọi.</param>
+    /// <returns>The catalog entries in declaration order. Các mục catalog theo thứ tự khai báo.</returns>
+    Task<IReadOnlyList<LlmModelInfo>> ListLlmModelsAsync(CancellationToken ct);
+
+    /// <summary>Reads the installed llama.cpp runtime state. Đọc trạng thái runtime llama.cpp đã cài.</summary>
+    /// <param name="ct">Token used to cancel the call. Token hủy lời gọi.</param>
+    /// <param name="flavor">Optional runtime flavor selection. Flavor runtime tùy chọn cần kiểm tra.</param>
+    /// <returns>The runtime status. Trạng thái runtime.</returns>
+    Task<LlmRuntimeStatusInfo> GetLlmRuntimeStatusAsync(CancellationToken ct, string? flavor = null);
+
+    /// <summary>Classifies Core's missing OCR model-pair start error. Phân loại lỗi start thiếu cặp model OCR của Core.</summary>
+    /// <param name="ex">The caught exception, or null. Exception vừa bắt, hoặc null.</param>
+    /// <returns>True only for the OCR model-missing rejection. True chỉ với lỗi từ chối thiếu model OCR.</returns>
+    bool IsOcrModelMissing(Exception? ex);
+
+    /// <summary>Classifies Core's missing local LLM model or runtime start error. Phân loại lỗi start thiếu model hoặc runtime LLM local của Core.</summary>
+    /// <param name="ex">The caught exception, or null. Exception vừa bắt, hoặc null.</param>
+    /// <returns>True only for the LLM model/runtime-missing rejection. True chỉ với lỗi từ chối thiếu model/runtime LLM.</returns>
+    bool IsLlmComponentMissing(Exception? ex);
+
     /// <summary>Gets the current startup snapshot, or null when the popup is closed. Lấy snapshot khởi động hiện tại, hoặc null khi popup đã đóng.</summary>
     LlmStartupInfo? LlmStartup { get; }
 

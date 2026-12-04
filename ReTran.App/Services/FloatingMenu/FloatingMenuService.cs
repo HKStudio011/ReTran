@@ -52,7 +52,7 @@ namespace ReTran_App.Services.FloatingMenu;
 /// chúng bất đồng bộ trên worker thread — nên chúng được giữ sống (và tái sử dụng) đến Dispose,
 /// không dispose sau mỗi lần vẽ.
 /// </remarks>
-public sealed class FloatingMenuService : IDisposable
+public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
 {
     /// <summary>Default redraw throttle: 66 ms (≈15 fps), same as OverlayWindowService.DefaultRedrawInterval. Throttle redraw mặc định: 66 ms (≈15 fps), như DefaultRedrawInterval của OverlayWindowService.</summary>
     private static readonly TimeSpan DefaultRedrawInterval = TimeSpan.FromMilliseconds(66);
