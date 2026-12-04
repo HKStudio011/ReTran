@@ -34,7 +34,7 @@ description: "Task list for ReTran.UI extraction"
 
 **Independent Test**: `npm run build` từ RCL, dynamic import đúng URL, route smoke và publish assets pass.
 
-- [ ] T005 [US1] Viết failing JS module-path/static asset regressions trong `ReTran.Tests/Services/JsInteropServiceTests.cs` và `ReTran.Tests/Branding/BrandAssetTests.cs`; chuyển `ReTran.App/vite-project` → `ReTran.UI/vite-project`, tracked `wwwroot/build`, `JsInteropService`, Card/OverlayLayout và pure UI helpers theo `data-model.md` cho `Static UI assets` mà không đổi ES format hoặc CI Node.
+- [x] T005 [US1] Viết failing JS module-path/static asset regressions trong `ReTran.Tests/Services/JsInteropServiceTests.cs` và `ReTran.Tests/Branding/BrandAssetTests.cs`; chuyển `ReTran.App/vite-project` → `ReTran.UI/vite-project`, tracked `wwwroot/build`, `JsInteropService`, Card/OverlayLayout và pure UI helpers theo `data-model.md` cho `Static UI assets` mà không đổi ES format hoặc CI Node.
 - [ ] T006 [US1] Cập nhật `ReTran.App/wwwroot/index.html`, `ReTran.UI/Services/JsInteropService.cs` và `Tools/Release/Test-ReleasePackage.ps1` theo `contracts/README.md` cho `_content/ReTran.UI`; giữ `overlay-feed`/fonts trong App và chạy frontend build cùng publish asset gate.
 - [ ] T007 [US1] Chạy full C#/Node suites, runtime smoke theme/ngôn ngữ/routes/dynamic import và clean self-contained publish theo `specs/003-ui-rcl-foundation/quickstart.md`; commit US1 sau khi evidence sạch.
 
