@@ -1,5 +1,8 @@
 using System.Reflection;
 using System.Xml.Linq;
+using Microsoft.AspNetCore.Components.Rendering;
+using Microsoft.AspNetCore.Components.RenderTree;
+using Microsoft.AspNetCore.Components.Routing;
 
 public class UiProjectBoundaryTests
 {
@@ -60,6 +63,47 @@ public class UiProjectBoundaryTests
         Assert.DoesNotContain(references,
             reference => ProjectPathComparer.Equals(reference, coreProjectPath));
     }
+
+#pragma warning disable BL0006 // Test-only inspection of the Router's actual render parameters.
+    [Fact]
+    public void Routes_ScansAppAndUiAssembliesDuringTransition()
+    {
+        var routes = new ReTran_App.Components.Routes();
+        MethodInfo? buildRenderTree = routes.GetType().GetMethod(
+            "BuildRenderTree",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+        Assert.NotNull(buildRenderTree);
+
+        var builder = new RenderTreeBuilder();
+        buildRenderTree!.Invoke(routes, [builder]);
+        ArrayRange<RenderTreeFrame> frameRange = builder.GetFrames();
+        RenderTreeFrame[] frames = frameRange.Array.Take(frameRange.Count).ToArray();
+        int routerIndex = Array.FindIndex(frames, frame =>
+            frame.FrameType == RenderTreeFrameType.Component && frame.ComponentType == typeof(Router));
+        Assert.True(routerIndex >= 0, "Routes must render the Blazor Router.");
+
+        Dictionary<string, object> parameters = frames
+            .Skip(routerIndex + 1)
+            .TakeWhile(frame => frame.FrameType == RenderTreeFrameType.Attribute)
+            .ToDictionary(frame => frame.AttributeName, frame => frame.AttributeValue);
+        Assembly appAssembly = typeof(ReTran_App.MauiProgram).Assembly;
+        Assembly uiAssembly = typeof(ReTran.UI.UiAssembly).Assembly;
+
+        Assert.Same(appAssembly, parameters["AppAssembly"]);
+        Assert.True(
+            parameters.TryGetValue("AdditionalAssemblies", out object? additionalAssembliesValue),
+            "Router must scan ReTran.UI through AdditionalAssemblies during the transition.");
+        IEnumerable<Assembly> additionalAssemblies =
+            Assert.IsAssignableFrom<IEnumerable<Assembly>>(additionalAssembliesValue);
+        Assert.Same(uiAssembly, Assert.Single(additionalAssemblies));
+
+        Assert.Contains(appAssembly.GetReferencedAssemblies(),
+            assemblyName => assemblyName.Name == uiAssembly.GetName().Name);
+        Assert.DoesNotContain(uiAssembly.GetReferencedAssemblies(),
+            assemblyName => assemblyName.Name == appAssembly.GetName().Name ||
+                assemblyName.Name == "ReTran.Core");
+    }
+#pragma warning restore BL0006
 
     [Fact]
     public void UiAssemblyMarker_ExistsInReTranUiAssembly()
