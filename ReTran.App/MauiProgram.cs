@@ -1,5 +1,6 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Maui.Devices;
 using Microsoft.Maui.LifecycleEvents;
 using ReTran_App.Core;
 using ReTran_App.Data;
@@ -12,6 +13,7 @@ using ReTran_App.Services.Setup;
 using ReTran_App.Services.Tray;
 using ReTran_App.Services.Update;
 using ReTran_App.Services.Window;
+using ReTran.UI.Platform;
 
 namespace ReTran_App
 {
@@ -19,6 +21,7 @@ namespace ReTran_App
     {
         public static MauiApp CreateMauiApp()
         {
+            PlatformInfo.SetPlatform(MapDevicePlatform(DeviceInfo.Platform));
             var builder = MauiApp.CreateBuilder();
             builder
                 .UseMauiApp<App>()
@@ -285,6 +288,26 @@ namespace ReTran_App
             MauiApp app = builder.Build();
             MigrateDatabase(app.Services, dbPath);
             return app;
+        }
+
+        /// <summary>
+        /// Maps a supported MAUI device platform to the UI host compatibility value.
+        /// Map nền tảng thiết bị MAUI được hỗ trợ sang giá trị tương thích host của UI.
+        /// </summary>
+        /// <param name="platform">The MAUI device platform. Nền tảng thiết bị MAUI.</param>
+        /// <returns>The corresponding UI host platform. Nền tảng host UI tương ứng.</returns>
+        /// <exception cref="NotSupportedException">
+        /// Thrown when the device platform has no supported UI mapping.
+        /// Được ném khi nền tảng thiết bị không có mapping UI được hỗ trợ.
+        /// </exception>
+        internal static HostPlatform MapDevicePlatform(DevicePlatform platform)
+        {
+            if (platform == DevicePlatform.Android) return HostPlatform.Android;
+            if (platform == DevicePlatform.iOS) return HostPlatform.Ios;
+            if (platform == DevicePlatform.MacCatalyst) return HostPlatform.MacCatalyst;
+            if (platform == DevicePlatform.WinUI) return HostPlatform.Windows;
+
+            throw new NotSupportedException($"The device platform '{platform}' is not supported.");
         }
 
         // Dedicated probe client for the setup Checking step: 60 s timeout — the slow paddle host
