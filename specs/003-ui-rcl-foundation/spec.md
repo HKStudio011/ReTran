@@ -115,5 +115,5 @@ Sau khi mọi child đã chuyển, MainLayout, NotFound và Routes cũng chạy 
 - Không tạo project `ReTran.Contracts`; contracts nằm trong `ReTran.UI` cho tới khi có consumer thứ ba thật sự cần tách.
 - Namespace C# hiện có được giữ khi khả thi để giảm churn; assembly mới là boundary chính.
 - `overlay-feed` và fonts ở lại App vì chúng không phải Blazor RCL assets.
-- Settings popup, Appearance, PlayTranslate và host mới là các workstream độc lập sau feature này.
+- Migration `SettingsPanel`/`Pages/Settings` và việc giữ nguyên toàn bộ behavior Settings/appearance hiện có thuộc feature; chỉ redesign Settings popup, Appearance work mới (glass, wallpaper, display customization mới), PlayTranslate và host mới là các workstream độc lập sau feature này.
 - SpecKit là nguồn spec/plan/tasks duy nhất; Superpowers dùng cho TDD, review và verification.

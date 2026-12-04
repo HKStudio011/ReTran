@@ -6,7 +6,7 @@
 
 ## Summary
 
-Chuyển Razor components và Vite frontend sang một `ReTran.UI` Razor Class Library duy nhất, giữ App làm composition root và Core làm headless process. UI-facing contracts/DTOs và platform primitives nằm trong `ReTran.UI`, App implement/forward chúng tới cùng singleton. Tám vertical slices chuyển dần components với transitional routing và static-web-assets pipeline của Razor SDK; Settings/Appearance và host Linux/Web nằm ngoài phạm vi.
+Chuyển Razor components và Vite frontend sang một `ReTran.UI` Razor Class Library duy nhất, giữ App làm composition root và Core làm headless process. UI-facing contracts/DTOs và platform primitives nằm trong `ReTran.UI`, App implement/forward chúng tới cùng singleton. Tám vertical slices chuyển dần components với transitional routing và static-web-assets pipeline của Razor SDK. Migration `SettingsPanel`/`Pages/Settings` và việc giữ nguyên toàn bộ behavior Settings/appearance hiện có thuộc phạm vi; chỉ redesign Settings popup, Appearance work mới (glass, wallpaper, display customization mới) và host Linux/Web nằm ngoài phạm vi.
 
 Approved design: `Docs/superpowers/specs/2026-12-04-ui-rcl-foundation-design.md`.
 

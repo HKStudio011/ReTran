@@ -100,4 +100,4 @@ description: "Task list for ReTran.UI extraction"
 1. Hoàn tất Foundation và US1 để có một RCL chạy được với static assets và routes.
 2. Chuyển từng feature component bằng contracts nhỏ, giữ cùng singleton và runtime smoke.
 3. Hoàn tất shell/publish, full verification, convergence và independent review.
-4. Không mở rộng sang Settings popup/Appearance, PlayTranslate, Linux/Web host hoặc project Contracts riêng.
+4. Migration `SettingsPanel.razor`/`Pages/Settings.razor` và việc giữ nguyên toàn bộ behavior Settings/appearance hiện có thuộc feature; không mở rộng sang redesign Settings popup, Appearance work mới (glass, wallpaper, display customization mới), PlayTranslate, Linux/Web host hoặc project Contracts riêng.
