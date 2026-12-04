@@ -4,12 +4,15 @@ using System.Xml.Linq;
 public class UiProjectBoundaryTests
 {
     private const string UiProjectRelativePath = "ReTran.UI/ReTran.UI.csproj";
+    private static readonly StringComparer ProjectPathComparer = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal;
 
     [Fact]
     public void UiProject_UsesPortableRazorClassLibraryContract()
     {
         string repositoryRoot = FindRepositoryRoot();
-        string projectPath = Path.Combine(repositoryRoot, UiProjectRelativePath);
+        string projectPath = CanonicalPath(repositoryRoot, UiProjectRelativePath);
         XDocument project = LoadRequiredProject(projectPath);
 
         Assert.Equal("Microsoft.NET.Sdk.Razor", project.Root?.Attribute("Sdk")?.Value);
@@ -24,12 +27,12 @@ public class UiProjectBoundaryTests
     public void AppProjectAndAssembly_ReferenceUiAsARealAssembly()
     {
         string repositoryRoot = FindRepositoryRoot();
-        string appProjectPath = Path.Combine(repositoryRoot, "ReTran.App", "ReTran.App.csproj");
-        string uiProjectPath = Path.Combine(repositoryRoot, UiProjectRelativePath);
+        string appProjectPath = CanonicalPath(repositoryRoot, "ReTran.App", "ReTran.App.csproj");
+        string uiProjectPath = CanonicalPath(repositoryRoot, UiProjectRelativePath);
         XDocument appProject = LoadRequiredProject(appProjectPath);
 
         XElement uiReference = Assert.Single(appProject.Descendants("ProjectReference").Where(reference =>
-            ReferencePath(appProjectPath, reference) == uiProjectPath));
+            ProjectPathComparer.Equals(ReferencePath(appProjectPath, reference), uiProjectPath)));
         Assert.False(string.Equals(
             uiReference.Element("ReferenceOutputAssembly")?.Value.Trim(),
             "false",
@@ -44,14 +47,18 @@ public class UiProjectBoundaryTests
     public void UiProject_DoesNotReferenceAppOrCore()
     {
         string repositoryRoot = FindRepositoryRoot();
-        string uiProjectPath = Path.Combine(repositoryRoot, UiProjectRelativePath);
+        string uiProjectPath = CanonicalPath(repositoryRoot, UiProjectRelativePath);
         XDocument uiProject = LoadRequiredProject(uiProjectPath);
         string[] references = uiProject.Descendants("ProjectReference")
             .Select(reference => ReferencePath(uiProjectPath, reference))
             .ToArray();
+        string appProjectPath = CanonicalPath(repositoryRoot, "ReTran.App", "ReTran.App.csproj");
+        string coreProjectPath = CanonicalPath(repositoryRoot, "ReTran.Core", "ReTran.Core.csproj");
 
-        Assert.DoesNotContain(Path.Combine(repositoryRoot, "ReTran.App", "ReTran.App.csproj"), references);
-        Assert.DoesNotContain(Path.Combine(repositoryRoot, "ReTran.Core", "ReTran.Core.csproj"), references);
+        Assert.DoesNotContain(references,
+            reference => ProjectPathComparer.Equals(reference, appProjectPath));
+        Assert.DoesNotContain(references,
+            reference => ProjectPathComparer.Equals(reference, coreProjectPath));
     }
 
     [Fact]
@@ -84,7 +91,12 @@ public class UiProjectBoundaryTests
     {
         string? include = reference.Attribute("Include")?.Value;
         Assert.False(string.IsNullOrWhiteSpace(include), "A ProjectReference must have an Include path.");
-        return Path.GetFullPath(Path.Combine(Path.GetDirectoryName(projectPath)!, include!));
+        return CanonicalPath(Path.GetDirectoryName(projectPath)!, include!);
+    }
+
+    private static string CanonicalPath(params string[] pathSegments)
+    {
+        return Path.GetFullPath(Path.Combine(pathSegments));
     }
 
     private static string FindRepositoryRoot()
