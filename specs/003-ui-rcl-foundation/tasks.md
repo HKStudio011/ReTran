@@ -21,7 +21,7 @@ description: "Task list for ReTran.UI extraction"
 ## Phase 2: Foundational — RCL và platform boundary
 
 - [x] T002 Viết failing project-boundary/platform tests trong `ReTran.Tests/Architecture/UiProjectBoundaryTests.cs`, `ReTran.Tests/PlatformInfoTests.cs` và `ReTran.Tests/PlatformRenderModesTests.cs`; tests phải chứng minh project chưa tồn tại, Windows mapping, MAUI null, Blazor pass-through và static tests tuần tự.
-- [ ] T003 Tạo `ReTran.UI/ReTran.UI.csproj`, `ReTran.UI/UiAssembly.cs`, `ReTran.UI/Platform/*`, `ReTran.UI/PlatformRenderModes.cs` và `ReTran.UI/Components/_Imports.razor`; cập nhật `ReTran Project.slnx`, `ReTran.App/ReTran.App.csproj`, `ReTran.App/MauiProgram.cs`, `ReTran.Tests/ReTran.Tests.csproj` theo `data-model.md` cho `HostPlatform`, `PlatformGroup`, `RenderMode`, `PlatformInfo`; chạy T002 tests đến GREEN.
+- [x] T003 Tạo `ReTran.UI/ReTran.UI.csproj`, `ReTran.UI/UiAssembly.cs`, `ReTran.UI/Platform/*`, `ReTran.UI/PlatformRenderModes.cs` và `ReTran.UI/Components/_Imports.razor`; cập nhật `ReTran Project.slnx`, `ReTran.App/ReTran.App.csproj`, `ReTran.App/MauiProgram.cs`, `ReTran.Tests/ReTran.Tests.csproj` theo `data-model.md` cho `HostPlatform`, `PlatformGroup`, `RenderMode`, `PlatformInfo`; chạy T002 tests đến GREEN.
 - [ ] T004 Thêm transitional Router assembly scanning và UI contract smoke trong `ReTran.App/Components/Routes.razor` cùng `ReTran.Tests/Architecture/UiProjectBoundaryTests.cs`; giữ `/`, `/settings`, `/not-found` trong khi components còn ở App và chạy route smoke.
 
 **Checkpoint**: `ReTran.App → ReTran.UI`, không `UI → App/Core`; platform compatibility chạy được và transitional routes không mất.
