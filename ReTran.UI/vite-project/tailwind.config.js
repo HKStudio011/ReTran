@@ -3,6 +3,8 @@ module.exports = {
     content: [
         '../Components/**/*.razor',
         '../Components/**/*.razor.css',
+        '../../ReTran.App/Components/**/*.razor',
+        '../../ReTran.App/Components/**/*.razor.css',
 
     ],
     safelist: [],

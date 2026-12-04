@@ -41,7 +41,7 @@ public class JsInteropService : IAsyncDisposable
     {
         jsRuntime = runtime;
         moduleTask = new(() =>
-            jsRuntime.InvokeAsync<IJSObjectReference>("import", "./build/assets/main.js").AsTask());
+            jsRuntime.InvokeAsync<IJSObjectReference>("import", "./_content/ReTran.UI/build/assets/main.js").AsTask());
     }
 
     /// <summary>
