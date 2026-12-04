@@ -94,6 +94,26 @@ public class UpdateCheckServiceTests
     }
 
     [Fact]
+    public async Task CheckOnceAsync_UpdateUiFacade_ForwardsStateEventsAndDisplayVersion()
+    {
+        await using var fx = UpdateUiTestHarness.Create();
+        var found = new List<UpdateReleaseInfo>();
+        var stateChanged = 0;
+        fx.Ui.UpdateFound += found.Add;
+        fx.Ui.StateChanged += () => stateChanged++;
+
+        var result = await fx.Ui.CheckOnceAsync();
+
+        Assert.Equal(UpdateCheckResult.UpdateAvailable, result);
+        Assert.Equal(1, fx.Updates.CheckCalls);
+        Assert.Equal("9.9.8", fx.Ui.Version);
+        Assert.Equal(UpdateFeature.IsEnabled, fx.Ui.FeatureEnabled);
+        Assert.Equal("v9.9.9", fx.Ui.AvailableRelease?.TagName);
+        Assert.Equal("v9.9.9", Assert.Single(found).TagName);
+        Assert.Equal(1, stateChanged);
+    }
+
+    [Fact]
     public async Task Start_WhenNotSupported_IsNoOp()
     {
         var updates = new FakeAppUpdateService { NextRelease = Release() };

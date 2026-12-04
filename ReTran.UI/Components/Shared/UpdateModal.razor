@@ -3,7 +3,7 @@
 @using ReTran_App.Services
 @using ReTran_App.Services.Update
 @implements IDisposable
-@inject UpdateCoordinator Coordinator
+@inject IUpdateUi Coordinator
 @inject I18nService L
 
 @if (Coordinator.UpdateInProgress)

@@ -130,22 +130,7 @@ namespace ReTran_App
             // closed form would build a second controller (run state and active source would split in two).
             builder.Services.AddSingleton<IPipelineControl>(sp => sp.GetRequiredService<PipelineController>());
 
-            // Browser-like UA on the DI client: GitHubAppUpdateService talks to the GitHub API, which
-            // answers 403 to a UA-less client (the update check would silently never work).
-            // UA giống trình duyệt cho client DI: GitHubAppUpdateService gọi GitHub API — API trả 403
-            // cho client thiếu UA (check cập nhật sẽ âm thầm không bao giờ chạy được).
-            builder.Services.AddSingleton(_ => HttpUa.Apply(new HttpClient()));
-            builder.Services.AddSingleton<GitHubAppUpdateService>();
-            builder.Services.AddSingleton<IAppUpdateService>(sp => sp.GetRequiredService<GitHubAppUpdateService>());
-            builder.Services.AddSingleton(sp => new UpdateStopper(
-                sp.GetRequiredService<PipelineController>(),
-                sp.GetRequiredService<CoreProcessClient>(),
-                sp.GetRequiredService<OverlayFeedServer>()));
-            builder.Services.AddSingleton<IUpdateStopper>(sp => sp.GetRequiredService<UpdateStopper>());
-            builder.Services.AddSingleton<IAppRecovery, ProcessAppRecovery>();
-            builder.Services.AddSingleton<UpdateCoordinator>();
-            builder.Services.AddSingleton<UpdateCheckService>();
-            builder.Services.AddSingleton<IAppShutdown, MauiAppShutdown>();
+            AddUpdateServices(builder.Services);
 
             // First-run setup wizard (spec 2026-11-04): WMI adapter inventory, uv sync runner over the
             // real process runner, the core restart bridge and the coordinator itself. "Bỏ qua" (spec
@@ -288,6 +273,33 @@ namespace ReTran_App
             MauiApp app = builder.Build();
             MigrateDatabase(app.Services, dbPath);
             return app;
+        }
+
+        /// <summary>
+        /// Registers the existing update singletons and forwards the UI facade to those same instances.
+        /// Đăng ký các singleton update hiện có và forward UI facade tới đúng các instance đó.
+        /// </summary>
+        /// <param name="services">The application service collection. Service collection của app.</param>
+        internal static void AddUpdateServices(IServiceCollection services)
+        {
+            // Browser-like UA on the DI client: GitHubAppUpdateService talks to the GitHub API, which
+            // answers 403 to a UA-less client (the update check would silently never work).
+            // UA giống trình duyệt cho client DI: GitHubAppUpdateService gọi GitHub API — API trả 403
+            // cho client thiếu UA (check cập nhật sẽ âm thầm không bao giờ chạy được).
+            services.AddSingleton(_ => HttpUa.Apply(new HttpClient()));
+            services.AddSingleton<GitHubAppUpdateService>();
+            services.AddSingleton<IAppUpdateService>(sp => sp.GetRequiredService<GitHubAppUpdateService>());
+            services.AddSingleton(sp => new UpdateStopper(
+                sp.GetRequiredService<PipelineController>(),
+                sp.GetRequiredService<CoreProcessClient>(),
+                sp.GetRequiredService<OverlayFeedServer>()));
+            services.AddSingleton<IUpdateStopper>(sp => sp.GetRequiredService<UpdateStopper>());
+            services.AddSingleton<IAppRecovery, ProcessAppRecovery>();
+            services.AddSingleton<UpdateCoordinator>();
+            services.AddSingleton<UpdateCheckService>();
+            services.AddSingleton<IAppShutdown, MauiAppShutdown>();
+            services.AddSingleton<AppUpdateUi>();
+            services.AddSingleton<IUpdateUi>(sp => sp.GetRequiredService<AppUpdateUi>());
         }
 
         /// <summary>
