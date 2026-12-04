@@ -609,6 +609,8 @@ Sử dụng **SpecKit** và **Superpowers** như một quy trình duy nhất:
 
 Quy trình mặc định:
 
+- **Branch/worktree policy:** Có thể tạo branch nhưng không tạo worktree trừ khi được yêu cầu.
+
 **CodeGraph khảo sát → Superpowers brainstorming → SpecKit lập spec/plan/tasks → Superpowers triển khai → Test/OCR Delegate review/security-audit → SpecKit convergence.**
 
 1. **CodeGraph khảo sát:** đọc symbol/source, call path và blast radius trước khi quyết định phạm vi.
