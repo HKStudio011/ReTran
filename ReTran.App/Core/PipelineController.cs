@@ -197,36 +197,6 @@ public sealed record LlmServerStatusInfo(
     long? BytesLoaded, long? BytesTotal, double? BytesPerSec, bool ProgressAvailable);
 
 /// <summary>
-/// App-visible state of one local LLM prewarm and pipeline-start attempt.
-/// Trạng thái hiển thị phía App của một lượt prewarm LLM local và start pipeline.
-/// </summary>
-/// <param name="Attempt">Core server-start attempt. Attempt start server do Core cấp.</param>
-/// <param name="Model">Catalog model being loaded. Model trong catalog đang được nạp.</param>
-/// <param name="Phase">Current loading/finalizing/ready/cancelling/error phase. Giai đoạn loading/finalizing/ready/cancelling/error hiện tại.</param>
-/// <param name="BytesLoaded">High-water IO bytes read, or null. Mức cao nhất của byte IO đã đọc, hoặc null.</param>
-/// <param name="BytesTotal">GGUF byte size, or null. Kích thước GGUF bằng byte, hoặc null.</param>
-/// <param name="BytesPerSec">Measured IO speed, or null. Tốc độ IO đo được, hoặc null.</param>
-/// <param name="ProgressAvailable">Whether determinate progress is available. Có tiến trình xác định khả dụng hay không.</param>
-/// <param name="Error">Startup error shown until the user closes the popup. Lỗi khởi động hiển thị tới khi đóng popup.</param>
-public sealed record LlmStartupInfo(
-    long Attempt, string Model, string Phase, long? BytesLoaded, long? BytesTotal,
-    double? BytesPerSec, bool ProgressAvailable, string? Error)
-{
-    /// <summary>App-local startup identity, including the pre-accept phase when <see cref="Attempt"/> is zero. Định danh khởi động local của App, gồm cả giai đoạn trước accept khi <see cref="Attempt"/> bằng 0.</summary>
-    public long Generation { get; init; }
-}
-
-/// <summary>
-/// Generation-scoped visibility rules for the shared startup popup.
-/// Quy tắc hiển thị popup khởi động dùng chung theo generation.
-/// </summary>
-internal static class LlmStartupModalState
-{
-    internal static bool IsVisible(LlmStartupInfo? info, long? dismissedGeneration) =>
-        info is not null && !(info.Phase == "error" && info.Generation == dismissedGeneration);
-}
-
-/// <summary>
 /// App-side orchestrator over <see cref="ICorePeer"/>: starts/stops the Core pipeline
 /// (<c>core.start</c>/<c>core.stop</c>/<c>core.list_sources</c>), answers Core's cache
 /// requests from the SQLite translation cache, and turns Core notifications into
@@ -234,11 +204,12 @@ internal static class LlmStartupModalState
 /// Bộ điều phối phía App trên <see cref="ICorePeer"/>: start/dừng pipeline của Core
 /// (<c>core.start</c>/<c>core.stop</c>/<c>core.list_sources</c>), trả lời yêu cầu cache của Core
 /// từ cache dịch thuật SQLite, và biến thông báo của Core thành khung <see cref="OverlayState"/>
-/// cùng <see cref="PipelineStateChanged"/>. Implements <see cref="IPipelineControl"/> so UI surfaces
-/// can depend on the interface instead of this concrete type.
-/// Implement <see cref="IPipelineControl"/> để các bề mặt UI phụ thuộc vào interface thay vì type cụ thể này.
+/// cùng <see cref="PipelineStateChanged"/>. Implements <see cref="IPipelineControl"/> and
+/// <see cref="IPipelineUi"/> so UI surfaces can depend on contracts instead of this concrete type.
+/// Implement <see cref="IPipelineControl"/> và <see cref="IPipelineUi"/> để các bề mặt UI phụ thuộc
+/// vào contract thay vì type cụ thể này.
 /// </summary>
-public sealed class PipelineController : IPipelineControl
+public sealed class PipelineController : IPipelineControl, IPipelineUi
 {
     /// <summary>Stop reason relayed when the core process ends on its own. Lý do dừng khi tiến trình core tự kết thúc.</summary>
     public const string CoreExitedReason = "core-exited";

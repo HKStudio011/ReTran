@@ -123,12 +123,7 @@ namespace ReTran_App
             builder.Services.AddSingleton<ICorePeer>(sp => sp.GetRequiredService<CoreProcessClient>());
             builder.Services.AddSingleton<TranslationCache>();
             builder.Services.AddSingleton<ProfileStore>();
-            builder.Services.AddSingleton<PipelineController>();
-            // Cùng instance cho bề mặt interface mà RunStats / FloatingMenuService / menu nổi cần —
-            // đăng ký đóng sẽ tạo controller thứ hai (state chạy và nguồn hoạt động sẽ chia làm hai).
-            // Same instance as the interface surface RunStats / FloatingMenuService depend on — the
-            // closed form would build a second controller (run state and active source would split in two).
-            builder.Services.AddSingleton<IPipelineControl>(sp => sp.GetRequiredService<PipelineController>());
+            AddPipelineServices(builder.Services);
 
             AddUpdateServices(builder.Services);
 
@@ -273,6 +268,22 @@ namespace ReTran_App
             MauiApp app = builder.Build();
             MigrateDatabase(app.Services, dbPath);
             return app;
+        }
+
+        /// <summary>
+        /// Registers the pipeline controller and forwards both pipeline surfaces to that same singleton.
+        /// Đăng ký pipeline controller và forward cả hai bề mặt pipeline tới đúng singleton đó.
+        /// </summary>
+        /// <param name="services">The application service collection. Service collection của app.</param>
+        internal static void AddPipelineServices(IServiceCollection services)
+        {
+            services.AddSingleton<PipelineController>();
+            // Cùng instance cho bề mặt interface mà RunStats / FloatingMenuService / menu nổi cần —
+            // đăng ký đóng sẽ tạo controller thứ hai (state chạy và nguồn hoạt động sẽ chia làm hai).
+            // Same instance as the interface surface RunStats / FloatingMenuService depend on — the
+            // closed form would build a second controller (run state and active source would split in two).
+            services.AddSingleton<IPipelineControl>(sp => sp.GetRequiredService<PipelineController>());
+            services.AddSingleton<IPipelineUi>(sp => sp.GetRequiredService<PipelineController>());
         }
 
         /// <summary>

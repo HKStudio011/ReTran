@@ -125,6 +125,47 @@ public class UiProjectBoundaryTests
         Assert.DoesNotContain(references, assemblyName => assemblyName.Name == "ReTran.Core");
     }
 
+    [Fact]
+    public void LlmStartupSlice_IsOwnedByUiWithoutMovingPipelineController()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        Assembly uiAssembly = typeof(ReTran.UI.UiAssembly).Assembly;
+        Assembly appAssembly = typeof(ReTran_App.MauiProgram).Assembly;
+
+        Assert.Equal(uiAssembly, typeof(ReTran_App.Core.IPipelineUi).Assembly);
+        Assert.Equal(uiAssembly, typeof(ReTran_App.Core.LlmStartupInfo).Assembly);
+        Assert.Equal(uiAssembly, typeof(ReTran_App.Core.LlmStartupModalState).Assembly);
+        Assert.Equal(uiAssembly, typeof(ReTran_App.Components.Shared.LlmStartupModal).Assembly);
+        Assert.Equal(appAssembly, typeof(ReTran_App.Core.PipelineController).Assembly);
+        Assert.True(typeof(ReTran_App.Core.IPipelineUi)
+            .IsAssignableFrom(typeof(ReTran_App.Core.PipelineController)));
+        Assert.True(File.Exists(CanonicalPath(
+            repositoryRoot, "ReTran.UI", "Components", "Shared", "LlmStartupModal.razor")));
+        Assert.False(File.Exists(CanonicalPath(
+            repositoryRoot, "ReTran.App", "Components", "Shared", "LlmStartupModal.razor")));
+    }
+
+    [Fact]
+    public void LlmStartupContract_ExposesOnlyTheMinimalModalSurface()
+    {
+        Type contract = typeof(ReTran_App.Core.IPipelineUi);
+        string[] properties = contract.GetProperties().Select(property => property.Name).Order().ToArray();
+        string[] events = contract.GetEvents().Select(@event => @event.Name).Order().ToArray();
+        MethodInfo[] methods = contract.GetMethods().Where(method => !method.IsSpecialName).ToArray();
+
+        Assert.Equal(["LlmStartup"], properties);
+        Assert.Equal(["LlmStartupChanged"], events);
+        MethodInfo cancel = Assert.Single(methods);
+        Assert.Equal("CancelLlmStartupAsync", cancel.Name);
+        Assert.Equal(typeof(Task), cancel.ReturnType);
+        Assert.Equal(
+            [typeof(long), typeof(CancellationToken)],
+            cancel.GetParameters().Select(parameter => parameter.ParameterType).ToArray());
+        Assert.Equal(
+            typeof(ReTran_App.Core.LlmStartupInfo),
+            contract.GetProperty("LlmStartup")?.PropertyType);
+    }
+
     private static XDocument LoadRequiredProject(string projectPath)
     {
         Assert.True(File.Exists(projectPath), $"Required project is missing: '{projectPath}'.");

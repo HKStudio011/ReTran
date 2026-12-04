@@ -80,11 +80,11 @@
     private bool _canceling;
 
     /// <summary>
-    /// Shared concrete controller whose Start orchestration also serves the floating menu.
-    /// Controller concrete dùng chung, có Start orchestration phục vụ cả floating menu.
+    /// Shared UI pipeline contract backed by the same controller whose Start orchestration also serves the floating menu.
+    /// Contract pipeline UI dùng chung, được hỗ trợ bởi cùng controller có Start orchestration phục vụ cả floating menu.
     /// </summary>
     [Parameter, EditorRequired]
-    public required PipelineController Pipeline { get; set; }
+    public required IPipelineUi Pipeline { get; set; }
 
     private LlmStartupInfo? Current => Pipeline.LlmStartup;
     private bool Visible => LlmStartupModalState.IsVisible(Current, _dismissedGeneration);
