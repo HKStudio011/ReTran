@@ -66,7 +66,7 @@ description: "Task list for ReTran.UI extraction"
 **Independent Test**: App self-contained mở toàn bộ routes/drawers/modals từ RCL, không còn Razor/frontend build cũ trong App.
 
 - [x] T014 [US3] Viết failing shell/router/root-component regressions trong `ReTran.Tests/Branding/BrandAssetTests.cs` và `ReTran.Tests/Architecture/UiProjectBoundaryTests.cs`; chuyển `MainLayout.razor`, `NotFound.razor`, `Routes.razor` sang RCL, cập nhật `ReTran.App/MainPage.xaml` theo `contracts/README.md` cho `AppAssembly=typeof(Routes).Assembly` và `;assembly=ReTran.UI`, rồi xóa transitional imports/components cũ không còn dùng.
-- [ ] T015 [US3] Cập nhật `Tools/Release/Test-ReleasePackage.ps1` và runtime smoke cho `ReTran.UI.dll`, `_content/ReTran.UI/build/assets/*`; clean self-contained publish và mở `/`, `/settings`, `/not-found`, drawers/modals, theme/ngôn ngữ, overlay-feed và fonts theo `specs/003-ui-rcl-foundation/quickstart.md`.
+- [x] T015 [US3] Cập nhật `Tools/Release/Test-ReleasePackage.ps1` và runtime smoke cho `ReTran.UI.dll`, `_content/ReTran.UI/build/assets/*`; clean self-contained publish và mở `/`, `/settings`, `/not-found`, drawers/modals, theme/ngôn ngữ, overlay-feed và fonts theo `specs/003-ui-rcl-foundation/quickstart.md`.
 - [ ] T016 [US3] Chạy full C# suite với isolated TEMP/TMP và `-maxThreads 4`, Node suite, `npm ci && npm run build` từ `ReTran.UI/vite-project`, Release solution build và package smoke theo `specs/003-ui-rcl-foundation/quickstart.md`; ghi rõ environment skips và warnings hiện có.
 - [ ] T017 [US3] Chạy `/speckit.converge` trên `specs/003-ui-rcl-foundation`, xử lý mọi gaps và hoàn tất independent whole-branch review trước khi trình bày integration options; không push mà chưa có user approval.
 
