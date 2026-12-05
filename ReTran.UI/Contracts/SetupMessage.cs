@@ -3,11 +3,11 @@ namespace ReTran_App.Services.Setup;
 /// <summary>
 /// A localizable wizard message: an i18n key plus format args, resolved by the UI at render time so
 /// the same failure or notice renders in the current UI language (VI/EN) instead of a hardcoded
-/// string. The coordinator and <see cref="SystemCheck"/> are pure state machines and only say WHICH
-/// message happened and with what data; <c>SetupModal</c> formats it through <c>I18nService</c>.
+/// string. The App coordinator and system check only say WHICH message happened and with what data;
+/// <c>SetupModal</c> formats it through <c>I18nService</c>.
 /// Thông điệp wizard bản địa hoá được: key i18n + tham số format, do UI resolve lúc render để cùng
 /// một lỗi/notice hiện đúng ngôn ngữ UI hiện hành (VI/EN) thay vì chuỗi cứng. Coordinator và
-/// <see cref="SystemCheck"/> là máy trạng thái thuần, chỉ nói THÔNG ĐIỆP NÀO xảy ra với dữ liệu gì;
+/// system check là máy trạng thái thuần, chỉ nói THÔNG ĐIỆP NÀO xảy ra với dữ liệu gì;
 /// <c>SetupModal</c> format qua <c>I18nService</c>.
 /// </summary>
 /// <param name="Key">i18n key such as <c>setup.fail.disk</c>. Key i18n như <c>setup.fail.disk</c>.</param>

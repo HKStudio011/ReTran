@@ -7,10 +7,8 @@
 @using ReTran_App.Services.Setup
 @using Microsoft.Extensions.Logging
 @implements IDisposable
-@inject SetupCoordinator Coordinator
+@inject ISetupWizardUi Coordinator
 @inject I18nService L
-@inject AppSettingsService SettingsStore
-@inject PipelineController Pipeline
 @inject ILogger<SetupModal> Logger
 
 @if (_wizardActive && !Coordinator.IsComplete && !Coordinator.SkippedForSession)
@@ -124,7 +122,7 @@
                     <div class="setup-sect">
                         <span class="sect-lbl">@(L["setup.models.det.sect"])</span>
                         <ul class="setup-choices">
-                            @foreach (string name in OcrModelChoices.DetModels())
+                            @foreach (string name in _detModels)
                             {
                                 bool locked = _detLocked.Contains(name);
                                 float missing = ModelRowMissingMb(name);
@@ -158,7 +156,7 @@
                     <div class="setup-sect">
                         <span class="sect-lbl">@(L["setup.models.rec.sect"])</span>
                         <ul class="setup-choices">
-                            @foreach (string name in OcrModelChoices.RecModels())
+                            @foreach (string name in _recModels)
                             {
                                 bool locked = _recLocked.Contains(name);
                                 float missing = ModelRowMissingMb(name);
@@ -203,13 +201,13 @@
                     <p class="text-sm text-surface">@(L["setup.langs.title"]) <span class="rt-hint">@(L["setup.langs.hint"])</span></p>
                     <p class="setup-hintline">@(L["setup.langs.note"])</p>
                     <ul class="setup-choices">
-                        @foreach (LanguageChoice choice in OcrModelChoices.LanguageChoices())
+                        @foreach (LanguageChoice choice in _languageChoices)
                         {
                             @* Fallback: nếu render đến trước EnsureLangsState (race sau nút Tiếp tục),
                                tính variant tại chỗ thay vì quăng KeyNotFoundException (BA 17-11). *@
                             string rec = _langVariantPick.TryGetValue(choice.PrimaryLang, out string? picked)
                                 ? picked
-                                : OcrModelChoices.DefaultVariant(choice, _installedModels);
+                                : SetupModelPreselection.DefaultVariant(choice, _installedModels);
                             bool locked = _langLocked.Contains(rec);
                             float missing = ModelRowMissingMb(rec);
                             <li>
@@ -222,7 +220,7 @@
                                             <span class="tag-installed">@(L["setup.models.installed"])</span>
                                         }
                                     </span>
-                                    <span class="det">@rec · @FormatMb(OcrModelChoices.SizeMbOf(rec))</span>
+                                    <span class="det">@rec · @FormatMb(SizeMbOf(rec))</span>
                                     @if (choice.Variants.Count > 1)
                                     {
                                         <span class="det">
@@ -311,7 +309,7 @@
                     @* Chặn Continue khi danh sách đang nạp: 1 click lúc list rỗng = trả lời rỗng ⇒ bước 4
                        không bao giờ được hỏi lại (BA review 17-11). Loaded-empty/loadFailed: trả lời trống vẫn hợp lệ. *@
                     <button type="button" class="rt-btn rt-btn-primary"
-                            disabled="@(!SetupModelSelection.CanContinueLlm(_busy, _llmLoading))"
+                            disabled="@(!SetupModalState.CanContinueLlm(_busy, _llmLoading))"
                             @onclick="ConfirmLlmModelsAsync">@(L[!_llmLoading && (_llmLoadFailed || _llmModelsList.Count == 0) ? "setup.llm.skip" : "setup.next"])</button>
                     break;
 
@@ -414,6 +412,10 @@
 
     // Ba màn hỏi vòng 2 (spec 17-11): state nhập liệu, khởi tạo 1 lần mỗi lần VÀO màn từ preselect
     // thực tế (filesystem + settings); rời màn reset để lượt rerun sau lấy lại đúng thực tế.
+    private IReadOnlyList<string> _detModels = [];
+    private IReadOnlyList<string> _recModels = [];
+    private IReadOnlyList<LanguageChoice> _languageChoices = [];
+    private IReadOnlyDictionary<string, float> _modelSizesMb = new Dictionary<string, float>();
     private HashSet<string> _installedModels = [];
     private bool _modelsInit;
     private List<string> _detTicks = [];
@@ -445,9 +447,9 @@
         SyncScreenInputState();
         if (!_wizardActive)
         {
-            SetupState state = SetupState.Load();
-            // Đường rẻ (spec §5.9): chỉ kiểm tra file/thư mục — không probe Python.
-            if (SetupState.NeedsSetup(state, SetupPaths.VenvPythonExe, SetupPaths.ModelsDir))
+            // Đường rẻ (spec §5.9): App reload persisted state + probe file/thư mục — UI không đọc
+            // state/paths/filesystem và không probe Python/Core cho preflight này.
+            if (Coordinator.NeedsSetup())
             {
                 _wizardActive = true;
                 // Bước Checking chạy WMI + probe mạng đồng bộ (seam sync theo design) — đưa ra khỏi
@@ -523,37 +525,25 @@
 
     // Bước → key i18n: các key theo brief là camelCase (verifyingFiles…) nên KHÔNG suy được từ
     // Step.ToString().ToLowerInvariant() (sẽ ra "verifyingfiles" — key thiếu, UI hiện nguyên key).
-    private static string StepLabelKey(SetupStep step) => step switch
-    {
-        SetupStep.VerifyingFiles => "setup.step.verifyingFiles",
-        SetupStep.Syncing => "setup.step.syncing",
-        SetupStep.VerifyingSidecar => "setup.step.verifyingSidecar",
-        SetupStep.DownloadingLlmRuntime => "setup.step.downloadingLlmRuntime",
-        SetupStep.DownloadingModels => "setup.step.downloadingModels",
-        SetupStep.Applying => "setup.step.applying",
-        _ => "setup.checking",
-    };
+    private static string StepLabelKey(SetupStep step) => SetupModalState.StepLabelKey(step);
 
     // ── Bước 2 "Chọn model OCR" (det + rec, spec 17-11 §4) ────────────────────────────────────────
 
-    // Preselect từ thực tế: model đã cài → tick + khoá; máy sạch → Small tự do; chấm "Dùng chính"
-    // theo cặp trong settings khi model đó được tick (OcrModelChoices lo toàn bộ luật).
+    // Preselect từ snapshot mới do App tính: model đã cài → tick + khoá; máy sạch → Small tự do;
+    // chấm "Dùng chính" theo cặp trong settings khi model đó được tick.
     private void EnsureModelsState()
     {
         if (_modelsInit) return;
         _modelsInit = true;
         try
         {
-            _installedModels = OcrModelChoices.ScanInstalledModels(SetupPaths.ModelsDir);
-            AppSettings settings = SettingsStore.Load();
-            ModelPreselect dets = OcrModelChoices.PreselectModels(_installedModels, settings.OcrDet, OcrModelChoices.DetModels());
-            ModelPreselect recs = OcrModelChoices.PreselectModels(_installedModels, settings.OcrRec, OcrModelChoices.RecModels());
-            _detTicks = [.. dets.Ticked];
-            _detLocked = [.. dets.Locked];
-            _activeDetPick = dets.Active;
-            _recTicks = [.. recs.Ticked];
-            _recLocked = [.. recs.Locked];
-            _activeRecPick = recs.Active;
+            SetupOcrQuestionSnapshot snapshot = ApplyOcrSnapshot();
+            _detTicks = [.. snapshot.DetSelection.Ticked];
+            _detLocked = [.. snapshot.DetSelection.Locked];
+            _activeDetPick = snapshot.DetSelection.Active;
+            _recTicks = [.. snapshot.RecSelection.Ticked];
+            _recLocked = [.. snapshot.RecSelection.Locked];
+            _activeRecPick = snapshot.RecSelection.Active;
         }
         catch (Exception ex)
         {
@@ -563,10 +553,21 @@
         }
     }
 
+    private SetupOcrQuestionSnapshot ApplyOcrSnapshot()
+    {
+        SetupOcrQuestionSnapshot snapshot = Coordinator.GetOcrQuestionSnapshot();
+        _detModels = snapshot.DetModels;
+        _recModels = snapshot.RecModels;
+        _languageChoices = snapshot.Languages;
+        _modelSizesMb = snapshot.ModelSizesMb;
+        _installedModels = [.. snapshot.InstalledModels];
+        return snapshot;
+    }
+
     // Nhãn dòng cỡ: tên + mô tả từ i18n; cỡ lạ (chưa có key) → hiện token trần (fallback, không vỡ UI).
     private string RowLabel(string modelName)
     {
-        string token = OcrModelChoices.SizeToken(modelName);
+        string token = SetupModelPreselection.SizeToken(modelName);
         string nameKey = $"setup.tier.name.{token}";
         string name = L[nameKey];
         if (name == nameKey) return token;
@@ -575,18 +576,21 @@
         return desc == descKey ? name : $"{name} — {desc}";
     }
 
-    private static string ModelMeta(string modelName) =>
-        $"{modelName} · {FormatMb(OcrModelChoices.SizeMbOf(modelName))}";
+    private string ModelMeta(string modelName) =>
+        $"{modelName} · {FormatMb(SizeMbOf(modelName))}";
+
+    private float SizeMbOf(string modelName) =>
+        _modelSizesMb.TryGetValue(modelName, out float size) ? size : 0;
 
     private float ModelRowMissingMb(string modelName) =>
-        _installedModels.Contains(modelName) ? 0 : OcrModelChoices.SizeMbOf(modelName);
+        _installedModels.Contains(modelName) ? 0 : SizeMbOf(modelName);
 
     private void ToggleDet(string modelName)
     {
         if (_detLocked.Contains(modelName)) return; // đã cài → checkbox disabled; nhánh này là chốt an toàn
         if (!_detTicks.Remove(modelName)) _detTicks.Add(modelName);
         if (_detTicks.Count > 0 && !_detTicks.Contains(_activeDetPick))
-            _activeDetPick = OcrModelChoices.DetModels().First(_detTicks.Contains);
+            _activeDetPick = _detModels.First(_detTicks.Contains);
     }
 
     private void PickActiveDet(string modelName) => _activeDetPick = modelName;
@@ -596,7 +600,7 @@
         if (_recLocked.Contains(modelName)) return;
         if (!_recTicks.Remove(modelName)) _recTicks.Add(modelName);
         if (_recTicks.Count > 0 && !_recTicks.Contains(_activeRecPick))
-            _activeRecPick = OcrModelChoices.RecModels().First(_recTicks.Contains);
+            _activeRecPick = _recModels.First(_recTicks.Contains);
     }
 
     private void PickActiveRec(string modelName) => _activeRecPick = modelName;
@@ -627,15 +631,13 @@
         _langsInit = true;
         try
         {
-            _installedModels = OcrModelChoices.ScanInstalledModels(SetupPaths.ModelsDir);
-            (IReadOnlyList<string> ticked, IReadOnlyList<string> locked, string? active) =
-                OcrModelChoices.PreselectLanguages(_installedModels, SettingsStore.Load().OcrRec);
-            _langTicks = [.. ticked];
-            _langLocked = [.. locked];
-            _activeLangPick = active;
+            SetupOcrQuestionSnapshot snapshot = ApplyOcrSnapshot();
+            _langTicks = [.. snapshot.LanguageSelection.Ticked];
+            _langLocked = [.. snapshot.LanguageSelection.Locked];
+            _activeLangPick = snapshot.LanguageSelection.Active;
             _langVariantPick.Clear();
-            foreach (LanguageChoice choice in OcrModelChoices.LanguageChoices())
-                _langVariantPick[choice.PrimaryLang] = OcrModelChoices.DefaultVariant(choice, _installedModels);
+            foreach ((string language, string variant) in snapshot.LanguageVariants)
+                _langVariantPick[language] = variant;
         }
         catch (Exception ex)
         {
@@ -649,7 +651,7 @@
     {
         string rec = _langVariantPick.TryGetValue(choice.PrimaryLang, out string? picked)
             ? picked
-            : OcrModelChoices.DefaultVariant(choice, _installedModels);
+            : SetupModelPreselection.DefaultVariant(choice, _installedModels);
         if (_langLocked.Contains(rec)) return;
         if (!_langTicks.Remove(rec)) _langTicks.Add(rec);
         if (_activeLangPick is not null && !_langTicks.Contains(_activeLangPick))
@@ -663,7 +665,7 @@
     {
         string oldRec = _langVariantPick.TryGetValue(choice.PrimaryLang, out string? prev)
             ? prev
-            : OcrModelChoices.DefaultVariant(choice, _installedModels);
+            : SetupModelPreselection.DefaultVariant(choice, _installedModels);
         if (oldRec == newRec) return;
         _langVariantPick[choice.PrimaryLang] = newRec;
         int index = _langTicks.IndexOf(oldRec);
@@ -703,9 +705,11 @@
         _llmLocked = [];
         _activeLlmPick = null;
         await InvokeAsync(StateHasChanged);
+        SetupLlmQuestionSnapshot snapshot;
         try
         {
-            _llmModelsList = await Pipeline.ListLlmModelsAsync(CancellationToken.None);
+            snapshot = await Coordinator.GetLlmQuestionSnapshotAsync(CancellationToken.None);
+            _llmModelsList = snapshot.Models;
             _llmLoadFailed = false;
         }
         catch (Exception ex)
@@ -724,14 +728,9 @@
         {
             if (_llmModelsList.Count > 0)
             {
-                (IReadOnlyList<string> ticked, IReadOnlyList<string> locked, string? active) =
-                    OcrModelChoices.PreselectLlmModels(
-                        _llmModelsList.Where(m => m.Installed).Select(m => m.Name).ToList(),
-                        SettingsStore.Load().LlmActiveModel,
-                        _llmModelsList.Select(m => m.Name).ToList());
-                _llmTicks = [.. ticked];
-                _llmLocked = [.. locked];
-                _activeLlmPick = active;
+                _llmTicks = [.. snapshot.Selection.Ticked];
+                _llmLocked = [.. snapshot.Selection.Locked];
+                _activeLlmPick = snapshot.Selection.Active;
             }
         }
         catch (Exception ex)
@@ -770,7 +769,7 @@
 
     private async Task ConfirmLlmModelsAsync()
     {
-        if (!SetupModelSelection.CanContinueLlm(_busy, _llmLoading)) return;
+        if (!SetupModalState.CanContinueLlm(_busy, _llmLoading)) return;
         _busy = true;
         try
         {

@@ -160,7 +160,8 @@ namespace ReTran_App
                     sp.GetRequiredService<AppWindowBridge>().BeginExit();
                     _ = sp.GetRequiredService<ITrayExit>().ExitAsync(CancellationToken.None);
                 },
-                logger: sp.GetRequiredService<ILogger<SetupCoordinator>>()));
+                logger: sp.GetRequiredService<ILogger<SetupCoordinator>>(),
+                listLlmModels: sp.GetRequiredService<PipelineController>().ListLlmModelsAsync));
             AddHomeUiServices(builder.Services);
 
 #if DEBUG
@@ -311,6 +312,7 @@ namespace ReTran_App
             services.AddSingleton<IFloatingMenuControl>(sp => sp.GetRequiredService<FloatingMenuService>());
             services.AddSingleton<IAppSettingsStore>(sp => sp.GetRequiredService<AppSettingsService>());
             services.AddSingleton<ISetupUi>(sp => sp.GetRequiredService<SetupCoordinator>());
+            services.AddSingleton<ISetupWizardUi>(sp => sp.GetRequiredService<SetupCoordinator>());
             services.AddSingleton<IOverlayToggle>(sp => sp.GetRequiredService<OverlayWindowService>());
         }
 

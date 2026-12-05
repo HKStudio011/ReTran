@@ -1,8 +1,8 @@
 namespace ReTran_App.Services.Setup;
 
 /// <summary>
-/// Exposes the minimal setup gate consumed by Home; the same facade grows into the full wizard contract.
-/// Expose cổng setup tối thiểu mà Home dùng; cùng facade này sẽ mở rộng thành full wizard contract.
+/// Exposes the minimal setup gate consumed by Home; the full wizard contract extends this gate without changing its consumers.
+/// Expose cổng setup tối thiểu mà Home dùng; full wizard contract mở rộng cổng này mà không thay đổi consumer hiện có.
 /// </summary>
 public interface ISetupUi
 {

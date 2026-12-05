@@ -3,25 +3,6 @@ using System.Runtime.InteropServices;
 namespace ReTran_App.Services.Setup;
 
 /// <summary>
-/// OCR wheel flavor the setup wizard should install for this machine.
-/// Flavor wheel OCR mà wizard cài trên máy này.
-/// </summary>
-public enum OcrFlavor
-{
-    /// <summary>
-    /// paddlepaddle-gpu wheel — the CUDA variant is in <see cref="SystemCheckResult.CudaWheel"/>.
-    /// Wheel paddlepaddle-gpu — biến thể CUDA nằm ở <see cref="SystemCheckResult.CudaWheel"/>.
-    /// </summary>
-    Gpu,
-
-    /// <summary>
-    /// paddlepaddle CPU wheel from PyPI — works on any machine.
-    /// Wheel paddlepaddle CPU từ PyPI — chạy được trên mọi máy.
-    /// </summary>
-    Cpu,
-}
-
-/// <summary>
 /// One display adapter as seen by the system: display name, discrete flag, and driver version in the
 /// raw form the source supplies it (WMI gives NVIDIA's INF form "DDI.0.BRANCH.TTTT", where the BRANCH
 /// segment carries the product family — see

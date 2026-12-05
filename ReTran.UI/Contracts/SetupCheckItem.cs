@@ -23,9 +23,9 @@ public enum SetupCheckState
 }
 
 /// <summary>
-/// One progress event of <see cref="SystemCheck.Run"/>: which checklist item changed, its new state,
-/// and the localizable label/detail the UI renders. The coordinator keeps the latest event per Id.
-/// Một sự kiện tiến độ của <see cref="SystemCheck.Run"/>: mục nào đổi, trạng thái mới, và
+/// One system-check progress event: which checklist item changed, its new state,
+/// and the localizable label/detail the UI renders. The App coordinator keeps the latest event per Id.
+/// Một sự kiện tiến độ kiểm tra hệ thống: mục nào đổi, trạng thái mới, và
 /// label/detail bản địa hoá để UI render. Coordinator giữ event mới nhất theo Id.
 /// </summary>
 /// <param name="Id">
