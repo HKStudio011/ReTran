@@ -1,8 +1,14 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Xml.Linq;
+using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Rendering;
 using Microsoft.AspNetCore.Components.RenderTree;
 using Microsoft.AspNetCore.Components.Routing;
+using Microsoft.JSInterop;
+using ReTran_App.Core;
+using ReTran_App.Services;
+using ReTran_App.Services.Update;
 
 public class UiProjectBoundaryTests
 {
@@ -64,20 +70,41 @@ public class UiProjectBoundaryTests
             reference => ProjectPathComparer.Equals(reference, coreProjectPath));
     }
 
+    [Fact]
+    public void ShellComponents_AreOwnedOnlyByUi()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        Assembly uiAssembly = typeof(ReTran.UI.UiAssembly).Assembly;
+        Assembly appAssembly = typeof(ReTran_App.MauiProgram).Assembly;
+        (string TypeName, string RelativePath)[] shell =
+        [
+            ("ReTran_App.Components.Routes", "Components/Routes.razor"),
+            ("ReTran_App.Components.Layout.MainLayout", "Components/Layout/MainLayout.razor"),
+            ("ReTran_App.Components.Pages.NotFound", "Components/Pages/NotFound.razor"),
+        ];
+
+        foreach ((string typeName, string relativePath) in shell)
+        {
+            Type uiType = RequireUiType(typeName);
+            Assert.Equal(uiAssembly, uiType.Assembly);
+            Assert.Null(appAssembly.GetType(typeName, throwOnError: false));
+            Assert.True(File.Exists(CanonicalPath(repositoryRoot, "ReTran.UI", relativePath)));
+            Assert.False(File.Exists(CanonicalPath(repositoryRoot, "ReTran.App", relativePath)),
+                $"The App must not retain duplicate shell source '{relativePath}'.");
+        }
+
+        Assert.False(File.Exists(CanonicalPath(
+            repositoryRoot, "ReTran.App", "Components", "_Imports.razor")),
+            "Transitional App Razor imports must leave with the final App components.");
+    }
+
 #pragma warning disable BL0006 // Test-only inspection of the Router's actual render parameters.
     [Fact]
-    public void Routes_ScansAppAndUiAssembliesDuringTransition()
+    public void Routes_ScansOnlyUiAssemblyAndUsesUiNotFoundPage()
     {
-        var routes = new ReTran_App.Components.Routes();
-        MethodInfo? buildRenderTree = routes.GetType().GetMethod(
-            "BuildRenderTree",
-            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-        Assert.NotNull(buildRenderTree);
-
-        var builder = new RenderTreeBuilder();
-        buildRenderTree!.Invoke(routes, [builder]);
-        ArrayRange<RenderTreeFrame> frameRange = builder.GetFrames();
-        RenderTreeFrame[] frames = frameRange.Array.Take(frameRange.Count).ToArray();
+        Type routesType = RequireUiType("ReTran_App.Components.Routes");
+        var routes = Assert.IsAssignableFrom<IComponent>(Activator.CreateInstance(routesType));
+        RenderTreeFrame[] frames = RenderFrames(routes);
         int routerIndex = Array.FindIndex(frames, frame =>
             frame.FrameType == RenderTreeFrameType.Component && frame.ComponentType == typeof(Router));
         Assert.True(routerIndex >= 0, "Routes must render the Blazor Router.");
@@ -86,22 +113,124 @@ public class UiProjectBoundaryTests
             .Skip(routerIndex + 1)
             .TakeWhile(frame => frame.FrameType == RenderTreeFrameType.Attribute)
             .ToDictionary(frame => frame.AttributeName, frame => frame.AttributeValue);
-        Assembly appAssembly = typeof(ReTran_App.MauiProgram).Assembly;
         Assembly uiAssembly = typeof(ReTran.UI.UiAssembly).Assembly;
 
-        Assert.Same(appAssembly, parameters["AppAssembly"]);
-        Assert.True(
-            parameters.TryGetValue("AdditionalAssemblies", out object? additionalAssembliesValue),
-            "Router must scan ReTran.UI through AdditionalAssemblies during the transition.");
-        IEnumerable<Assembly> additionalAssemblies =
-            Assert.IsAssignableFrom<IEnumerable<Assembly>>(additionalAssembliesValue);
-        Assert.Same(uiAssembly, Assert.Single(additionalAssemblies));
+        Assert.Same(uiAssembly, parameters["AppAssembly"]);
+        Assert.False(parameters.ContainsKey("AdditionalAssemblies"),
+            "The final Router must not retain transitional assembly scanning.");
+        Assert.Same(
+            RequireUiType("ReTran_App.Components.Pages.NotFound"),
+            parameters["NotFoundPage"]);
+    }
+#pragma warning restore BL0006
 
-        Assert.Contains(appAssembly.GetReferencedAssemblies(),
-            assemblyName => assemblyName.Name == uiAssembly.GetName().Name);
-        Assert.DoesNotContain(uiAssembly.GetReferencedAssemblies(),
-            assemblyName => assemblyName.Name == appAssembly.GetName().Name ||
-                assemblyName.Name == "ReTran.Core");
+    [Fact]
+    public void MainPage_RootComponent_UsesUiRoutesAssembly()
+    {
+        string projectRoot = FindRepositoryRoot();
+        XDocument page = XDocument.Load(CanonicalPath(projectRoot, "ReTran.App", "MainPage.xaml"));
+        XElement? root = page.Root;
+        Assert.NotNull(root);
+        XElement rootComponent = Assert.Single(root!.Descendants(),
+            element => element.Name.LocalName == "RootComponent");
+
+        Assert.Equal(
+            "clr-namespace:ReTran_App.Components;assembly=ReTran.UI",
+            root.Attribute(XNamespace.Xmlns + "components")?.Value);
+        Assert.Equal("#app", rootComponent.Attribute("Selector")?.Value);
+        Assert.Equal("{x:Type components:Routes}", rootComponent.Attribute("ComponentType")?.Value);
+    }
+
+    [Fact]
+    public void UiPages_KeepHomeSettingsAndNotFoundRoutes()
+    {
+        Assert.Equal("/", typeof(ReTran_App.Components.Pages.Home)
+            .GetCustomAttribute<RouteAttribute>()?.Template);
+        Assert.Equal("/settings", typeof(ReTran_App.Components.Pages.Settings)
+            .GetCustomAttribute<RouteAttribute>()?.Template);
+
+        Type notFound = RequireUiType("ReTran_App.Components.Pages.NotFound");
+        Assert.Equal("/not-found", notFound.GetCustomAttribute<RouteAttribute>()?.Template);
+        Assert.Equal(
+            RequireUiType("ReTran_App.Components.Layout.MainLayout"),
+            notFound.GetCustomAttribute<LayoutAttribute>()?.LayoutType);
+    }
+
+    [Fact]
+    public void MainLayout_InjectsOnlyUiServicesAndPortableContracts()
+    {
+        Type layout = RequireUiType("ReTran_App.Components.Layout.MainLayout");
+        Type[] injected = layout
+            .GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .Where(property => property.GetCustomAttribute<InjectAttribute>() is not null)
+            .Select(property => property.PropertyType)
+            .OrderBy(type => type.FullName)
+            .ToArray();
+        Type[] expected =
+        [
+            typeof(I18nService), typeof(IPipelineUi), typeof(IJSRuntime),
+            typeof(IUpdateUi), typeof(JsInteropService), typeof(ToastService),
+        ];
+
+        Assert.Equal(expected.Select(type => type.FullName).Order().ToArray(),
+            injected.Select(type => type.FullName).ToArray());
+        Assert.All(injected, type => Assert.NotEqual(typeof(ReTran_App.MauiProgram).Assembly, type.Assembly));
+    }
+
+#pragma warning disable BL0006 // Test-only shell render-tree and lifecycle inspection.
+    [Fact]
+    public void MainLayout_RuntimeSmoke_OpensDrawersAndKeepsGlobalModals()
+    {
+        Type layoutType = RequireUiType("ReTran_App.Components.Layout.MainLayout");
+        var layout = Assert.IsAssignableFrom<IComponent>(Activator.CreateInstance(layoutType));
+        SetInjected(layout, new I18nService());
+        SetInjected<IPipelineUi>(layout, (IPipelineUi)RuntimeHelpers.GetUninitializedObject(
+            typeof(PipelineController)));
+        SetInjected<IUpdateUi>(layout, new ShellUpdateUi());
+
+        RenderTreeFrame[] initial = RenderFrames(layout);
+        string[] globalComponents =
+        [
+            "ReTran_App.Components.Shared.UpdateModal",
+            "ReTran_App.Components.Shared.SetupModal",
+            "ReTran_App.Components.Shared.LlmStartupModal",
+            "ReTran_App.Components.Shared.SettingsPanel",
+            "ReTran_App.Components.Shared.ProfilesPanel",
+        ];
+        foreach (string componentName in globalComponents)
+        {
+            Assert.Contains(initial, frame => frame.FrameType == RenderTreeFrameType.Component &&
+                frame.ComponentType.FullName == componentName);
+        }
+
+        InvokePrivate(layout, "OpenSettings");
+        RenderTreeFrame[] settingsOpen = RenderFrames(layout);
+        Assert.True(GetField<bool>(layout, "_settingsOpen"));
+        Assert.False(GetField<bool>(layout, "_profilesOpen"));
+        Assert.Equal("rt-sheet open", ElementClass(settingsOpen, "settings-sheet"));
+
+        InvokePrivate(layout, "OpenProfiles");
+        RenderTreeFrame[] profilesOpen = RenderFrames(layout);
+        Assert.False(GetField<bool>(layout, "_settingsOpen"));
+        Assert.True(GetField<bool>(layout, "_profilesOpen"));
+        Assert.Equal("rt-sheet open", ElementClass(profilesOpen, "profiles-sheet"));
+    }
+
+    [Fact]
+    public void NotFound_RuntimeSmoke_RendersLocalizedContentAtExistingRoute()
+    {
+        Type pageType = RequireUiType("ReTran_App.Components.Pages.NotFound");
+        var page = Assert.IsAssignableFrom<IComponent>(Activator.CreateInstance(pageType));
+        var localization = new I18nService();
+        SetInjected(page, localization);
+
+        RenderTreeFrame[] frames = RenderFrames(page);
+
+        Assert.Equal("/not-found", pageType.GetCustomAttribute<RouteAttribute>()?.Template);
+        Assert.Contains(frames, frame => frame.FrameType == RenderTreeFrameType.Text &&
+            frame.TextContent == localization["notfound.title"]);
+        Assert.Contains(frames, frame => frame.FrameType == RenderTreeFrameType.Text &&
+            frame.TextContent == localization["notfound.body"]);
     }
 #pragma warning restore BL0006
 
@@ -173,6 +302,88 @@ public class UiProjectBoundaryTests
         Assert.Equal(
             typeof(ReTran_App.Core.LlmStartupInfo),
             contract.GetProperty("LlmStartup")?.PropertyType);
+    }
+
+    private static Type RequireUiType(string typeName)
+    {
+        Type? type = Type.GetType($"{typeName}, ReTran.UI", throwOnError: false);
+        Assert.NotNull(type);
+        return type!;
+    }
+
+    private static RenderTreeFrame[] RenderFrames(IComponent component)
+    {
+        MethodInfo? buildRenderTree = component.GetType().GetMethod(
+            "BuildRenderTree",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+        Assert.NotNull(buildRenderTree);
+        var builder = new RenderTreeBuilder();
+        buildRenderTree!.Invoke(component, [builder]);
+        ArrayRange<RenderTreeFrame> frameRange = builder.GetFrames();
+        return frameRange.Array.Take(frameRange.Count).ToArray();
+    }
+
+    private static void SetInjected<TContract>(IComponent component, TContract value)
+        where TContract : class
+    {
+        PropertyInfo property = Assert.Single(component.GetType()
+            .GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .Where(candidate => candidate.PropertyType == typeof(TContract) &&
+                candidate.GetCustomAttribute<InjectAttribute>() is not null));
+        property.SetValue(component, value);
+    }
+
+    private static void InvokePrivate(IComponent component, string methodName)
+    {
+        MethodInfo method = component.GetType().GetMethod(
+            methodName, BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new MissingMethodException(component.GetType().Name, methodName);
+        method.Invoke(component, null);
+    }
+
+    private static T GetField<T>(IComponent component, string fieldName) =>
+        (T)(component.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.GetValue(component) ?? throw new MissingFieldException(component.GetType().Name, fieldName));
+
+    private static string? ElementClass(RenderTreeFrame[] frames, string id)
+    {
+        for (int index = 0; index < frames.Length; index++)
+        {
+            if (frames[index].FrameType != RenderTreeFrameType.Element) continue;
+            string? elementId = null;
+            string? elementClass = null;
+            for (int attributeIndex = index + 1;
+                 attributeIndex < frames.Length &&
+                 frames[attributeIndex].FrameType == RenderTreeFrameType.Attribute;
+                 attributeIndex++)
+            {
+                if (frames[attributeIndex].AttributeName == "id")
+                    elementId = frames[attributeIndex].AttributeValue as string;
+                if (frames[attributeIndex].AttributeName == "class")
+                    elementClass = frames[attributeIndex].AttributeValue as string;
+            }
+            if (elementId == id) return elementClass;
+        }
+        return null;
+    }
+
+    private sealed class ShellUpdateUi : IUpdateUi
+    {
+        public string Version => "1.2.3";
+        public bool FeatureEnabled => true;
+        public UpdateReleaseInfo? AvailableRelease => null;
+        public bool UpdateInProgress => false;
+        public bool IsFinalizing => false;
+        public int DownloadPercent => 0;
+        public event Action? StateChanged { add { } remove { } }
+        public event Action<UpdateReleaseInfo>? UpdateFound { add { } remove { } }
+        public event Action? Changed { add { } remove { } }
+        public event Action<UpdateError>? Failed { add { } remove { } }
+        public event Action? Cancelled { add { } remove { } }
+        public Task<UpdateCheckResult> CheckOnceAsync() =>
+            Task.FromResult(UpdateCheckResult.AlreadyLatest);
+        public Task StartAvailableUpdate() => Task.CompletedTask;
+        public void CancelUpdate() { }
     }
 
     private static XDocument LoadRequiredProject(string projectPath)

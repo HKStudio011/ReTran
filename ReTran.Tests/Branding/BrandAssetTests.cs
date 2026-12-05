@@ -32,7 +32,10 @@ public class BrandAssetTests
     {
         string repositoryRoot = FindRepositoryRoot();
         string markup = File.ReadAllText(Path.Combine(
-            repositoryRoot, "ReTran.App", "Components", "Layout", "MainLayout.razor"));
+            repositoryRoot, "ReTran.UI", "Components", "Layout", "MainLayout.razor"));
+        Assert.False(File.Exists(Path.Combine(
+            repositoryRoot, "ReTran.App", "Components", "Layout", "MainLayout.razor")),
+            "The App must not retain a duplicate shell layout.");
         string css = File.ReadAllText(Path.Combine(
             repositoryRoot, "ReTran.UI", "vite-project", "src", "css", "deck.css"));
         const string brandSvg = "<svg class=\"rt-brand-mark\" viewBox=\"0 0 128 128\" aria-hidden=\"true\">";

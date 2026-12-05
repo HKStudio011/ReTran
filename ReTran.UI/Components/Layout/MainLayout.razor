@@ -3,12 +3,10 @@
 @using ReTran_App.Services
 @using ReTran_App.Services.Update
 @inject ToastService Toast
-@inject UpdateCheckService UpdateCheck
-@inject UpdateCoordinator Coordinator
+@inject IUpdateUi UpdateUi
 @inject I18nService L
-@inject ReTran_App.Core.PipelineController Pipeline
+@inject ReTran_App.Core.IPipelineUi Pipeline
 @inject JsInteropService Js
-@inject IAppUpdateService Updates
 @inject IJSRuntime JS
 
 <div class="rt-app @(_running ? "is-live" : "")">
@@ -40,7 +38,7 @@
                 </span>
             }
 
-            @if (UpdateCheck.IsUpdateAvailable)
+            @if (UpdateUi.AvailableRelease is not null)
             {
                 <button type="button" class="rt-chip live" title="@(L["update.badge"])" @onclick="OpenSettings">
                     <span class="rt-lamp"></span><span class="rt-txt">@(L["update.badge"])</span>
@@ -153,13 +151,13 @@
 
     protected override void OnInitialized()
     {
-        _appVersion = AppVersionFormatter.Format(Updates.CurrentVersion);
+        _appVersion = UpdateUi.Version;
         _running = Pipeline.IsRunning;
         Toast.ToastAdded += OnToastAdded;
-        UpdateCheck.UpdateFound += OnUpdateFound;
-        UpdateCheck.StateChanged += OnStateChanged;
-        Coordinator.Failed += OnUpdateFailed;
-        Coordinator.Cancelled += OnUpdateCancelled;
+        UpdateUi.UpdateFound += OnUpdateFound;
+        UpdateUi.StateChanged += OnStateChanged;
+        UpdateUi.Failed += OnUpdateFailed;
+        UpdateUi.Cancelled += OnUpdateCancelled;
         Pipeline.PipelineStateChanged += OnPipelineStateChanged;
         Pipeline.StateChanged += OnPipelineStateChanged2;
         L.Changed += OnStateChanged;
@@ -299,7 +297,7 @@
     });
 
     // UpdateFound bắn từ luồng nền của UpdateCheckService — marshal về UI thread
-    private void OnUpdateFound(ReleaseInfo release) => _ = InvokeAsync(() =>
+    private void OnUpdateFound(UpdateReleaseInfo release) => _ = InvokeAsync(() =>
         Toast.Show(string.Format(L["update.available"], release.TagName)));
 
     // Cả 4 loại lỗi (UpdateError) đều toast kèm lý do — chi tiết đầy đủ đã vào Logs (spec §11)
@@ -339,10 +337,10 @@
     public void Dispose()
     {
         Toast.ToastAdded -= OnToastAdded;
-        UpdateCheck.UpdateFound -= OnUpdateFound;
-        UpdateCheck.StateChanged -= OnStateChanged;
-        Coordinator.Failed -= OnUpdateFailed;
-        Coordinator.Cancelled -= OnUpdateCancelled;
+        UpdateUi.UpdateFound -= OnUpdateFound;
+        UpdateUi.StateChanged -= OnStateChanged;
+        UpdateUi.Failed -= OnUpdateFailed;
+        UpdateUi.Cancelled -= OnUpdateCancelled;
         Pipeline.PipelineStateChanged -= OnPipelineStateChanged;
         Pipeline.StateChanged -= OnPipelineStateChanged2;
         L.Changed -= OnStateChanged;
