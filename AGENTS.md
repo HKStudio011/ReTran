@@ -609,11 +609,15 @@ Sử dụng **SpecKit** và **Superpowers** như một quy trình duy nhất:
 
 Quy trình mặc định:
 
+- **Branch/worktree policy:** Có thể tạo branch nhưng không tạo worktree trừ khi được yêu cầu.
+
+**CodeGraph khảo sát → Superpowers brainstorming → SpecKit lập spec/plan/tasks → Superpowers triển khai → Test/OCR Delegate review/security-audit → SpecKit convergence.**
+
 1. **CodeGraph khảo sát:** đọc symbol/source, call path và blast radius trước khi quyết định phạm vi.
 2. **Superpowers brainstorming:** làm rõ intent, requirements, approaches, tradeoffs và design cần chốt với user.
 3. **SpecKit lập spec/plan/tasks:** chuẩn hóa requirements, technical plan, tasks và acceptance criteria làm nguồn sự thật duy nhất.
 4. **Superpowers triển khai:** TDD, implementation, delegation và review theo đúng artifact của SpecKit.
-5. **Test/review:** chạy verification thực tế, dùng các công cụ bổ trợ khi nhiệm vụ yêu cầu và xử lý hết Critical/Important findings.
+5. **Test/OCR Delegate review/security-audit:** chạy verification thực tế; dùng OCR delegate cho scoped review khi cần và `security-audit` khi nhiệm vụ là security review, vulnerability research, audit hoặc penetration test. Xử lý hết Critical/Important findings trước khi tiếp tục.
 6. **SpecKit convergence:** sau implementation, dùng `/speckit.converge` để đối chiếu current code với `spec.md`, `plan.md`, `tasks.md` và acceptance criteria, xử lý phần lệch hoặc cập nhật spec trước khi kết luận. `/speckit.analyze` là bước phân tích consistency giữa artifacts trước implementation, không thay thế post-implementation convergence.
 
 Sử dụng **CodeGraph**, **OCR delegate**, **`security-audit`**, **`frontend-design`** và **Visual Companion** khi nhiệm vụ yêu cầu, đặc biệt trong giai đoạn lập kế hoạch và review.

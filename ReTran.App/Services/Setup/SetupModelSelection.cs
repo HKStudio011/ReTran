@@ -88,7 +88,7 @@ public static class SetupModelSelection
     /// <param name="busy">Whether another Setup action is running. Một thao tác Setup khác đang chạy hay không.</param>
     /// <param name="loading">Whether the catalog request is still in flight. Request catalog còn đang chạy hay không.</param>
     /// <returns><see langword="true"/> only when neither busy nor loading. <see langword="true"/> chỉ khi không bận và không đang tải.</returns>
-    public static bool CanContinueLlm(bool busy, bool loading) => !busy && !loading;
+    public static bool CanContinueLlm(bool busy, bool loading) => SetupModalState.CanContinueLlm(busy, loading);
 
     /// <summary>
     /// Checks only the artifacts required by the saved selections, without spawning a process or using the network.

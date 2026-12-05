@@ -92,7 +92,7 @@ namespace ReTran_App.Services.OverlayFeed;
 /// bind có thực sự thành công không.
 /// </para>
 /// </remarks>
-public sealed class OverlayFeedServer : IAsyncDisposable
+public sealed class OverlayFeedServer : IAsyncDisposable, IOverlayFeed
 {
     private const string Host = "127.0.0.1";
     private const int MaxPortOffset = 10;

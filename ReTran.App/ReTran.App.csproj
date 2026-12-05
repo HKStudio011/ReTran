@@ -80,6 +80,7 @@
     </ItemGroup>
 
     <ItemGroup>
+        <ProjectReference Include="..\ReTran.UI\ReTran.UI.csproj" />
         <ProjectReference Include="..\ReTran.Updater\ReTran.Updater.csproj">
             <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
             <OutputItemType>Content</OutputItemType>

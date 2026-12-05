@@ -1272,6 +1272,63 @@ public class PipelineControllerTests : IDisposable
         Assert.False(controller.IsRunning);
     }
 
+    [Fact]
+    public async Task HomePipelineContract_ModelQueriesUseTheSameController()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        peer.Reply = method => method switch
+        {
+            "ocr.models.list" => new JsonObject
+            {
+                ["catalog"] = new JsonArray(new JsonObject
+                {
+                    ["name"] = "PP-OCRv6_small_det", ["kind"] = "det", ["langs"] = new JsonArray("en"),
+                    ["sizeMb"] = 9.6, ["installed"] = true, ["inUse"] = true,
+                }),
+            },
+            "llm.models.list" => new JsonArray(new JsonObject
+            {
+                ["name"] = "Hy-MT2-1.8B-UD-Q4_K_XL", ["quant"] = "UD-Q4_K_XL",
+                ["sizeClass"] = "1.8B", ["sizeBytes"] = 1170000000L,
+                ["installed"] = true, ["inUse"] = true, ["downloading"] = false,
+            }),
+            "llm.runtime.status" => new JsonObject
+            {
+                ["tag"] = "b7123", ["installed"] = true, ["serverPath"] = "llama-server.exe",
+            },
+            _ => null,
+        };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        IPipelineUi ui = controller;
+        IPipelineControl control = ui;
+
+        IReadOnlyList<OcrModelInfo> ocr = await ui.ListOcrModelsAsync(CancellationToken.None);
+        IReadOnlyList<LlmModelInfo> models = await ui.ListLlmModelsAsync(CancellationToken.None);
+        LlmRuntimeStatusInfo runtime = await ui.GetLlmRuntimeStatusAsync(CancellationToken.None);
+
+        Assert.Same(controller, control);
+        Assert.True(Assert.Single(ocr).Installed);
+        Assert.True(Assert.Single(models).Installed);
+        Assert.True(runtime.Installed);
+        Assert.Equal(
+            new[] { "ocr.models.list", "llm.models.list", "llm.runtime.status" },
+            peer.Calls.Select(call => call.Method));
+    }
+
+    [Fact]
+    public void HomePipelineContract_ErrorAliasesMatchTheExistingControllerClassification()
+    {
+        PipelineController controller = CreateController(new FakeCorePeer(), new OverlayState());
+        IPipelineUi ui = controller;
+        var ocrError = new RpcException(-32603, "ocr-model-missing: det/rec");
+        var llmError = new RpcException(-32603, "llm-runtime-missing: install llama.cpp");
+
+        Assert.Equal(IPipelineUi.CoreExitedReason, PipelineController.CoreExitedReason);
+        Assert.Equal(PipelineController.IsOcrModelMissing(ocrError), ui.IsOcrModelMissing(ocrError));
+        Assert.Equal(PipelineController.IsLlmComponentMissing(llmError), ui.IsLlmComponentMissing(llmError));
+        Assert.False(ui.IsOcrModelMissing(new InvalidOperationException("ocr-model-missing: det/rec")));
+    }
+
     private void UseLocalLlm() => new AppSettingsService(_settingsPath).Save(AppSettings.Default with
     {
         Provider = "llm",

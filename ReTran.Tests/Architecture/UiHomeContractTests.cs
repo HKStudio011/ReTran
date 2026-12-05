@@ -1,0 +1,490 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.RenderTree;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using ReTran_App;
+using ReTran_App.Components.Pages;
+using ReTran_App.Core;
+using ReTran_App.Services;
+using ReTran_App.Services.FloatingMenu;
+using ReTran_App.Services.OverlayFeed;
+using ReTran_App.Services.OverlayWindow;
+using ReTran_App.Services.Setup;
+using Dispatcher = Microsoft.AspNetCore.Components.Dispatcher;
+using OcrModelInfo = ReTran_App.Core.OcrModelInfo;
+
+#pragma warning disable BL0006 // Test-only renderer lifecycle and display batch handling.
+public class UiHomeContractTests
+{
+    [Fact]
+    public void HomeSlice_IsOwnedByUiWithPortableContractsAndAppImplementations()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        Assembly uiAssembly = typeof(ReTran.UI.UiAssembly).Assembly;
+        Assembly appAssembly = typeof(MauiProgram).Assembly;
+
+        Type[] uiTypes =
+        [
+            typeof(Home), typeof(IPipelineControl), typeof(IPipelineUi), typeof(IPreviewState),
+            typeof(IRunStats), typeof(IOverlayFeed), typeof(IFloatingMenuControl), typeof(IOverlayToggle),
+            typeof(IAppSettingsStore), typeof(ISetupUi), typeof(AppSettings), typeof(DownloadProgress),
+            typeof(PipelineGate), typeof(SourceSelection), typeof(MonitorInfo), typeof(WindowInfo),
+            typeof(OcrModelInfo), typeof(LlmModelInfo), typeof(LlmRuntimeStatusInfo),
+            typeof(LlmRuntimeAttemptState), typeof(PreviewFrame),
+        ];
+        foreach (Type type in uiTypes)
+            Assert.Equal(uiAssembly, type.Assembly);
+
+        Assert.Equal(appAssembly, typeof(PipelineController).Assembly);
+        Assert.Equal(appAssembly, typeof(PreviewState).Assembly);
+        Assert.Equal(appAssembly, typeof(RunStats).Assembly);
+        Assert.Equal(appAssembly, typeof(OverlayFeedServer).Assembly);
+        Assert.Equal(appAssembly, typeof(FloatingMenuService).Assembly);
+        Assert.Equal(appAssembly, typeof(OverlayWindowService).Assembly);
+        Assert.Equal(appAssembly, typeof(AppSettingsService).Assembly);
+        Assert.Equal(appAssembly, typeof(SetupCoordinator).Assembly);
+        Assert.True(File.Exists(Path.Combine(
+            repositoryRoot, "ReTran.UI", "Components", "Pages", "Home.razor")));
+        Assert.False(File.Exists(Path.Combine(
+            repositoryRoot, "ReTran.App", "Components", "Pages", "Home.razor")));
+    }
+
+    [Fact]
+    public void HomeContracts_ExposeOnlyTheSpecifiedGateSettingsAndControlSurface()
+    {
+        Assert.Equal(
+            ["IsComplete", "IsRunning", "SkippedForSession"],
+            typeof(ISetupUi).GetProperties().Select(property => property.Name).Order().ToArray());
+        Assert.Equal(["Changed"], typeof(ISetupUi).GetEvents().Select(@event => @event.Name).ToArray());
+        Assert.DoesNotContain(typeof(ISetupUi).GetMethods(), method => !method.IsSpecialName);
+
+        Assert.Equal(
+            ["Load", "Update"],
+            typeof(IAppSettingsStore).GetMethods().Where(method => !method.IsSpecialName)
+                .Select(method => method.Name).Order().ToArray());
+        Assert.Equal(["Changed"], typeof(IAppSettingsStore).GetEvents().Select(@event => @event.Name).ToArray());
+        Assert.Empty(typeof(IAppSettingsStore).GetProperties());
+
+        Assert.Equal(["Latest"], typeof(IPreviewState).GetProperties().Select(property => property.Name).ToArray());
+        Assert.Equal(["Changed"], typeof(IPreviewState).GetEvents().Select(@event => @event.Name).ToArray());
+        Assert.DoesNotContain(typeof(IPreviewState).GetMethods(), method => !method.IsSpecialName);
+
+        Assert.Equal(
+            ["BoxCount", "Fps", "TranslatedLineCount"],
+            typeof(IRunStats).GetProperties().Select(property => property.Name).Order().ToArray());
+        Assert.Equal(["Changed"], typeof(IRunStats).GetEvents().Select(@event => @event.Name).ToArray());
+
+        Assert.Equal(
+            ["Port", "Started"],
+            typeof(IOverlayFeed).GetProperties().Select(property => property.Name).Order().ToArray());
+        Assert.Equal(
+            ["StartAsync"],
+            typeof(IOverlayFeed).GetMethods().Where(method => !method.IsSpecialName)
+                .Select(method => method.Name).ToArray());
+
+        Assert.Equal(
+            ["SetEnabled"],
+            typeof(IFloatingMenuControl).GetMethods().Where(method => !method.IsSpecialName)
+                .Select(method => method.Name).ToArray());
+        Assert.Empty(typeof(IFloatingMenuControl).GetProperties());
+        Assert.Equal(["IsEnabled"], typeof(IOverlayToggle).GetProperties().Select(property => property.Name).ToArray());
+        Assert.Equal(
+            ["SetEnabled"],
+            typeof(IOverlayToggle).GetMethods().Where(method => !method.IsSpecialName)
+                .Select(method => method.Name).ToArray());
+
+        Assert.Contains(typeof(IPipelineControl), typeof(IPipelineUi).GetInterfaces());
+        Assert.Equal(
+            [
+                "ApplyOcrPairIfIdleAsync", "CancelLlmStartupAsync", "CheckLlmRuntimeAsync",
+                "DownloadLlmModelAsync", "DownloadLlmRuntimeAsync", "DownloadOcrModelAsync",
+                "GetLlmRuntimeStatusAsync", "GetLlmServerStatusAsync", "GetOcrConfigSchemaAsync",
+                "IsLlmComponentMissing", "IsOcrModelMissing", "ListLlmModelsAsync",
+                "ListOcrModelsAsync", "SetLlmModelAsync", "SetOcrConfigAsync",
+            ],
+            typeof(IPipelineUi).GetMethods().Where(method => !method.IsSpecialName)
+                .Select(method => method.Name).Order().ToArray());
+        Assert.Equal("core-exited", typeof(IPipelineUi).GetField("CoreExitedReason")?.GetRawConstantValue());
+    }
+
+    [Fact]
+    public void Home_InjectsOnlyUiOwnedServicesAndContracts()
+    {
+        PropertyInfo[] injected = typeof(Home).GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .Where(property => property.GetCustomAttribute<InjectAttribute>() is not null)
+            .ToArray();
+        string[] injectedTypes = injected.Select(property => property.PropertyType.FullName!).Order().ToArray();
+
+        Assert.Equal(
+            new[]
+            {
+                typeof(I18nService).FullName, typeof(IAppSettingsStore).FullName,
+                typeof(IFloatingMenuControl).FullName, typeof(IOverlayFeed).FullName,
+                typeof(IOverlayToggle).FullName, typeof(IPipelineUi).FullName,
+                typeof(IPreviewState).FullName, typeof(IRunStats).FullName,
+                typeof(ISetupUi).FullName, typeof(JsInteropService).FullName, typeof(ToastService).FullName,
+            }.Order().ToArray(),
+            injectedTypes);
+        Assert.All(injected, property =>
+            Assert.NotEqual(typeof(MauiProgram).Assembly, property.PropertyType.Assembly));
+    }
+
+    [Fact]
+    public async Task HomeRegistrations_ForwardEveryContractToTheSameConcreteSingleton()
+    {
+        var services = new ServiceCollection();
+        PreviewState preview = AddUninitialized<PreviewState>(services);
+        OverlayFeedServer feed = AddUninitialized<OverlayFeedServer>(services);
+        RunStats stats = AddUninitialized<RunStats>(services);
+        FloatingMenuService menu = AddUninitialized<FloatingMenuService>(services);
+        AppSettingsService settings = AddUninitialized<AppSettingsService>(services);
+        SetupCoordinator setup = AddUninitialized<SetupCoordinator>(services);
+        OverlayWindowService overlay = AddUninitialized<OverlayWindowService>(services);
+
+        MauiProgram.AddHomeUiServices(services);
+
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        Assert.Same(preview, provider.GetRequiredService<IPreviewState>());
+        Assert.Same(feed, provider.GetRequiredService<IOverlayFeed>());
+        Assert.Same(stats, provider.GetRequiredService<IRunStats>());
+        Assert.Same(menu, provider.GetRequiredService<IFloatingMenuControl>());
+        Assert.Same(settings, provider.GetRequiredService<IAppSettingsStore>());
+        Assert.Same(setup, provider.GetRequiredService<ISetupUi>());
+        Assert.Same(overlay, provider.GetRequiredService<IOverlayToggle>());
+
+        Type[] contracts =
+        [
+            typeof(IPreviewState), typeof(IOverlayFeed), typeof(IRunStats), typeof(IFloatingMenuControl),
+            typeof(IAppSettingsStore), typeof(ISetupUi), typeof(IOverlayToggle),
+        ];
+        foreach (Type contract in contracts)
+        {
+            ServiceDescriptor descriptor = Assert.Single(services, item => item.ServiceType == contract);
+            Assert.Equal(ServiceLifetime.Singleton, descriptor.Lifetime);
+            Assert.NotNull(descriptor.ImplementationFactory);
+        }
+    }
+
+    [Fact]
+    public async Task Home_RuntimeSmoke_SourceGateStartStopFloatingOverlayAndQuickSettings()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Setup.IsComplete = false;
+        Home home = await fx.RenderHomeAsync();
+
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+        Assert.Equal(0, fx.Pipeline.StartCalls);
+
+        fx.Setup.IsComplete = true;
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+        Assert.Equal(1, fx.Pipeline.StartCalls);
+        Assert.Equal(new SourceSelection(false, 0, null), fx.Pipeline.LastSource);
+        Assert.True(fx.Pipeline.IsRunning);
+
+        await fx.InvokeHomeAsync(home, "ToggleOverlay");
+        Assert.True(fx.Overlay.IsEnabled);
+        await fx.InvokeHomeAsync(home, "ToggleMenu");
+        Assert.Equal([false], fx.Menu.Changes);
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+        await fx.InvokeHomeAsync(home, "SaveQuickDst");
+        Assert.Equal("ja", fx.Settings.Load().Dst);
+
+        await fx.InvokeHomeAsync(home, "StopPipelineAsync");
+        Assert.Equal(1, fx.Pipeline.StopCalls);
+        Assert.False(fx.Pipeline.IsRunning);
+    }
+
+    [Fact]
+    public async Task Home_RuntimeSmoke_PreviewThrottleObsUrlAndFeedReuse()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Feed.Started = false;
+        fx.Feed.Port = 18001;
+        Home first = await fx.RenderHomeAsync();
+
+        Assert.Equal(1, fx.Feed.StartCalls);
+        Assert.True(fx.Feed.Started);
+        Assert.Equal("http://127.0.0.1:18001/overlay",
+            await fx.GetPropertyAsync<string>(first, "OverlayUrl"));
+
+        var frameOne = new PreviewFrame(1, 640, 360, "AQ==");
+        await fx.PublishPreviewAsync(frameOne);
+        await fx.WaitUntilAsync(async () =>
+            await fx.GetFieldAsync<string?>(first, "_previewSrc") == "data:image/jpeg;base64,AQ==");
+        await fx.SetFieldAsync(first, "_lastPreviewRender", Environment.TickCount64);
+        await fx.PublishPreviewAsync(new PreviewFrame(2, 800, 450, "Ag=="));
+
+        Assert.Equal("data:image/jpeg;base64,AQ==", await fx.GetFieldAsync<string?>(first, "_previewSrc"));
+        Assert.Equal(800, await fx.GetFieldAsync<int>(first, "_frameW"));
+        Assert.Equal(450, await fx.GetFieldAsync<int>(first, "_frameH"));
+        Assert.Equal(1, fx.Preview.SubscriberCount);
+
+        await fx.RestartRendererAsync();
+        Home second = await fx.RenderHomeAsync();
+        Assert.Equal(1, fx.Feed.StartCalls);
+        Assert.Equal(1, fx.Preview.SubscriberCount);
+        Assert.Equal("http://127.0.0.1:18001/overlay",
+            await fx.GetPropertyAsync<string>(second, "OverlayUrl"));
+    }
+
+    private static T AddUninitialized<T>(ServiceCollection services) where T : class
+    {
+        // DI identity is the behavior under test; constructors and native resources are deliberately outside this harness.
+        var instance = (T)RuntimeHelpers.GetUninitializedObject(typeof(T));
+        FieldInfo? disposed = typeof(T).GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic);
+        if (disposed?.FieldType == typeof(bool)) disposed.SetValue(instance, true);
+        if (disposed?.FieldType == typeof(int)) disposed.SetValue(instance, 1);
+        FieldInfo? gate = typeof(T).GetField("_gate", BindingFlags.Instance | BindingFlags.NonPublic);
+        if (gate?.FieldType == typeof(object)) gate.SetValue(instance, new object());
+        services.AddSingleton(instance);
+        return instance;
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        for (DirectoryInfo? directory = new(AppContext.BaseDirectory);
+             directory is not null;
+             directory = directory.Parent)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "ReTran Project.slnx")))
+                return directory.FullName;
+        }
+        throw new DirectoryNotFoundException("Could not find the ReTran solution above the test output.");
+    }
+
+    private sealed class HomeTestHarness : IAsyncDisposable
+    {
+        private readonly string _root;
+
+        public HomeTestHarness()
+        {
+            _root = Path.Combine(Path.GetTempPath(), $"retran-home-ui-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(_root);
+            Settings = new AppSettingsService(Path.Combine(_root, "settings.json"));
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddSingleton<I18nService>();
+            services.AddSingleton<ToastService>();
+            services.AddSingleton<JsInteropService>();
+            services.AddSingleton<IAppSettingsStore>(Settings);
+            services.AddSingleton<IPipelineUi>(Pipeline);
+            services.AddSingleton<IPreviewState>(Preview);
+            services.AddSingleton<IRunStats>(Stats);
+            services.AddSingleton<IOverlayFeed>(Feed);
+            services.AddSingleton<IFloatingMenuControl>(Menu);
+            services.AddSingleton<IOverlayToggle>(Overlay);
+            services.AddSingleton<ISetupUi>(Setup);
+            Provider = services.BuildServiceProvider();
+            Renderer = new HomeTestRenderer(Provider, Provider.GetRequiredService<ILoggerFactory>());
+        }
+
+        public ServiceProvider Provider { get; }
+        public HomeTestRenderer Renderer { get; private set; }
+        public AppSettingsService Settings { get; }
+        public FakePipeline Pipeline { get; } = new();
+        public FakePreview Preview { get; } = new();
+        public FakeStats Stats { get; } = new();
+        public FakeFeed Feed { get; } = new() { Started = true, Port = 17863 };
+        public FakeMenu Menu { get; } = new();
+        public FakeOverlay Overlay { get; } = new();
+        public FakeSetup Setup { get; } = new() { IsComplete = true };
+
+        public Task<Home> RenderHomeAsync() => Renderer.RenderAsync<Home>();
+
+        public async Task RestartRendererAsync()
+        {
+            Renderer.Dispose();
+            Renderer = new HomeTestRenderer(Provider, Provider.GetRequiredService<ILoggerFactory>());
+            await Task.Yield();
+        }
+
+        public Task InvokeHomeAsync(Home home, string name, params object?[] args) =>
+            Renderer.Dispatcher.InvokeAsync(async () =>
+            {
+                MethodInfo method = typeof(Home).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?? throw new MissingMethodException(typeof(Home).Name, name);
+                if (method.Invoke(home, args) is Task task) await task;
+            });
+
+        public Task SetFieldAsync<T>(Home home, string name, T value) =>
+            Renderer.Dispatcher.InvokeAsync(() => typeof(Home)
+                .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(home, value));
+
+        public Task<T> GetFieldAsync<T>(Home home, string name) =>
+            Renderer.Dispatcher.InvokeAsync(() => (T)typeof(Home)
+                .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(home)!);
+
+        public Task<T> GetPropertyAsync<T>(Home home, string name) =>
+            Renderer.Dispatcher.InvokeAsync(() => (T)typeof(Home)
+                .GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(home)!);
+
+        public Task PublishPreviewAsync(PreviewFrame frame) =>
+            Renderer.Dispatcher.InvokeAsync(() => Preview.Publish(frame));
+
+        public async Task WaitUntilAsync(Func<Task<bool>> condition)
+        {
+            for (var attempt = 0; attempt < 200; attempt++)
+            {
+                if (await condition()) return;
+                await Task.Delay(10, TestContext.Current.CancellationToken);
+            }
+            Assert.Fail("Home did not reach the expected state within two seconds.");
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Renderer.Dispose();
+            await Provider.DisposeAsync();
+            try { Directory.Delete(_root, recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private sealed class FakePipeline : IPipelineUi
+    {
+        public bool IsRunning { get; private set; }
+        public SourceSelection? ActiveSource { get; private set; }
+        public SourceSelection? LastSource { get; private set; }
+        public int StartCalls { get; private set; }
+        public int StopCalls { get; private set; }
+        public LlmStartupInfo? LlmStartup => null;
+        public event Action? StateChanged;
+        public event Action<bool, string?>? PipelineStateChanged { add { } remove { } }
+        public event Action? LlmStartupChanged { add { } remove { } }
+
+        public Task StartAsync(SourceSelection source, CancellationToken ct)
+        {
+            StartCalls++;
+            LastSource = source;
+            ActiveSource = source;
+            IsRunning = true;
+            StateChanged?.Invoke();
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken ct)
+        {
+            StopCalls++;
+            ActiveSource = null;
+            IsRunning = false;
+            StateChanged?.Invoke();
+            return Task.CompletedTask;
+        }
+
+        public Task<(IReadOnlyList<MonitorInfo> Monitors, IReadOnlyList<WindowInfo> Windows)> ListSourcesAsync(CancellationToken ct) =>
+            Task.FromResult<(IReadOnlyList<MonitorInfo>, IReadOnlyList<WindowInfo>)>(
+                (new[] { new MonitorInfo(0, "Primary") }, new[] { new WindowInfo("0x10", "Game", "game.exe") }));
+
+        public Task<IReadOnlyList<OcrModelInfo>> ListOcrModelsAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<OcrModelInfo>>(
+                new[] { new OcrModelInfo("det", "det", new[] { "en" }, 1, true, true) });
+
+        public Task<IReadOnlyList<LlmModelInfo>> ListLlmModelsAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<LlmModelInfo>>(
+                new[] { new LlmModelInfo("model", "Q4", "1.8B", 1, true, true, false) });
+
+        public Task<LlmRuntimeStatusInfo> GetLlmRuntimeStatusAsync(CancellationToken ct, string? flavor = null) =>
+            Task.FromResult(new LlmRuntimeStatusInfo("runtime", true, "llama-server.exe"));
+
+        public bool IsOcrModelMissing(Exception? ex) => false;
+        public bool IsLlmComponentMissing(Exception? ex) => false;
+        public Task CancelLlmStartupAsync(long generation, CancellationToken ct) => Task.CompletedTask;
+        public Task DownloadOcrModelAsync(string name, CancellationToken ct) => throw new NotSupportedException();
+        public Task<bool> ApplyOcrPairIfIdleAsync(string det, string rec, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IReadOnlyList<OcrParamSpec>> GetOcrConfigSchemaAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task<OcrConfigSetResult> SetOcrConfigAsync(IReadOnlyDictionary<string, JsonNode?> values, CancellationToken ct) => throw new NotSupportedException();
+        public Task DownloadLlmModelAsync(string name, CancellationToken ct) => throw new NotSupportedException();
+        public Task SetLlmModelAsync(string name, CancellationToken ct) => throw new NotSupportedException();
+        public Task<LlmRuntimeCheckInfo> CheckLlmRuntimeAsync(string flavor, CancellationToken ct) => throw new NotSupportedException();
+        public Task<long> DownloadLlmRuntimeAsync(string flavor, CancellationToken ct) => throw new NotSupportedException();
+        public Task<LlmServerStatusInfo> GetLlmServerStatusAsync(CancellationToken ct) => throw new NotSupportedException();
+    }
+
+    private sealed class FakePreview : IPreviewState
+    {
+        private Action<PreviewFrame>? _changed;
+        public PreviewFrame? Latest { get; private set; }
+        public int SubscriberCount { get; private set; }
+        public event Action<PreviewFrame>? Changed
+        {
+            add { _changed += value; SubscriberCount++; }
+            remove { _changed -= value; SubscriberCount--; }
+        }
+        public void Publish(PreviewFrame frame)
+        {
+            Latest = frame;
+            _changed?.Invoke(frame);
+        }
+    }
+
+    private sealed class FakeStats : IRunStats
+    {
+        public double Fps => 10;
+        public int BoxCount => 2;
+        public int TranslatedLineCount => 1;
+        public event Action? Changed;
+        public void Publish() => Changed?.Invoke();
+    }
+
+    private sealed class FakeFeed : IOverlayFeed
+    {
+        public int Port { get; set; }
+        public bool Started { get; set; }
+        public int StartCalls { get; private set; }
+        public Task StartAsync(CancellationToken ct)
+        {
+            StartCalls++;
+            Started = true;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class FakeMenu : IFloatingMenuControl
+    {
+        public List<bool> Changes { get; } = [];
+        public void SetEnabled(bool on) => Changes.Add(on);
+    }
+
+    private sealed class FakeOverlay : IOverlayToggle
+    {
+        public bool IsEnabled { get; private set; }
+        public void SetEnabled(bool on) => IsEnabled = on;
+    }
+
+    private sealed class FakeSetup : ISetupUi
+    {
+        public bool IsComplete { get; set; }
+        public bool IsRunning { get; set; }
+        public bool SkippedForSession { get; set; }
+        public event Action? Changed;
+        public void Publish() => Changed?.Invoke();
+    }
+
+    private sealed class HomeTestRenderer(IServiceProvider services, ILoggerFactory loggerFactory)
+        : Renderer(services, loggerFactory)
+    {
+        public override Dispatcher Dispatcher { get; } = Dispatcher.CreateDefault();
+
+        public Task<TComponent> RenderAsync<TComponent>() where TComponent : IComponent =>
+            Dispatcher.InvokeAsync(async () =>
+            {
+                var component = (TComponent)InstantiateComponent(typeof(TComponent));
+                await RenderRootComponentAsync(AssignRootComponentId(component), ParameterView.Empty);
+                return component;
+            });
+
+        protected override Task UpdateDisplayAsync(in RenderBatch renderBatch) => Task.CompletedTask;
+
+        protected override void HandleException(Exception exception) =>
+            ExceptionDispatchInfo.Capture(exception).Throw();
+    }
+#pragma warning restore BL0006
+}

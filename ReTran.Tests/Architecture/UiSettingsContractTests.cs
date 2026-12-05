@@ -1,0 +1,699 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Rendering;
+using Microsoft.AspNetCore.Components.RenderTree;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.JSInterop;
+using ReTran_App;
+using ReTran_App.Components.Pages;
+using ReTran_App.Components.Shared;
+using ReTran_App.Core;
+using ReTran_App.Services;
+using ReTran_App.Services.Setup;
+using ReTran_App.Services.Update;
+using ReTran.UI;
+using Dispatcher = Microsoft.AspNetCore.Components.Dispatcher;
+using OcrModelInfo = ReTran_App.Core.OcrModelInfo;
+
+#pragma warning disable BL0006 // Test-only renderer lifecycle and display batch handling.
+public class UiSettingsContractTests
+{
+    private static readonly string[] SettingsPipelineMethods =
+    [
+        "ApplyOcrPairIfIdleAsync", "CancelLlmStartupAsync", "CheckLlmRuntimeAsync",
+        "DownloadLlmModelAsync", "DownloadLlmRuntimeAsync", "DownloadOcrModelAsync",
+        "GetLlmRuntimeStatusAsync", "GetLlmServerStatusAsync", "GetOcrConfigSchemaAsync",
+        "IsLlmComponentMissing", "IsOcrModelMissing", "ListLlmModelsAsync",
+        "ListOcrModelsAsync", "SetLlmModelAsync", "SetOcrConfigAsync",
+    ];
+
+    [Fact]
+    public void SettingsSlice_IsOwnedByUiWithPortableHelpersAndAppImplementations()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        Assembly uiAssembly = typeof(UiAssembly).Assembly;
+        Assembly appAssembly = typeof(MauiProgram).Assembly;
+        Type[] uiTypes =
+        [
+            typeof(Settings), typeof(SettingsPanel), typeof(SettingsPanelSync),
+            typeof(OcrParamSpec), typeof(OcrConfigSetResult), typeof(LlmRuntimeCheckInfo),
+            typeof(LlmServerStatusInfo), typeof(LlmRuntimePoll), typeof(OcrConfigValidation),
+            typeof(OcrMergeThresholds), typeof(OcrModelCoverage), typeof(LlmPromptDefaults),
+        ];
+        foreach (Type type in uiTypes)
+            Assert.Equal(uiAssembly, type.Assembly);
+
+        Assert.Equal(appAssembly, typeof(PipelineController).Assembly);
+        Assert.Equal(appAssembly, typeof(AppSettingsService).Assembly);
+        Assert.Equal(appAssembly, typeof(SetupCoordinator).Assembly);
+        Assert.Equal("/settings", typeof(Settings).GetCustomAttribute<RouteAttribute>()?.Template);
+        Assert.True(File.Exists(Path.Combine(
+            repositoryRoot, "ReTran.UI", "Components", "Shared", "SettingsPanel.razor")));
+        Assert.True(File.Exists(Path.Combine(
+            repositoryRoot, "ReTran.UI", "Components", "Pages", "Settings.razor")));
+        Assert.False(File.Exists(Path.Combine(
+            repositoryRoot, "ReTran.App", "Components", "Shared", "SettingsPanel.razor")));
+        Assert.False(File.Exists(Path.Combine(
+            repositoryRoot, "ReTran.App", "Components", "Pages", "Settings.razor")));
+    }
+
+    [Fact]
+    public void PipelineSettingsContract_ReusesOneFacadeForEveryModelConfigAndRuntimeOperation()
+    {
+        Assert.Equal(
+            SettingsPipelineMethods,
+            typeof(IPipelineUi).GetMethods().Where(method => !method.IsSpecialName)
+                .Select(method => method.Name).Order().ToArray());
+        Assert.Equal(typeof(Task<OcrConfigSetResult>),
+            typeof(IPipelineUi).GetMethod("SetOcrConfigAsync")?.ReturnType);
+        Assert.Equal(typeof(Task<bool>),
+            typeof(IPipelineUi).GetMethod("ApplyOcrPairIfIdleAsync")?.ReturnType);
+        Assert.Equal(typeof(Task<long>),
+            typeof(IPipelineUi).GetMethod("DownloadLlmRuntimeAsync")?.ReturnType);
+    }
+
+    [Fact]
+    public void SettingsPanel_InjectsOnlyUiServicesAndExistingContracts()
+    {
+        PropertyInfo[] injected = typeof(SettingsPanel)
+            .GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .Where(property => property.GetCustomAttribute<InjectAttribute>() is not null)
+            .ToArray();
+
+        Assert.Equal(
+            new[]
+            {
+                typeof(I18nService), typeof(IAppSettingsStore), typeof(IPipelineUi),
+                typeof(ISetupWizardUi), typeof(IUpdateUi), typeof(JsInteropService), typeof(ToastService),
+            }.Select(type => type.FullName).Order().ToArray(),
+            injected.Select(property => property.PropertyType.FullName).Order().ToArray());
+        Assert.All(injected, property =>
+            Assert.NotEqual(typeof(MauiProgram).Assembly, property.PropertyType.Assembly));
+    }
+
+    [Fact]
+    public async Task SettingsRegistrations_ForwardContractsToTheSameConcreteSingletons()
+    {
+        var services = new ServiceCollection();
+        MauiProgram.AddPipelineServices(services);
+        PipelineController pipeline = AddUninitialized<PipelineController>(services);
+        AppSettingsService settings = AddUninitialized<AppSettingsService>(services);
+        SetupCoordinator setup = AddUninitialized<SetupCoordinator>(services);
+        MauiProgram.AddHomeUiServices(services);
+
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        Assert.Same(pipeline, provider.GetRequiredService<PipelineController>());
+        Assert.Same(pipeline, provider.GetRequiredService<IPipelineControl>());
+        Assert.Same(pipeline, provider.GetRequiredService<IPipelineUi>());
+        Assert.Same(settings, provider.GetRequiredService<IAppSettingsStore>());
+        Assert.Same(setup, provider.GetRequiredService<ISetupUi>());
+        Assert.Same(setup, provider.GetRequiredService<ISetupWizardUi>());
+        Assert.Single(services, descriptor => descriptor.ServiceType == typeof(IPipelineUi));
+        Assert.Single(services, descriptor => descriptor.ServiceType == typeof(IAppSettingsStore));
+        Assert.Single(services, descriptor => descriptor.ServiceType == typeof(ISetupWizardUi));
+    }
+
+    [Fact]
+    public async Task SettingsPage_RuntimeSmoke_RendersMovedPanelAtExistingRoute()
+    {
+        await using var fx = new SettingsTestHarness();
+
+        Settings page = await fx.RenderPageAsync();
+
+        Assert.Equal("/settings", typeof(Settings).GetCustomAttribute<RouteAttribute>()?.Template);
+        var builder = new RenderTreeBuilder();
+        typeof(Settings).GetMethod("BuildRenderTree", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(page, [builder]);
+        ArrayRange<RenderTreeFrame> frames = builder.GetFrames();
+        Type[] childComponents = frames.Array.Take(frames.Count)
+            .Where(frame => frame.FrameType == RenderTreeFrameType.Component)
+            .Select(frame => frame.ComponentType)
+            .ToArray();
+        Assert.Contains(typeof(SettingsPanel), childComponents);
+        await fx.WaitUntilAsync(() => fx.Pipeline.OcrCatalogCalls > 0 && fx.Pipeline.LlmCatalogCalls > 0);
+        Assert.NotNull(page);
+    }
+
+    [Fact]
+    public async Task SettingsPanel_RuntimeSmoke_TranslationAppearanceOverlayAndSaveFailures()
+    {
+        await using var fx = new SettingsTestHarness();
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+
+        await fx.SetModelAsync(panel, "Provider", "llm");
+        await fx.SetModelAsync(panel, "Src", "en");
+        await fx.SetModelAsync(panel, "Dst", "ja");
+        await fx.SetFieldAsync(panel, "_llmMode", "api");
+        await fx.SetFieldAsync(panel, "_llmBaseUrl", "http://127.0.0.1:11434/v1");
+        await fx.SetFieldAsync(panel, "_llmApiKey", "secret");
+        await fx.SetFieldAsync(panel, "_llmApiModel", "local-model");
+        await fx.SetFieldAsync(panel, "_llmSystemPromptText", "system override");
+        await fx.SetFieldAsync(panel, "_llmUserPromptText", "Translate: {source_text}");
+        await fx.InvokePanelAsync(panel, "Save");
+
+        AppSettings saved = fx.Settings.Load();
+        Assert.Equal("llm", saved.Provider);
+        Assert.Equal("en", saved.Src);
+        Assert.Equal("ja", saved.Dst);
+        Assert.Equal("api", saved.LlmMode);
+        Assert.Equal("http://127.0.0.1:11434/v1", saved.LlmBaseUrl);
+        Assert.Equal("secret", saved.LlmApiKey);
+        Assert.Equal("local-model", saved.LlmApiModel);
+        Assert.Equal("system override", saved.LlmSystemPrompt);
+        Assert.Equal("Translate: {source_text}", saved.LlmUserPrompt);
+        Assert.Equal("saved", await fx.GetFieldAsync<string?>(panel, "_statusKind"));
+
+        fx.Settings.FailUpdates = true;
+        await fx.SetFieldAsync<string?>(panel, "_statusKind", null);
+        await fx.InvokePanelAsync(panel, "Save");
+        Assert.Equal("saveFailed", await fx.GetFieldAsync<string?>(panel, "_statusKind"));
+        Assert.Equal(saved, fx.Settings.Load());
+
+        fx.Settings.FailUpdates = false;
+        await fx.SetFieldAsync(panel, "_overlayCornerTicks", false);
+        await fx.InvokePanelAsync(panel, "SaveOverlayCornerTicks");
+        Assert.False(fx.Settings.Load().OverlayCornerTicks);
+        Assert.False(await fx.GetFieldAsync<bool>(panel, "_overlayCornerTicksPersisted"));
+
+        fx.Settings.FailUpdates = true;
+        await fx.SetFieldAsync(panel, "_overlayCornerTicks", true);
+        await fx.InvokePanelAsync(panel, "SaveOverlayCornerTicks");
+        Assert.False(await fx.GetFieldAsync<bool>(panel, "_overlayCornerTicks"));
+        Assert.False(fx.Settings.Load().OverlayCornerTicks);
+        Assert.Contains(fx.Toasts, toast => toast.Severity == ToastSeverity.Error);
+
+        await fx.InvokePanelAsync(panel, "SetThemeAsync", "light");
+        await fx.InvokePanelAsync(panel, "SetLangAsync", "vi");
+        Assert.Equal("light", await fx.GetFieldAsync<string>(panel, "_themeSetting"));
+        Assert.Equal("vi", fx.Localization.Lang);
+        Assert.Contains(fx.JsModule.Calls, call => call.Name == "setTheme" && Equals(call.Args[0], "light"));
+        Assert.Contains(fx.JsModule.Calls, call => call.Name == "setLang" && Equals(call.Args[0], "vi"));
+    }
+
+    [Fact]
+    public async Task SettingsPanel_RuntimeSmoke_OcrModelsConfigAndDeferredSaves()
+    {
+        await using var fx = new SettingsTestHarness();
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () =>
+            await fx.GetFieldAsync<IReadOnlyList<OcrParamSpec>?>(panel, "_ocrSchema") is not null);
+
+        fx.Pipeline.ApplyOcrPairResult = false;
+        await fx.SetFieldAsync(panel, "_ocrDetPick", "PP-OCRv6_small_det");
+        await fx.SetFieldAsync(panel, "_ocrRecPick", "PP-OCRv6_small_rec");
+        await fx.InvokePanelAsync(panel, "SaveOcrPairAsync");
+        Assert.Equal("PP-OCRv6_small_det", fx.Settings.Load().OcrDet);
+        Assert.Equal("PP-OCRv6_small_rec", fx.Settings.Load().OcrRec);
+        Assert.Equal(("PP-OCRv6_small_det", "PP-OCRv6_small_rec"), fx.Pipeline.LastOcrPair);
+
+        OcrModelInfo downloaded = fx.Pipeline.OcrModels.Single(model => model.Name == "PP-OCRv6_small_det");
+        await fx.InvokePanelAsync(panel, "DownloadOcrModelAsync", downloaded);
+        Assert.Contains("PP-OCRv6_small_det", fx.Pipeline.DownloadedOcrModels);
+        await fx.InvokePanelAsync(panel, "DeleteOcrModelAsync", downloaded);
+        Assert.Contains("PP-OCRv6_small_det", fx.Setup.DeletedOcrModels);
+
+        await fx.SetDictionaryValueAsync(panel, "_ocrText", "text_det_limit_side_len", "64");
+        await fx.SetFieldAsync(panel, "_ocrFpsText", "7");
+        await fx.SetFieldAsync(panel, "_captureFpsText", "13");
+        await fx.SetFieldAsync(panel, "_mergeGapText", "0,8");
+        await fx.SetFieldAsync(panel, "_mergeHeightText", "1.6");
+        await fx.SetFieldAsync(panel, "_mergeOverlapText", "0.4");
+        await fx.InvokePanelAsync(panel, "SaveOcrParamsAsync");
+
+        Assert.Equal(64, fx.Pipeline.LastOcrConfig?["text_det_limit_side_len"]?.GetValue<int>());
+        AppSettings saved = fx.Settings.Load();
+        Assert.Equal(64, saved.OcrEngine?["text_det_limit_side_len"]?.GetValue<int>());
+        Assert.Equal(7, saved.OcrFps);
+        Assert.Equal(13, saved.CaptureFps);
+        Assert.Equal(0.8, saved.OcrMergeGap);
+        Assert.Equal(1.6, saved.OcrMergeHeight);
+        Assert.Equal(0.4, saved.OcrMergeOverlap);
+        Assert.Equal(fx.Localization["deck.ocr.params.deferred"],
+            await fx.GetFieldAsync<string>(panel, "_ocrStatusText"));
+    }
+
+    [Fact]
+    public async Task SettingsPanel_RuntimeSmoke_LlmModelsRuntimeUpdateAndWizardRerun()
+    {
+        await using var fx = new SettingsTestHarness();
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () =>
+            await fx.GetFieldAsync<IReadOnlyList<LlmModelInfo>?>(panel, "_llmModels") is not null);
+
+        LlmModelInfo other = fx.Pipeline.LlmModels.Single(model => model.Name == "llm-other");
+        await fx.InvokePanelAsync(panel, "DownloadLlmModelAsync", other);
+        await fx.InvokePanelAsync(panel, "UseLlmModelAsync", other);
+        Assert.Contains("llm-other", fx.Pipeline.DownloadedLlmModels);
+        Assert.Equal("llm-other", fx.Pipeline.ActiveLlmModel);
+        Assert.Equal("llm-other", fx.Settings.Load().LlmActiveModel);
+
+        LlmModelInfo deleted = fx.Pipeline.LlmModels.Single(model => model.Name == "llm-delete");
+        await fx.InvokePanelAsync(panel, "DeleteLlmModelAsync", deleted);
+        Assert.Contains("llm-delete", fx.Setup.DeletedLlmModels);
+
+        await fx.InvokePanelAsync(panel, "CheckLlmRuntimeAsync");
+        Assert.Equal("cuda", fx.Pipeline.LastRuntimeCheckFlavor);
+        await fx.InvokePanelAsync(panel, "DownloadLlmRuntimeAsync");
+        Assert.Equal("cuda", fx.Pipeline.LastRuntimeDownloadFlavor);
+        Assert.Equal(2, fx.Pipeline.RuntimeCheckCalls);
+
+        await fx.InvokePanelAsync(panel, "CheckAsync");
+        await fx.InvokePanelAsync(panel, "UpdateNow");
+        Assert.Equal(1, fx.Updates.CheckCalls);
+        Assert.Equal(1, fx.Updates.StartCalls);
+
+        await fx.InvokePanelAsync(panel, "RerunSetup");
+        await fx.WaitUntilAsync(() => fx.Setup.ForcedStarts.Contains(true));
+    }
+
+    private static T AddUninitialized<T>(ServiceCollection services) where T : class
+    {
+        // Constructor work and native/process resources are outside this DI-identity harness.
+        var instance = (T)RuntimeHelpers.GetUninitializedObject(typeof(T));
+        services.AddSingleton(instance);
+        return instance;
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        for (DirectoryInfo? directory = new(AppContext.BaseDirectory);
+             directory is not null;
+             directory = directory.Parent)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "ReTran Project.slnx")))
+                return directory.FullName;
+        }
+        throw new DirectoryNotFoundException("Could not find the ReTran solution above the test output.");
+    }
+
+    private sealed class SettingsTestHarness : IAsyncDisposable
+    {
+        private readonly string _root;
+
+        public SettingsTestHarness()
+        {
+            _root = Path.Combine(Path.GetTempPath(), $"retran-settings-ui-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(_root);
+            Settings = new IsolatedSettingsStore(Path.Combine(_root, "settings.json"));
+            Localization = new I18nService();
+            Localization.Set("en");
+            Js = new JsInteropService();
+            Js.Initialize(new FakeJsRuntime(JsModule));
+            Js.NotifyWebViewReady();
+            Toasts = [];
+            Toast = new ToastService();
+            Toast.ToastAdded += Toasts.Add;
+
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddSingleton(Localization);
+            services.AddSingleton(Toast);
+            services.AddSingleton(Js);
+            services.AddSingleton<IAppSettingsStore>(Settings);
+            services.AddSingleton<IPipelineUi>(Pipeline);
+            services.AddSingleton<ISetupWizardUi>(Setup);
+            services.AddSingleton<IUpdateUi>(Updates);
+            Provider = services.BuildServiceProvider();
+            Renderer = new SettingsTestRenderer(Provider, Provider.GetRequiredService<ILoggerFactory>());
+        }
+
+        public ServiceProvider Provider { get; }
+        public SettingsTestRenderer Renderer { get; }
+        public IsolatedSettingsStore Settings { get; }
+        public I18nService Localization { get; }
+        public JsInteropService Js { get; }
+        public ToastService Toast { get; }
+        public List<ToastItem> Toasts { get; }
+        public FakePipeline Pipeline { get; } = new();
+        public FakeSetupWizard Setup { get; } = new();
+        public FakeUpdateUi Updates { get; } = new();
+        public FakeJsModule JsModule { get; } = new();
+
+        public Task<SettingsPanel> RenderPanelAsync() => Renderer.RenderAsync<SettingsPanel>();
+        public Task<Settings> RenderPageAsync() => Renderer.RenderAsync<Settings>();
+
+        public Task InvokePanelAsync(SettingsPanel panel, string name, params object?[] args) =>
+            Renderer.Dispatcher.InvokeAsync(async () =>
+            {
+                MethodInfo method = typeof(SettingsPanel).GetMethod(
+                    name, BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?? throw new MissingMethodException(typeof(SettingsPanel).Name, name);
+                if (method.Invoke(panel, args) is Task task) await task;
+            });
+
+        public Task SetFieldAsync<T>(SettingsPanel panel, string name, T value) =>
+            Renderer.Dispatcher.InvokeAsync(() => typeof(SettingsPanel)
+                .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(panel, value));
+
+        public Task<T> GetFieldAsync<T>(SettingsPanel panel, string name) =>
+            Renderer.Dispatcher.InvokeAsync(() => (T)typeof(SettingsPanel)
+                .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(panel)!);
+
+        public Task SetModelAsync(SettingsPanel panel, string property, string value) =>
+            Renderer.Dispatcher.InvokeAsync(() =>
+            {
+                object model = typeof(SettingsPanel)
+                    .GetField("_model", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .GetValue(panel)!;
+                model.GetType().GetProperty(property)!.SetValue(model, value);
+            });
+
+        public Task SetDictionaryValueAsync(
+            SettingsPanel panel, string field, string key, string value) =>
+            Renderer.Dispatcher.InvokeAsync(() =>
+            {
+                var values = (Dictionary<string, string>)typeof(SettingsPanel)
+                    .GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .GetValue(panel)!;
+                values[key] = value;
+            });
+
+        public async Task WaitUntilAsync(Func<bool> condition) =>
+            await WaitUntilAsync(() => Task.FromResult(condition()));
+
+        public async Task WaitUntilAsync(Func<Task<bool>> condition)
+        {
+            for (var attempt = 0; attempt < 500; attempt++)
+            {
+                if (await condition()) return;
+                await Task.Delay(10, TestContext.Current.CancellationToken);
+            }
+            Assert.Fail("Settings smoke did not reach the expected state within five seconds.");
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Renderer.Dispose();
+            await Provider.DisposeAsync();
+            try { Directory.Delete(_root, recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private sealed class IsolatedSettingsStore : IAppSettingsStore
+    {
+        private readonly AppSettingsService _inner;
+
+        public IsolatedSettingsStore(string path) => _inner = new AppSettingsService(path);
+
+        public bool FailUpdates { get; set; }
+
+        public event Action? Changed
+        {
+            add => _inner.Changed += value;
+            remove => _inner.Changed -= value;
+        }
+
+        public AppSettings Load() => _inner.Load();
+
+        public AppSettings Update(Func<AppSettings, AppSettings> update)
+        {
+            if (FailUpdates) throw new IOException("isolated settings write failure");
+            return _inner.Update(update);
+        }
+    }
+
+    private sealed class FakePipeline : IPipelineUi
+    {
+        public bool IsRunning { get; private set; }
+        public SourceSelection? ActiveSource { get; private set; }
+        public LlmStartupInfo? LlmStartup => null;
+        public bool ApplyOcrPairResult { get; set; } = true;
+        public int OcrCatalogCalls { get; private set; }
+        public int LlmCatalogCalls { get; private set; }
+        public int RuntimeCheckCalls { get; private set; }
+        public string? ActiveLlmModel { get; private set; }
+        public string? LastRuntimeCheckFlavor { get; private set; }
+        public string? LastRuntimeDownloadFlavor { get; private set; }
+        public (string Det, string Rec)? LastOcrPair { get; private set; }
+        public IReadOnlyDictionary<string, JsonNode?>? LastOcrConfig { get; private set; }
+        public List<string> DownloadedOcrModels { get; } = [];
+        public List<string> DownloadedLlmModels { get; } = [];
+        public List<OcrModelInfo> OcrModels { get; } =
+        [
+            new("PP-OCRv6_medium_det", "det", ["en"], 59.4, true, true),
+            new("PP-OCRv6_medium_rec", "rec", ["en", "ja"], 73.3, true, true),
+            new("PP-OCRv6_small_det", "det", ["en"], 9.6, true, false),
+            new("PP-OCRv6_small_rec", "rec", ["en", "ja"], 20.4, true, false),
+        ];
+        public List<LlmModelInfo> LlmModels { get; } =
+        [
+            new("llm-active", "Q4", "1.8B", 1_000_000_000, true, true, false),
+            new("llm-other", "Q4", "1.8B", 1_100_000_000, true, false, false),
+            new("llm-delete", "Q4", "1.8B", 1_200_000_000, true, false, false),
+        ];
+
+        public event Action? StateChanged;
+        public event Action<bool, string?>? PipelineStateChanged { add { } remove { } }
+        public event Action? LlmStartupChanged { add { } remove { } }
+
+        public Task StartAsync(SourceSelection source, CancellationToken ct)
+        {
+            IsRunning = true;
+            ActiveSource = source;
+            StateChanged?.Invoke();
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken ct)
+        {
+            IsRunning = false;
+            ActiveSource = null;
+            StateChanged?.Invoke();
+            return Task.CompletedTask;
+        }
+
+        public Task<(IReadOnlyList<MonitorInfo> Monitors, IReadOnlyList<WindowInfo> Windows)> ListSourcesAsync(
+            CancellationToken ct) => Task.FromResult<(IReadOnlyList<MonitorInfo>, IReadOnlyList<WindowInfo>)>(([], []));
+
+        public Task<IReadOnlyList<OcrModelInfo>> ListOcrModelsAsync(CancellationToken ct)
+        {
+            OcrCatalogCalls++;
+            return Task.FromResult<IReadOnlyList<OcrModelInfo>>(OcrModels);
+        }
+
+        public Task<IReadOnlyList<LlmModelInfo>> ListLlmModelsAsync(CancellationToken ct)
+        {
+            LlmCatalogCalls++;
+            return Task.FromResult<IReadOnlyList<LlmModelInfo>>(LlmModels);
+        }
+
+        public Task<LlmRuntimeStatusInfo> GetLlmRuntimeStatusAsync(CancellationToken ct, string? flavor = null) =>
+            Task.FromResult(new LlmRuntimeStatusInfo("runtime-2", true, "llama-server.exe")
+            {
+                Attempt = 41,
+                AttemptState = LlmRuntimeAttemptState.Succeeded,
+                Flavor = flavor ?? "cuda",
+            });
+
+        public bool IsOcrModelMissing(Exception? ex) => false;
+        public bool IsLlmComponentMissing(Exception? ex) => false;
+        public Task CancelLlmStartupAsync(long generation, CancellationToken ct) => Task.CompletedTask;
+
+        public Task DownloadOcrModelAsync(string name, CancellationToken ct)
+        {
+            DownloadedOcrModels.Add(name);
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> ApplyOcrPairIfIdleAsync(string det, string rec, CancellationToken ct)
+        {
+            LastOcrPair = (det, rec);
+            return Task.FromResult(ApplyOcrPairResult);
+        }
+
+        public Task<IReadOnlyList<OcrParamSpec>> GetOcrConfigSchemaAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<OcrParamSpec>>(
+            [
+                new("text_det_limit_side_len", "det", "int", JsonValue.Create(32), true, [], 1, 4096, 1, null),
+            ]);
+
+        public Task<OcrConfigSetResult> SetOcrConfigAsync(
+            IReadOnlyDictionary<string, JsonNode?> values, CancellationToken ct)
+        {
+            LastOcrConfig = values;
+            return Task.FromResult(new OcrConfigSetResult([], values.Keys.ToArray(), true));
+        }
+
+        public Task DownloadLlmModelAsync(string name, CancellationToken ct)
+        {
+            DownloadedLlmModels.Add(name);
+            return Task.CompletedTask;
+        }
+
+        public Task SetLlmModelAsync(string name, CancellationToken ct)
+        {
+            ActiveLlmModel = name;
+            return Task.CompletedTask;
+        }
+
+        public Task<LlmRuntimeCheckInfo> CheckLlmRuntimeAsync(string flavor, CancellationToken ct)
+        {
+            RuntimeCheckCalls++;
+            LastRuntimeCheckFlavor = flavor;
+            return Task.FromResult(new LlmRuntimeCheckInfo("runtime-1", "runtime-2"));
+        }
+
+        public Task<long> DownloadLlmRuntimeAsync(string flavor, CancellationToken ct)
+        {
+            LastRuntimeDownloadFlavor = flavor;
+            return Task.FromResult(41L);
+        }
+
+        public Task<LlmServerStatusInfo> GetLlmServerStatusAsync(CancellationToken ct) =>
+            Task.FromResult(new LlmServerStatusInfo("ready", "llm-active", null, 1, "ready", null, null, null, false));
+    }
+
+    private sealed class FakeSetupWizard : ISetupWizardUi
+    {
+        public SetupStep Step { get; } = SetupStep.Done;
+        public SetupMessage? Error => null;
+        public SetupMessage? Notice => null;
+        public IReadOnlyList<SetupCheckItem> Checks => [];
+        public IReadOnlyList<SetupDownloadInfo> Downloads => [];
+        public OcrFlavor Flavor => OcrFlavor.Gpu;
+        public string? ActiveDet => null;
+        public string? ActiveRec => null;
+        public string? ActiveLang => null;
+        public string? ActiveLlm => null;
+        public FlavorSwitchInfo? PendingFlavorSwitch => null;
+        public bool CanSwitchToCpuFlavor => false;
+        public bool IsComplete => true;
+        public bool IsRunning => false;
+        public bool SkippedForSession => false;
+        public List<string> DeletedOcrModels { get; } = [];
+        public List<string> DeletedLlmModels { get; } = [];
+        public List<bool> ForcedStarts { get; } = [];
+        public event Action? Changed;
+
+        public bool NeedsSetup() => false;
+        public SetupOcrQuestionSnapshot GetOcrQuestionSnapshot() => throw new NotSupportedException();
+        public Task<SetupLlmQuestionSnapshot> GetLlmQuestionSnapshotAsync(CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public Task StartAsync(bool force = false, CancellationToken ct = default)
+        {
+            ForcedStarts.Add(force);
+            Changed?.Invoke();
+            return Task.CompletedTask;
+        }
+
+        public Task ContinueWithOcrModelsAsync(IReadOnlyList<string> dets, string activeDet,
+            IReadOnlyList<string> recs, string activeRec, CancellationToken ct = default) => Task.CompletedTask;
+        public Task ContinueWithLanguagesAsync(IReadOnlyList<string> langs, string? activeLang,
+            CancellationToken ct = default) => Task.CompletedTask;
+        public Task ContinueWithLlmModelsAsync(IReadOnlyList<string> llmModels, string? activeLlm,
+            CancellationToken ct = default) => Task.CompletedTask;
+        public Task ConfirmFlavorSwitchAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task SwitchToCpuFlavorAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task RetryAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public void Skip() { }
+        public void SkipForSession() { }
+
+        public Task DeleteOcrModelAsync(string name, IReadOnlyCollection<string> installed,
+            IReadOnlyCollection<string> engineActive, CancellationToken ct = default)
+        {
+            DeletedOcrModels.Add(name);
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteLlmModelAsync(string name, IReadOnlyCollection<string> installed,
+            IReadOnlyCollection<string> engineActive, CancellationToken ct = default)
+        {
+            DeletedLlmModels.Add(name);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class FakeUpdateUi : IUpdateUi
+    {
+        public string Version => "0.3.0";
+        public bool FeatureEnabled => true;
+        public UpdateReleaseInfo? AvailableRelease { get; } = new("v9.9.9");
+        public bool UpdateInProgress => false;
+        public bool IsFinalizing => false;
+        public int DownloadPercent => 0;
+        public int CheckCalls { get; private set; }
+        public int StartCalls { get; private set; }
+        public event Action? StateChanged { add { } remove { } }
+        public event Action<UpdateReleaseInfo>? UpdateFound { add { } remove { } }
+        public event Action? Changed { add { } remove { } }
+        public event Action<UpdateError>? Failed { add { } remove { } }
+        public event Action? Cancelled { add { } remove { } }
+
+        public Task<UpdateCheckResult> CheckOnceAsync()
+        {
+            CheckCalls++;
+            return Task.FromResult(UpdateCheckResult.UpdateAvailable);
+        }
+
+        public Task StartAvailableUpdate()
+        {
+            StartCalls++;
+            return Task.CompletedTask;
+        }
+
+        public void CancelUpdate() { }
+    }
+
+    private sealed record JsCall(string Name, object?[] Args);
+
+    private sealed class FakeJsModule : IJSObjectReference
+    {
+        public List<JsCall> Calls { get; } = [];
+
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
+            Invoke<TValue>(identifier, args);
+
+        public ValueTask<TValue> InvokeAsync<TValue>(
+            string identifier, CancellationToken cancellationToken, object?[]? args) =>
+            Invoke<TValue>(identifier, args);
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        private ValueTask<TValue> Invoke<TValue>(string identifier, object?[]? args)
+        {
+            Calls.Add(new JsCall(identifier, args ?? []));
+            object? result = identifier == "getThemeSetting" ? "dark" : default(TValue);
+            return ValueTask.FromResult((TValue)result!);
+        }
+    }
+
+    private sealed class FakeJsRuntime(FakeJsModule module) : IJSRuntime
+    {
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
+            ValueTask.FromResult((TValue)(object)module);
+
+        public ValueTask<TValue> InvokeAsync<TValue>(
+            string identifier, CancellationToken cancellationToken, object?[]? args) =>
+            ValueTask.FromResult((TValue)(object)module);
+    }
+
+    private sealed class SettingsTestRenderer(IServiceProvider services, ILoggerFactory loggerFactory)
+        : Renderer(services, loggerFactory)
+    {
+        public override Dispatcher Dispatcher { get; } = Dispatcher.CreateDefault();
+
+        public Task<TComponent> RenderAsync<TComponent>() where TComponent : IComponent =>
+            Dispatcher.InvokeAsync(async () =>
+            {
+                var component = (TComponent)InstantiateComponent(typeof(TComponent));
+                await RenderRootComponentAsync(AssignRootComponentId(component), ParameterView.Empty);
+                return component;
+            });
+
+        protected override Task UpdateDisplayAsync(in RenderBatch renderBatch) => Task.CompletedTask;
+
+        protected override void HandleException(Exception exception) =>
+            ExceptionDispatchInfo.Capture(exception).Throw();
+    }
+#pragma warning restore BL0006
+}

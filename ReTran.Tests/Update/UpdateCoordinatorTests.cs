@@ -222,6 +222,26 @@ public class UpdateCoordinatorTests
     }
 
     [Fact]
+    public async Task StartAvailableUpdate_UpdateUiFacade_ForwardsOriginalReleaseAndFailureEvent()
+    {
+        await using var fx = UpdateUiTestHarness.Create();
+        await fx.Ui.CheckOnceAsync();
+        fx.Updates.VerifyResult = false;
+        fx.Updates.DownloadTcs.SetResult(Path.Combine(Path.GetTempPath(), "facade-verify-failure.zip"));
+        var failures = new List<UpdateError>();
+        fx.Ui.Failed += failures.Add;
+
+        await fx.Ui.StartAvailableUpdate();
+
+        Assert.Same(fx.Release, fx.Updates.DownloadRelease);
+        Assert.Equal(["download", "verify"], fx.Calls);
+        Assert.Equal(UpdateError.VerifyFailed, Assert.Single(failures));
+        Assert.False(fx.Stopper.StopCalled);
+        Assert.False(fx.Ui.UpdateInProgress);
+        Assert.False(fx.Ui.IsFinalizing);
+    }
+
+    [Fact]
     public async Task CancelUpdate_BeforeFinalize_CancelsAndRaisesCancelled()
     {
         using var fx = CreateFixtures();

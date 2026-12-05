@@ -3,28 +3,6 @@ using Microsoft.Extensions.Logging;
 namespace ReTran_App.Services.Update;
 
 /// <summary>
-/// Outcome of a single update check — the UI picks how to react: a toast when
-/// <see cref="UpdateAvailable"/> (or <see cref="UpdateCheckService.UpdateFound"/> on the first discovery),
-/// a toast when <see cref="AlreadyLatest"/>, an error toast with a manual Check button when
-/// <see cref="Failed"/>; the background check stays silent.
-/// Kết quả một lần kiểm tra update — UI chọn cách phản hồi: toast khi
-/// <see cref="UpdateAvailable"/> (hoặc <see cref="UpdateCheckService.UpdateFound"/> ở lần phát hiện đầu),
-/// toast khi <see cref="AlreadyLatest"/>, toast lỗi khi <see cref="Failed"/> với nút Check thủ công;
-/// check nền vẫn im lặng.
-/// </summary>
-public enum UpdateCheckResult
-{
-    /// <summary>GitHub reported a release newer than the current version. GitHub trả về bản mới hơn phiên bản hiện tại.</summary>
-    UpdateAvailable,
-
-    /// <summary>Already on the latest version — the badge state (if any) is cleared. Đã là bản mới nhất — trạng thái badge (nếu có) bị xoá.</summary>
-    AlreadyLatest,
-
-    /// <summary>Check could not complete (network loss, GitHub error) — the current state is kept. Không kiểm tra được (mất mạng/lỗi GitHub) — giữ nguyên trạng thái.</summary>
-    Failed,
-}
-
-/// <summary>
 /// Background update check: waits 5s on the first run, then repeats every 24 hours — end users never
 /// press a check button themselves, so it has to run in the background. The UI reads the badge through
 /// <see cref="IsUpdateAvailable"/> and subscribes to <see cref="UpdateFound"/> to toast exactly once per

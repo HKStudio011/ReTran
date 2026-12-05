@@ -1,5 +1,6 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Maui.Devices;
 using Microsoft.Maui.LifecycleEvents;
 using ReTran_App.Core;
 using ReTran_App.Data;
@@ -12,6 +13,7 @@ using ReTran_App.Services.Setup;
 using ReTran_App.Services.Tray;
 using ReTran_App.Services.Update;
 using ReTran_App.Services.Window;
+using ReTran.UI.Platform;
 
 namespace ReTran_App
 {
@@ -19,6 +21,7 @@ namespace ReTran_App
     {
         public static MauiApp CreateMauiApp()
         {
+            PlatformInfo.SetPlatform(MapDevicePlatform(DeviceInfo.Platform));
             var builder = MauiApp.CreateBuilder();
             builder
                 .UseMauiApp<App>()
@@ -77,7 +80,6 @@ namespace ReTran_App
             // The floating menu reaches the overlay through IOverlayToggle, forwarded to the same
             // OverlayWindowService instance the control page and the tray already use — the on/off state
             // must exist in exactly one place.
-            builder.Services.AddSingleton<IOverlayToggle>(sp => sp.GetRequiredService<OverlayWindowService>());
 
             // Menu nổi (kế hoạch floating menu): RunStats là nguồn số DUY NHẤT cho cả rail thống kê
             // trang điều khiển lẫn vùng thống kê của menu; FloatingMenuService đứng sau switch trong
@@ -119,30 +121,10 @@ namespace ReTran_App
             builder.Services.AddSingleton<CoreProcessClient>();
             builder.Services.AddSingleton<ICorePeer>(sp => sp.GetRequiredService<CoreProcessClient>());
             builder.Services.AddSingleton<TranslationCache>();
-            builder.Services.AddSingleton<ProfileStore>();
-            builder.Services.AddSingleton<PipelineController>();
-            // Cùng instance cho bề mặt interface mà RunStats / FloatingMenuService / menu nổi cần —
-            // đăng ký đóng sẽ tạo controller thứ hai (state chạy và nguồn hoạt động sẽ chia làm hai).
-            // Same instance as the interface surface RunStats / FloatingMenuService depend on — the
-            // closed form would build a second controller (run state and active source would split in two).
-            builder.Services.AddSingleton<IPipelineControl>(sp => sp.GetRequiredService<PipelineController>());
+            AddProfileServices(builder.Services);
+            AddPipelineServices(builder.Services);
 
-            // Browser-like UA on the DI client: GitHubAppUpdateService talks to the GitHub API, which
-            // answers 403 to a UA-less client (the update check would silently never work).
-            // UA giống trình duyệt cho client DI: GitHubAppUpdateService gọi GitHub API — API trả 403
-            // cho client thiếu UA (check cập nhật sẽ âm thầm không bao giờ chạy được).
-            builder.Services.AddSingleton(_ => HttpUa.Apply(new HttpClient()));
-            builder.Services.AddSingleton<GitHubAppUpdateService>();
-            builder.Services.AddSingleton<IAppUpdateService>(sp => sp.GetRequiredService<GitHubAppUpdateService>());
-            builder.Services.AddSingleton(sp => new UpdateStopper(
-                sp.GetRequiredService<PipelineController>(),
-                sp.GetRequiredService<CoreProcessClient>(),
-                sp.GetRequiredService<OverlayFeedServer>()));
-            builder.Services.AddSingleton<IUpdateStopper>(sp => sp.GetRequiredService<UpdateStopper>());
-            builder.Services.AddSingleton<IAppRecovery, ProcessAppRecovery>();
-            builder.Services.AddSingleton<UpdateCoordinator>();
-            builder.Services.AddSingleton<UpdateCheckService>();
-            builder.Services.AddSingleton<IAppShutdown, MauiAppShutdown>();
+            AddUpdateServices(builder.Services);
 
             // First-run setup wizard (spec 2026-11-04): WMI adapter inventory, uv sync runner over the
             // real process runner, the core restart bridge and the coordinator itself. "Bỏ qua" (spec
@@ -178,7 +160,9 @@ namespace ReTran_App
                     sp.GetRequiredService<AppWindowBridge>().BeginExit();
                     _ = sp.GetRequiredService<ITrayExit>().ExitAsync(CancellationToken.None);
                 },
-                logger: sp.GetRequiredService<ILogger<SetupCoordinator>>()));
+                logger: sp.GetRequiredService<ILogger<SetupCoordinator>>(),
+                listLlmModels: sp.GetRequiredService<PipelineController>().ListLlmModelsAsync));
+            AddHomeUiServices(builder.Services);
 
 #if DEBUG
     		builder.Services.AddBlazorWebViewDeveloperTools();
@@ -285,6 +269,98 @@ namespace ReTran_App
             MauiApp app = builder.Build();
             MigrateDatabase(app.Services, dbPath);
             return app;
+        }
+
+        /// <summary>
+        /// Registers the App-owned profile store and file adapter, forwarding the UI contract to the same store singleton.
+        /// Đăng ký profile store và file adapter do App sở hữu, forward UI contract tới đúng store singleton.
+        /// </summary>
+        /// <param name="services">The application service collection. Service collection của app.</param>
+        internal static void AddProfileServices(IServiceCollection services)
+        {
+            services.AddSingleton<ProfileStore>();
+            services.AddSingleton<IProfileStore>(sp => sp.GetRequiredService<ProfileStore>());
+            services.AddSingleton<IProfileFileAdapter, MauiProfileFileAdapter>();
+        }
+
+        /// <summary>
+        /// Registers the pipeline controller and forwards both pipeline surfaces to that same singleton.
+        /// Đăng ký pipeline controller và forward cả hai bề mặt pipeline tới đúng singleton đó.
+        /// </summary>
+        /// <param name="services">The application service collection. Service collection của app.</param>
+        internal static void AddPipelineServices(IServiceCollection services)
+        {
+            services.AddSingleton<PipelineController>();
+            // Cùng instance cho bề mặt interface mà RunStats / FloatingMenuService / menu nổi cần —
+            // đăng ký đóng sẽ tạo controller thứ hai (state chạy và nguồn hoạt động sẽ chia làm hai).
+            // Same instance as the interface surface RunStats / FloatingMenuService depend on — the
+            // closed form would build a second controller (run state and active source would split in two).
+            services.AddSingleton<IPipelineControl>(sp => sp.GetRequiredService<PipelineController>());
+            services.AddSingleton<IPipelineUi>(sp => sp.GetRequiredService<PipelineController>());
+        }
+
+        /// <summary>
+        /// Forwards Home's UI contracts to the existing concrete singletons without creating additional state, subscriptions, or native windows.
+        /// Forward các UI contract của Home tới các concrete singleton hiện có mà không tạo thêm state, subscription hoặc cửa sổ native.
+        /// </summary>
+        /// <param name="services">The application service collection. Service collection của app.</param>
+        internal static void AddHomeUiServices(IServiceCollection services)
+        {
+            services.AddSingleton<IPreviewState>(sp => sp.GetRequiredService<PreviewState>());
+            services.AddSingleton<IOverlayFeed>(sp => sp.GetRequiredService<OverlayFeedServer>());
+            services.AddSingleton<IRunStats>(sp => sp.GetRequiredService<RunStats>());
+            services.AddSingleton<IFloatingMenuControl>(sp => sp.GetRequiredService<FloatingMenuService>());
+            services.AddSingleton<IAppSettingsStore>(sp => sp.GetRequiredService<AppSettingsService>());
+            services.AddSingleton<ISetupUi>(sp => sp.GetRequiredService<SetupCoordinator>());
+            services.AddSingleton<ISetupWizardUi>(sp => sp.GetRequiredService<SetupCoordinator>());
+            services.AddSingleton<IOverlayToggle>(sp => sp.GetRequiredService<OverlayWindowService>());
+        }
+
+        /// <summary>
+        /// Registers the existing update singletons and forwards the UI facade to those same instances.
+        /// Đăng ký các singleton update hiện có và forward UI facade tới đúng các instance đó.
+        /// </summary>
+        /// <param name="services">The application service collection. Service collection của app.</param>
+        internal static void AddUpdateServices(IServiceCollection services)
+        {
+            // Browser-like UA on the DI client: GitHubAppUpdateService talks to the GitHub API, which
+            // answers 403 to a UA-less client (the update check would silently never work).
+            // UA giống trình duyệt cho client DI: GitHubAppUpdateService gọi GitHub API — API trả 403
+            // cho client thiếu UA (check cập nhật sẽ âm thầm không bao giờ chạy được).
+            services.AddSingleton(_ => HttpUa.Apply(new HttpClient()));
+            services.AddSingleton<GitHubAppUpdateService>();
+            services.AddSingleton<IAppUpdateService>(sp => sp.GetRequiredService<GitHubAppUpdateService>());
+            services.AddSingleton(sp => new UpdateStopper(
+                sp.GetRequiredService<PipelineController>(),
+                sp.GetRequiredService<CoreProcessClient>(),
+                sp.GetRequiredService<OverlayFeedServer>()));
+            services.AddSingleton<IUpdateStopper>(sp => sp.GetRequiredService<UpdateStopper>());
+            services.AddSingleton<IAppRecovery, ProcessAppRecovery>();
+            services.AddSingleton<UpdateCoordinator>();
+            services.AddSingleton<UpdateCheckService>();
+            services.AddSingleton<IAppShutdown, MauiAppShutdown>();
+            services.AddSingleton<AppUpdateUi>();
+            services.AddSingleton<IUpdateUi>(sp => sp.GetRequiredService<AppUpdateUi>());
+        }
+
+        /// <summary>
+        /// Maps a supported MAUI device platform to the UI host compatibility value.
+        /// Map nền tảng thiết bị MAUI được hỗ trợ sang giá trị tương thích host của UI.
+        /// </summary>
+        /// <param name="platform">The MAUI device platform. Nền tảng thiết bị MAUI.</param>
+        /// <returns>The corresponding UI host platform. Nền tảng host UI tương ứng.</returns>
+        /// <exception cref="NotSupportedException">
+        /// Thrown when the device platform has no supported UI mapping.
+        /// Được ném khi nền tảng thiết bị không có mapping UI được hỗ trợ.
+        /// </exception>
+        internal static HostPlatform MapDevicePlatform(DevicePlatform platform)
+        {
+            if (platform == DevicePlatform.Android) return HostPlatform.Android;
+            if (platform == DevicePlatform.iOS) return HostPlatform.Ios;
+            if (platform == DevicePlatform.MacCatalyst) return HostPlatform.MacCatalyst;
+            if (platform == DevicePlatform.WinUI) return HostPlatform.Windows;
+
+            throw new NotSupportedException($"The device platform '{platform}' is not supported.");
         }
 
         // Dedicated probe client for the setup Checking step: 60 s timeout — the slow paddle host
