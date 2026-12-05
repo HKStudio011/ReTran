@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.RenderTree;
 using Microsoft.Extensions.DependencyInjection;
@@ -99,8 +100,11 @@ public class UiHomeContractTests
         Assert.Contains(typeof(IPipelineControl), typeof(IPipelineUi).GetInterfaces());
         Assert.Equal(
             [
-                "CancelLlmStartupAsync", "GetLlmRuntimeStatusAsync", "IsLlmComponentMissing",
-                "IsOcrModelMissing", "ListLlmModelsAsync", "ListOcrModelsAsync",
+                "ApplyOcrPairIfIdleAsync", "CancelLlmStartupAsync", "CheckLlmRuntimeAsync",
+                "DownloadLlmModelAsync", "DownloadLlmRuntimeAsync", "DownloadOcrModelAsync",
+                "GetLlmRuntimeStatusAsync", "GetLlmServerStatusAsync", "GetOcrConfigSchemaAsync",
+                "IsLlmComponentMissing", "IsOcrModelMissing", "ListLlmModelsAsync",
+                "ListOcrModelsAsync", "SetLlmModelAsync", "SetOcrConfigAsync",
             ],
             typeof(IPipelineUi).GetMethods().Where(method => !method.IsSpecialName)
                 .Select(method => method.Name).Order().ToArray());
@@ -393,6 +397,15 @@ public class UiHomeContractTests
         public bool IsOcrModelMissing(Exception? ex) => false;
         public bool IsLlmComponentMissing(Exception? ex) => false;
         public Task CancelLlmStartupAsync(long generation, CancellationToken ct) => Task.CompletedTask;
+        public Task DownloadOcrModelAsync(string name, CancellationToken ct) => throw new NotSupportedException();
+        public Task<bool> ApplyOcrPairIfIdleAsync(string det, string rec, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IReadOnlyList<OcrParamSpec>> GetOcrConfigSchemaAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task<OcrConfigSetResult> SetOcrConfigAsync(IReadOnlyDictionary<string, JsonNode?> values, CancellationToken ct) => throw new NotSupportedException();
+        public Task DownloadLlmModelAsync(string name, CancellationToken ct) => throw new NotSupportedException();
+        public Task SetLlmModelAsync(string name, CancellationToken ct) => throw new NotSupportedException();
+        public Task<LlmRuntimeCheckInfo> CheckLlmRuntimeAsync(string flavor, CancellationToken ct) => throw new NotSupportedException();
+        public Task<long> DownloadLlmRuntimeAsync(string flavor, CancellationToken ct) => throw new NotSupportedException();
+        public Task<LlmServerStatusInfo> GetLlmServerStatusAsync(CancellationToken ct) => throw new NotSupportedException();
     }
 
     private sealed class FakePreview : IPreviewState

@@ -1,11 +1,11 @@
 namespace ReTran_App.Services;
 
 /// <summary>
-/// App-side copies of the LLM prompt defaults — a mirror of Core's
-/// <c>ReTran.Core.Llm.PromptTemplate</c> (the App cannot reference Core; it spawns it as a
-/// separate process). <c>PromptDefaultsSyncTests</c> pins the pair byte-equal.
-/// Bản sao phía App của prompt mặc định LLM — gương của <c>ReTran.Core.Llm.PromptTemplate</c> phía
-/// Core (App không tham chiếu được Core; nó spawn Core như process riêng).
+/// UI-side copies of the LLM prompt defaults — a mirror of Core's
+/// <c>ReTran.Core.Llm.PromptTemplate</c> (the UI library cannot reference Core; the App spawns it
+/// as a separate process). <c>PromptDefaultsSyncTests</c> pins the pair byte-equal.
+/// Bản sao phía UI của prompt mặc định LLM — gương của <c>ReTran.Core.Llm.PromptTemplate</c> phía
+/// Core (thư viện UI không tham chiếu được Core; App spawn Core như process riêng).
 /// <c>PromptDefaultsSyncTests</c> ghim hai bên giống nhau từng byte.
 /// </summary>
 public static class LlmPromptDefaults

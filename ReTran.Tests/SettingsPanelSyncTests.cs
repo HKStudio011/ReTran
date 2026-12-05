@@ -6,6 +6,17 @@ namespace ReTran.Tests;
 
 public class SettingsPanelSyncTests
 {
+    [Fact]
+    public void SettingsPanelSync_IsUiOwnedAndDependsOnThePortableSettingsStore()
+    {
+        Assert.Equal(typeof(ReTran.UI.UiAssembly).Assembly, typeof(SettingsPanelSync).Assembly);
+        Assert.Equal(
+            typeof(IAppSettingsStore),
+            typeof(SettingsPanelSync).GetMethod("SaveOverlayCornerTicks",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+                ?.GetParameters()[0].ParameterType);
+    }
+
     private static readonly IReadOnlyList<OcrModelInfo> Models =
     [
         new("PP-OCRv6_medium_det", "det", [], 59.4, true, true),

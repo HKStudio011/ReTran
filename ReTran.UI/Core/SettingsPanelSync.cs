@@ -47,7 +47,7 @@ internal static class SettingsPanelSync
     /// Lưu lựa chọn tick góc, hoặc trả về baseline đã persisted trước đó khi cập nhật thất bại.
     /// </summary>
     internal static (bool Value, bool Saved) SaveOverlayCornerTicks(
-        AppSettingsService settingsStore, bool persistedValue, bool requestedValue)
+        IAppSettingsStore settingsStore, bool persistedValue, bool requestedValue)
     {
         try
         {

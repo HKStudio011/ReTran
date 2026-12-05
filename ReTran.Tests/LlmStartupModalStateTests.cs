@@ -292,6 +292,15 @@ public class LlmStartupModalStateTests
             throw new NotSupportedException();
         public bool IsOcrModelMissing(Exception? ex) => false;
         public bool IsLlmComponentMissing(Exception? ex) => false;
+        public Task DownloadOcrModelAsync(string name, CancellationToken ct) => throw new NotSupportedException();
+        public Task<bool> ApplyOcrPairIfIdleAsync(string det, string rec, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IReadOnlyList<OcrParamSpec>> GetOcrConfigSchemaAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task<OcrConfigSetResult> SetOcrConfigAsync(IReadOnlyDictionary<string, JsonNode?> values, CancellationToken ct) => throw new NotSupportedException();
+        public Task DownloadLlmModelAsync(string name, CancellationToken ct) => throw new NotSupportedException();
+        public Task SetLlmModelAsync(string name, CancellationToken ct) => throw new NotSupportedException();
+        public Task<LlmRuntimeCheckInfo> CheckLlmRuntimeAsync(string flavor, CancellationToken ct) => throw new NotSupportedException();
+        public Task<long> DownloadLlmRuntimeAsync(string flavor, CancellationToken ct) => throw new NotSupportedException();
+        public Task<LlmServerStatusInfo> GetLlmServerStatusAsync(CancellationToken ct) => throw new NotSupportedException();
     }
 
     private sealed class NoopCorePeer : ICorePeer

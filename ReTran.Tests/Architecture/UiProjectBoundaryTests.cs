@@ -146,7 +146,7 @@ public class UiProjectBoundaryTests
     }
 
     [Fact]
-    public void PipelineUiContract_KeepsLlmStartupAndAddsOnlyTheHomeMethods()
+    public void PipelineUiContract_KeepsLlmStartupHomeAndSettingsMethods()
     {
         Type contract = typeof(ReTran_App.Core.IPipelineUi);
         string[] properties = contract.GetProperties().Select(property => property.Name).Order().ToArray();
@@ -158,8 +158,11 @@ public class UiProjectBoundaryTests
         Assert.Contains(typeof(ReTran_App.Core.IPipelineControl), contract.GetInterfaces());
         Assert.Equal(
             [
-                "CancelLlmStartupAsync", "GetLlmRuntimeStatusAsync", "IsLlmComponentMissing",
-                "IsOcrModelMissing", "ListLlmModelsAsync", "ListOcrModelsAsync",
+                "ApplyOcrPairIfIdleAsync", "CancelLlmStartupAsync", "CheckLlmRuntimeAsync",
+                "DownloadLlmModelAsync", "DownloadLlmRuntimeAsync", "DownloadOcrModelAsync",
+                "GetLlmRuntimeStatusAsync", "GetLlmServerStatusAsync", "GetOcrConfigSchemaAsync",
+                "IsLlmComponentMissing", "IsOcrModelMissing", "ListLlmModelsAsync",
+                "ListOcrModelsAsync", "SetLlmModelAsync", "SetOcrConfigAsync",
             ],
             methods.Select(method => method.Name).Order().ToArray());
         MethodInfo cancel = Assert.Single(methods, method => method.Name == "CancelLlmStartupAsync");

@@ -5,15 +5,13 @@
 @using ReTran_App.Services
 @using ReTran_App.Services.Update
 @inject ReTran_App.Services.I18nService L
-@inject ReTran_App.Services.AppSettingsService SettingsStore
-@inject PipelineController Pipeline
+@inject IAppSettingsStore SettingsStore
+@inject IPipelineUi Pipeline
 @* Fully-qualified: the Setup namespace also defines OcrModelInfo, which would clash with
    ReTran_App.Core.OcrModelInfo used throughout this panel. *@
-@inject ReTran_App.Services.Setup.SetupCoordinator Setup
-@inject UpdateCheckService Check
-@inject UpdateCoordinator Coordinator
+@inject ReTran_App.Services.Setup.ISetupWizardUi Setup
+@inject IUpdateUi UpdateUi
 @inject ToastService Toast
-@inject IAppUpdateService Updates
 @inject JsInteropService Js
 @implements IDisposable
 
@@ -493,7 +491,7 @@
 
 @* Setup rerun hỏi lại từ bước 1, reuse artifact cùng version và repair artifact thiếu/hỏng/.partial;
    runtime llama.cpp outdated vẫn update. System ẩn hoàn toàn khi cả setup lẫn update đều không có hành động khả dụng. *@
-@if (!Setup.IsRunning || UpdateFeature.IsEnabled)
+@if (!Setup.IsRunning || UpdateUi.FeatureEnabled)
 {
     <section class="rt-sect">
         <h3>@(L["deck.settings.section.system"])</h3>
@@ -506,20 +504,20 @@
                 </div>
             </div>
         }
-        @if (UpdateFeature.IsEnabled)
+        @if (UpdateUi.FeatureEnabled)
         {
             <div class="rt-settings-group">
                 <h4 class="rt-group-title">@(L["deck.settings.section.update"])</h4>
                 <div class="rt-field-row" style="flex-wrap: wrap; gap: 10px;">
                     <span class="rt-hint rt-mono">v@_appVersion</span>
-                    @if (Check.IsUpdateAvailable)
+                    @if (UpdateUi.AvailableRelease is not null)
                     {
                         <span class="rt-chip live"><span class="rt-lamp"></span><span class="rt-txt">@(L["update.badge"])</span></span>
                     }
                     <button type="button" class="rt-btn rt-mini" disabled="@_checking" @onclick="CheckAsync">@(L["update.check"])</button>
-                    @if (Check.IsUpdateAvailable)
+                    @if (UpdateUi.AvailableRelease is not null)
                     {
-                        <button type="button" class="rt-btn rt-btn-primary rt-mini" disabled="@Coordinator.UpdateInProgress" @onclick="UpdateNow">@(L["update.now"])</button>
+                        <button type="button" class="rt-btn rt-btn-primary rt-mini" disabled="@UpdateUi.UpdateInProgress" @onclick="UpdateNow">@(L["update.now"])</button>
                     }
                 </div>
             </div>
@@ -649,7 +647,7 @@
         _llmActiveModelBaseline = current.LlmActiveModel;
         _llmSystemPromptText = current.LlmSystemPrompt ?? LlmPromptDefaults.SystemPrompt;
         _llmUserPromptText = current.LlmUserPrompt ?? LlmPromptDefaults.UserPrompt;
-        _appVersion = AppVersionFormatter.Format(Updates.CurrentVersion);
+        _appVersion = UpdateUi.Version;
         // File ghi tay có thể chứa giá trị ngoài danh sách — thêm vào để select không bị trống.
         if (Array.IndexOf(_srcOptions, current.Src) < 0) _srcOptions = [current.Src, .. _srcOptions];
         if (Array.IndexOf(_dstOptions, current.Dst) < 0) _dstOptions = [current.Dst, .. _dstOptions];
@@ -1592,10 +1590,10 @@
         {
             // Bắt trạng thái TRƯỚC khi check: chuyển tiếp none→available sẽ bắn UpdateFound
             // (MainLayout đã toast) — chỉ toast khi user check lại update đã biết.
-            var wasAvailable = Check.IsUpdateAvailable;
-            var result = await Check.CheckOnceAsync();
+            var wasAvailable = UpdateUi.AvailableRelease is not null;
+            var result = await UpdateUi.CheckOnceAsync();
             if (result == UpdateCheckResult.UpdateAvailable && wasAvailable
-                && Check.AvailableRelease is { } release)
+                && UpdateUi.AvailableRelease is { } release)
             {
                 Toast.Show(string.Format(L["update.available"], release.TagName));
             }
@@ -1616,9 +1614,8 @@
 
     private void UpdateNow()
     {
-        if (Check.AvailableRelease is not { } release) return;
-        if (Coordinator.UpdateInProgress) return;
-        _ = Coordinator.StartUpdateAsync(release);
+        if (UpdateUi.AvailableRelease is null || UpdateUi.UpdateInProgress) return;
+        _ = UpdateUi.StartAvailableUpdate();
     }
 
     // "Chạy lại setup": fresh reset xoá answers/progress, không trực tiếp ghi settings; deletion repair/rollback
