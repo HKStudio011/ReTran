@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Settings modal browser contract</title>
+  <link rel="stylesheet" href="/ReTran.UI/wwwroot/build/assets/styles.css">
+</head>
+<body>
+  <button id="open-settings" type="button">Open settings</button>
+  <div id="settings-backdrop" class="rt-backdrop open"></div>
+  <section id="settings-modal" class="rt-settings-modal open" role="dialog" aria-modal="true"
+           aria-labelledby="settings-title" tabindex="-1">
+    <header class="rt-settings-modal-head">
+      <h2 id="settings-title">Settings</h2>
+      <button id="close-settings" type="button" aria-label="Close settings">Close</button>
+    </header>
+    <div class="rt-settings-modal-body">
+      <nav id="settings-rail" class="rt-settings-rail" role="tablist" aria-label="Settings sections">
+        <button id="tab-translation" type="button" role="tab" aria-selected="true">Translation</button>
+        <button id="tab-ocr" type="button" role="tab" aria-selected="false">OCR</button>
+        <button id="tab-overlay" type="button" role="tab" aria-selected="false">Overlay</button>
+        <button id="tab-appearance" type="button" role="tab" aria-selected="false">Appearance</button>
+        <button id="tab-system" type="button" role="tab" aria-selected="false">System</button>
+      </nav>
+      <div class="rt-settings-content">
+        <label for="draft">Draft</label>
+        <input id="draft" value="unsaved draft">
+      </div>
+    </div>
+  </section>
+  <pre id="results">RUNNING</pre>
+  <script type="module">
+    const results = document.getElementById('results');
+    const params = new URLSearchParams(location.search);
+    const testCase = params.get('case');
+
+    function assert(condition, message) {
+      if (!condition) throw new Error(message);
+    }
+
+    function report(status, message) {
+      document.documentElement.dataset.testStatus = status;
+      results.textContent = message;
+    }
+
+    function key(target, key, shiftKey = false) {
+      const event = new KeyboardEvent('keydown', {
+        key,
+        shiftKey,
+        bubbles: true,
+        cancelable: true,
+      });
+      target.dispatchEvent(event);
+      return event;
+    }
+
+    async function focusContract() {
+      const trigger = document.getElementById('open-settings');
+      const dialog = document.getElementById('settings-modal');
+      const close = document.getElementById('close-settings');
+      const draft = document.getElementById('draft');
+      const module = await import('/ReTran.UI/wwwroot/build/assets/main.js');
+      assert(typeof module.trapFocus === 'function', 'main.js must export trapFocus');
+      assert(typeof module.releaseFocus === 'function', 'main.js must export releaseFocus');
+
+      trigger.focus();
+      module.trapFocus(dialog, 'settings-owner');
+      draft.focus();
+      const forward = key(draft, 'Tab');
+      assert(forward.defaultPrevented, 'Tab on the last control must be contained');
+      assert(document.activeElement === close, 'Tab must wrap to the first dialog control');
+
+      close.focus();
+      const backward = key(close, 'Tab', true);
+      assert(backward.defaultPrevented, 'Shift+Tab on the first control must be contained');
+      assert(document.activeElement === draft, 'Shift+Tab must wrap to the last dialog control');
+
+      module.releaseFocus('settings-owner');
+      assert(document.activeElement === trigger, 'releaseFocus must restore the connected trigger');
+
+      module.trapFocus(dialog, 'detached-owner');
+      trigger.remove();
+      module.releaseFocus('detached-owner');
+      assert(document.activeElement !== trigger, 'a disconnected trigger must not be refocused');
+    }
+
+    function centeredDialog() {
+      const dialog = document.getElementById('settings-modal');
+      const rect = dialog.getBoundingClientRect();
+      assert(getComputedStyle(dialog).position === 'fixed', 'the settings dialog must use fixed positioning');
+      assert(Math.abs(rect.left + rect.width / 2 - innerWidth / 2) <= 2,
+        `dialog must be horizontally centered: ${JSON.stringify(rect.toJSON())}`);
+      assert(Math.abs(rect.top + rect.height / 2 - innerHeight / 2) <= 2,
+        `dialog must be vertically centered: ${JSON.stringify(rect.toJSON())}`);
+      return { dialog, rect };
+    }
+
+    function wideLayout() {
+      centeredDialog();
+      const first = document.getElementById('tab-translation').getBoundingClientRect();
+      const second = document.getElementById('tab-ocr').getBoundingClientRect();
+      assert(first.bottom <= second.top + 1, 'the wide viewport must keep a vertical section rail');
+    }
+
+    function narrowLayout() {
+      const { rect } = centeredDialog();
+      const first = document.getElementById('tab-translation').getBoundingClientRect();
+      const second = document.getElementById('tab-ocr').getBoundingClientRect();
+      const close = document.getElementById('close-settings').getBoundingClientRect();
+      assert(first.right <= second.left + 1 && Math.abs(first.top - second.top) <= 2,
+        'the narrow viewport must turn the rail into horizontal tabs');
+      assert(rect.left >= 0 && rect.right <= innerWidth + 1, 'the dialog must fit the narrow viewport');
+      assert(close.left >= 0 && close.right <= innerWidth && close.top >= 0 && close.bottom <= innerHeight,
+        'the close control must remain reachable in the narrow viewport');
+    }
+
+    function milliseconds(value) {
+      const duration = Number.parseFloat(value);
+      return value.trim().endsWith('ms') ? duration : duration * 1000;
+    }
+
+    function reducedMotion() {
+      centeredDialog();
+      assert(matchMedia('(prefers-reduced-motion: reduce)').matches,
+        'the browser must emulate reduced motion for this contract');
+      const style = getComputedStyle(document.getElementById('settings-modal'));
+      for (const duration of style.transitionDuration.split(',')) {
+        assert(milliseconds(duration) <= 0.001, `transition exceeds reduced-motion budget: ${duration}`);
+      }
+      for (const duration of style.animationDuration.split(',')) {
+        assert(milliseconds(duration) <= 0.001, `animation exceeds reduced-motion budget: ${duration}`);
+      }
+    }
+
+    try {
+      if (testCase === 'focus') await focusContract();
+      else if (testCase === 'wide') wideLayout();
+      else if (testCase === 'narrow') narrowLayout();
+      else if (testCase === 'reduced-motion') reducedMotion();
+      else throw new Error(`Unknown browser contract: ${testCase}`);
+      report('pass', `${testCase}: PASS`);
+    } catch (error) {
+      report('fail', error?.stack ?? String(error));
+    }
+  </script>
+</body>
+</html>

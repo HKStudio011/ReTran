@@ -7,6 +7,45 @@ namespace ReTran.Tests;
 public class SettingsPanelSyncTests
 {
     [Fact]
+    public void SettingsSection_DeclaresTheFiveContractSectionsInDisplayOrder()
+    {
+        Assert.Equal(
+            ["Translation", "Ocr", "Overlay", "Appearance", "System"],
+            Enum.GetNames(global::SettingsModalContract.SectionType));
+    }
+
+    [Theory]
+    [InlineData(null, "Translation")]
+    [InlineData("", "Translation")]
+    [InlineData("translation", "Translation")]
+    [InlineData("ocr", "Ocr")]
+    [InlineData("overlay", "Overlay")]
+    [InlineData("appearance", "Appearance")]
+    [InlineData("system", "System")]
+    [InlineData("unknown", "Translation")]
+    public void SettingsNavigation_Parse_UsesContractValuesAndTranslationFallback(
+        string? query, string expected)
+    {
+        object section = global::SettingsModalContract.ParseSection(query);
+
+        Assert.Equal(expected, Enum.GetName(global::SettingsModalContract.SectionType, section));
+    }
+
+    [Theory]
+    [InlineData("Translation", "translation")]
+    [InlineData("Ocr", "ocr")]
+    [InlineData("Overlay", "overlay")]
+    [InlineData("Appearance", "appearance")]
+    [InlineData("System", "system")]
+    public void SettingsNavigation_ToQueryValue_UsesLowercaseContractValues(
+        string sectionName, string expected)
+    {
+        object section = Enum.Parse(global::SettingsModalContract.SectionType, sectionName);
+
+        Assert.Equal(expected, global::SettingsModalContract.ToQueryValue(section));
+    }
+
+    [Fact]
     public void SettingsPanelSync_IsUiOwnedAndDependsOnThePortableSettingsStore()
     {
         Assert.Equal(typeof(ReTran.UI.UiAssembly).Assembly, typeof(SettingsPanelSync).Assembly);

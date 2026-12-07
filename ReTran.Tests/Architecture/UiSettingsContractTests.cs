@@ -5,10 +5,12 @@ using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Rendering;
 using Microsoft.AspNetCore.Components.RenderTree;
+using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.JSInterop;
 using ReTran_App;
+using ReTran_App.Components.Layout;
 using ReTran_App.Components.Pages;
 using ReTran_App.Components.Shared;
 using ReTran_App.Core;
@@ -117,25 +119,106 @@ public class UiSettingsContractTests
         Assert.Single(services, descriptor => descriptor.ServiceType == typeof(ISetupWizardUi));
     }
 
-    [Fact]
-    public async Task SettingsPage_RuntimeSmoke_RendersMovedPanelAtExistingRoute()
+    [Fact(Skip = "US1 T003")]
+    public async Task SettingsPage_DeepLink_UsesShellModalInsteadOfASecondLongPage()
     {
         await using var fx = new SettingsTestHarness();
 
         Settings page = await fx.RenderPageAsync();
 
         Assert.Equal("/settings", typeof(Settings).GetCustomAttribute<RouteAttribute>()?.Template);
-        var builder = new RenderTreeBuilder();
-        typeof(Settings).GetMethod("BuildRenderTree", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(page, [builder]);
-        ArrayRange<RenderTreeFrame> frames = builder.GetFrames();
-        Type[] childComponents = frames.Array.Take(frames.Count)
-            .Where(frame => frame.FrameType == RenderTreeFrameType.Component)
-            .Select(frame => frame.ComponentType)
-            .ToArray();
-        Assert.Contains(typeof(SettingsPanel), childComponents);
-        await fx.WaitUntilAsync(() => fx.Pipeline.OcrCatalogCalls > 0 && fx.Pipeline.LlmCatalogCalls > 0);
-        Assert.NotNull(page);
+        Assert.Equal("/?settings=translation", fx.Navigation.LastLocation);
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(page);
+        Assert.DoesNotContain(frames, frame => frame.FrameType == RenderTreeFrameType.Component &&
+            frame.ComponentType == typeof(SettingsPanel));
+    }
+
+    [Fact(Skip = "US1 T003")]
+    public async Task SettingsShell_UpdateBadge_OpensSystemInTheCenteredModal()
+    {
+        await using var fx = new SettingsTestHarness();
+        MainLayout layout = CreateLayout(fx);
+        I18nService localization = fx.Localization;
+        SettingsElementFrame updateBadge = SettingsModalContract.FindElement(
+            SettingsModalContract.RenderFrames(layout),
+            attributes => Equals(attributes.GetValueOrDefault("title"), localization["update.badge"]));
+
+        await SettingsModalContract.InvokeHandlerAsync(
+            updateBadge.Attributes["onclick"], new MouseEventArgs());
+
+        SettingsComponentFrame modal = SettingsModalContract.FindComponent(
+            SettingsModalContract.RenderFrames(layout),
+            "ReTran_App.Components.Shared.SettingsModal");
+        Assert.Equal("System", modal.Attributes.GetValueOrDefault("ActiveSection")?.ToString());
+        Assert.Equal(true, modal.Attributes.GetValueOrDefault("Open"));
+        Assert.Equal(1, SettingsModalContract.GetPrivateField<int>(layout, "_sheetGeneration"));
+    }
+
+    [Fact(Skip = "US1 T003")]
+    public void SettingsShell_WhatsNewEntryPoint_OpensAppearanceAndCanReturnToThePreviousSection()
+    {
+        using var fx = new SettingsTestHarness();
+        MainLayout layout = CreateLayout(fx);
+
+        // US4's CTA and manual close consume this shell entry point with Appearance and the saved section.
+        OpenSettingsSection(layout, "Appearance");
+        SettingsComponentFrame appearance = SettingsModalContract.FindComponent(
+            SettingsModalContract.RenderFrames(layout),
+            "ReTran_App.Components.Shared.SettingsModal");
+        Assert.Equal("Appearance", appearance.Attributes.GetValueOrDefault("ActiveSection")?.ToString());
+
+        OpenSettingsSection(layout, "System");
+        SettingsComponentFrame returned = SettingsModalContract.FindComponent(
+            SettingsModalContract.RenderFrames(layout),
+            "ReTran_App.Components.Shared.SettingsModal");
+        Assert.Equal("System", returned.Attributes.GetValueOrDefault("ActiveSection")?.ToString());
+    }
+
+    [Fact(Skip = "US1 T003")]
+    public async Task SettingsShell_ActiveSectionChange_DoesNotCreateANewSettingsGeneration()
+    {
+        await using var fx = new SettingsTestHarness();
+        MainLayout layout = CreateLayout(fx);
+        SettingsModalContract.InvokePrivate(layout, "OpenSettings");
+        SettingsComponentFrame initial = SettingsModalContract.FindComponent(
+            SettingsModalContract.RenderFrames(layout),
+            "ReTran_App.Components.Shared.SettingsModal");
+        object appearance = Enum.Parse(initial.Attributes["ActiveSection"]!.GetType(), "Appearance");
+        int generation = SettingsModalContract.GetPrivateField<int>(layout, "_sheetGeneration");
+
+        await SettingsModalContract.InvokeHandlerAsync(
+            initial.Attributes["ActiveSectionChanged"], appearance);
+
+        SettingsComponentFrame changed = SettingsModalContract.FindComponent(
+            SettingsModalContract.RenderFrames(layout),
+            "ReTran_App.Components.Shared.SettingsModal");
+        Assert.Equal("Appearance", changed.Attributes.GetValueOrDefault("ActiveSection")?.ToString());
+        Assert.Equal(generation, SettingsModalContract.GetPrivateField<int>(layout, "_sheetGeneration"));
+    }
+
+    [Fact(Skip = "US1 T003")]
+    public async Task SettingsPanel_SectionChanges_PreserveDraftAndCatalogSchemaRequestCounts()
+    {
+        await using var fx = new SettingsTestHarness();
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(() => fx.Pipeline.OcrCatalogCalls > 0 &&
+            fx.Pipeline.LlmCatalogCalls > 0 && fx.Pipeline.OcrSchemaCalls > 0);
+        await fx.SetModelAsync(panel, "Provider", "llm");
+        int ocrCalls = fx.Pipeline.OcrCatalogCalls;
+        int llmCalls = fx.Pipeline.LlmCatalogCalls;
+        int schemaCalls = fx.Pipeline.OcrSchemaCalls;
+        PropertyInfo? activeSection = typeof(SettingsPanel).GetProperty("ActiveSection");
+        Assert.NotNull(activeSection);
+
+        foreach (string section in new[] { "Ocr", "Overlay", "Appearance", "System", "Translation" })
+        {
+            await fx.SetPanelSectionAsync(panel, Enum.Parse(activeSection!.PropertyType, section));
+        }
+
+        Assert.Equal("llm", await fx.GetModelValueAsync(panel, "Provider"));
+        Assert.Equal(ocrCalls, fx.Pipeline.OcrCatalogCalls);
+        Assert.Equal(llmCalls, fx.Pipeline.LlmCatalogCalls);
+        Assert.Equal(schemaCalls, fx.Pipeline.OcrSchemaCalls);
     }
 
     [Fact]
@@ -271,6 +354,29 @@ public class UiSettingsContractTests
         await fx.WaitUntilAsync(() => fx.Setup.ForcedStarts.Contains(true));
     }
 
+    private static MainLayout CreateLayout(SettingsTestHarness fx)
+    {
+        var layout = new MainLayout();
+        SettingsModalContract.SetInjected(layout, fx.Localization);
+        SettingsModalContract.SetInjected<IPipelineUi>(layout, fx.Pipeline);
+        SettingsModalContract.SetInjected<IUpdateUi>(layout, fx.Updates);
+        SettingsModalContract.SetInjected(layout, fx.Toast);
+        SettingsModalContract.SetInjected(layout, fx.Js);
+        SettingsModalContract.SetInjected<IJSRuntime>(layout, new FakeJsRuntime(fx.JsModule));
+        return layout;
+    }
+
+    private static void OpenSettingsSection(MainLayout layout, string sectionName)
+    {
+        MethodInfo? open = typeof(MainLayout)
+            .GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
+            .SingleOrDefault(method => method.Name == "OpenSettings" &&
+                method.GetParameters().Length == 1);
+        Assert.NotNull(open);
+        object section = Enum.Parse(open!.GetParameters()[0].ParameterType, sectionName);
+        SettingsModalContract.InvokePrivate(layout, "OpenSettings", section);
+    }
+
     private static T AddUninitialized<T>(ServiceCollection services) where T : class
     {
         // Constructor work and native/process resources are outside this DI-identity harness.
@@ -291,7 +397,7 @@ public class UiSettingsContractTests
         throw new DirectoryNotFoundException("Could not find the ReTran solution above the test output.");
     }
 
-    private sealed class SettingsTestHarness : IAsyncDisposable
+    private sealed class SettingsTestHarness : IAsyncDisposable, IDisposable
     {
         private readonly string _root;
 
@@ -318,6 +424,8 @@ public class UiSettingsContractTests
             services.AddSingleton<IPipelineUi>(Pipeline);
             services.AddSingleton<ISetupWizardUi>(Setup);
             services.AddSingleton<IUpdateUi>(Updates);
+            services.AddSingleton<NavigationManager>(Navigation);
+            services.AddSingleton<IJSRuntime>(new FakeJsRuntime(JsModule));
             Provider = services.BuildServiceProvider();
             Renderer = new SettingsTestRenderer(Provider, Provider.GetRequiredService<ILoggerFactory>());
         }
@@ -333,6 +441,7 @@ public class UiSettingsContractTests
         public FakeSetupWizard Setup { get; } = new();
         public FakeUpdateUi Updates { get; } = new();
         public FakeJsModule JsModule { get; } = new();
+        public TestNavigationManager Navigation { get; } = new();
 
         public Task<SettingsPanel> RenderPanelAsync() => Renderer.RenderAsync<SettingsPanel>();
         public Task<Settings> RenderPageAsync() => Renderer.RenderAsync<Settings>();
@@ -356,6 +465,13 @@ public class UiSettingsContractTests
                 .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
                 .GetValue(panel)!);
 
+        public Task SetPanelSectionAsync(SettingsPanel panel, object section) =>
+            Renderer.Dispatcher.InvokeAsync(() => panel.SetParametersAsync(
+                ParameterView.FromDictionary(new Dictionary<string, object?>
+                {
+                    ["ActiveSection"] = section,
+                })));
+
         public Task SetModelAsync(SettingsPanel panel, string property, string value) =>
             Renderer.Dispatcher.InvokeAsync(() =>
             {
@@ -363,6 +479,15 @@ public class UiSettingsContractTests
                     .GetField("_model", BindingFlags.Instance | BindingFlags.NonPublic)!
                     .GetValue(panel)!;
                 model.GetType().GetProperty(property)!.SetValue(model, value);
+            });
+
+        public Task<string> GetModelValueAsync(SettingsPanel panel, string property) =>
+            Renderer.Dispatcher.InvokeAsync(() =>
+            {
+                object model = typeof(SettingsPanel)
+                    .GetField("_model", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .GetValue(panel)!;
+                return (string)model.GetType().GetProperty(property)!.GetValue(model)!;
             });
 
         public Task SetDictionaryValueAsync(
@@ -396,6 +521,19 @@ public class UiSettingsContractTests
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
+
+        public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
+
+    private sealed class TestNavigationManager : NavigationManager
+    {
+        public TestNavigationManager() => Initialize("http://localhost/", "http://localhost/settings");
+
+        public string? LastLocation { get; private set; }
+
+        protected override void NavigateToCore(string uri, bool forceLoad) => LastLocation = uri;
+
+        protected override void NavigateToCore(string uri, NavigationOptions options) => LastLocation = uri;
     }
 
     private sealed class IsolatedSettingsStore : IAppSettingsStore
@@ -429,6 +567,7 @@ public class UiSettingsContractTests
         public bool ApplyOcrPairResult { get; set; } = true;
         public int OcrCatalogCalls { get; private set; }
         public int LlmCatalogCalls { get; private set; }
+        public int OcrSchemaCalls { get; private set; }
         public int RuntimeCheckCalls { get; private set; }
         public string? ActiveLlmModel { get; private set; }
         public string? LastRuntimeCheckFlavor { get; private set; }
@@ -510,11 +649,14 @@ public class UiSettingsContractTests
             return Task.FromResult(ApplyOcrPairResult);
         }
 
-        public Task<IReadOnlyList<OcrParamSpec>> GetOcrConfigSchemaAsync(CancellationToken ct) =>
-            Task.FromResult<IReadOnlyList<OcrParamSpec>>(
+        public Task<IReadOnlyList<OcrParamSpec>> GetOcrConfigSchemaAsync(CancellationToken ct)
+        {
+            OcrSchemaCalls++;
+            return Task.FromResult<IReadOnlyList<OcrParamSpec>>(
             [
                 new("text_det_limit_side_len", "det", "int", JsonValue.Create(32), true, [], 1, 4096, 1, null),
             ]);
+        }
 
         public Task<OcrConfigSetResult> SetOcrConfigAsync(
             IReadOnlyDictionary<string, JsonNode?> values, CancellationToken ct)
