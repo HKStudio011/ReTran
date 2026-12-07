@@ -1,7 +1,10 @@
 @using ReTran_App.Core
 @using ReTran_App.Services
+@using ReTran_App.Services.Update
 @inject I18nService L
 @inject JsInteropService Js
+@inject ReTran_App.Services.Setup.ISetupWizardUi Setup
+@inject IUpdateUi UpdateUi
 @implements IAsyncDisposable
 
 @if (Open)
@@ -20,7 +23,7 @@
         <div class="rt-settings-modal-body">
             <nav class="rt-settings-rail" role="tablist" aria-label="@(L["settings.nav.label"])"
                  @onkeydown="OnTablistKeyDown">
-                @foreach (SettingsSection section in Sections)
+                @foreach (SettingsSection section in VisibleSections)
                 {
                     <button type="button" class="rt-settings-tab @(ActiveSection == section ? "active" : "")"
                             id="@TabId(section)" role="tab" aria-selected="@Pressed(ActiveSection == section)"
@@ -40,9 +43,18 @@
 @code {
     private const string FocusOwnerId = "settings-modal";
     private static readonly SettingsSection[] Sections = Enum.GetValues<SettingsSection>();
+    private static readonly SettingsSection[] SectionsWithoutSystem =
+    [
+        SettingsSection.Translation, SettingsSection.Ocr,
+        SettingsSection.Overlay, SettingsSection.Appearance,
+    ];
     private readonly ElementReference[] _tabRefs = new ElementReference[Sections.Length];
     private ElementReference _dialogRef;
     private bool _trapActive;
+    private bool _trapPending;
+    private int _trapRevision;
+    private string? _activeFocusOwner;
+    private bool _disposed;
     private int? _pendingTabFocus;
 
     /// <summary>Gets or sets whether the dialog is visible. Lấy hoặc đặt trạng thái hiển thị của dialog.</summary>
@@ -60,26 +72,41 @@
     /// <summary>Gets or sets the single settings state owner rendered by the dialog. Lấy hoặc đặt state owner cài đặt duy nhất được dialog render.</summary>
     [Parameter] public RenderFragment? ChildContent { get; set; }
 
+    private bool SystemAvailable => Setup is null || UpdateUi is null ||
+        !Setup.IsRunning || UpdateUi.FeatureEnabled;
+
+    private SettingsSection[] VisibleSections => SystemAvailable ? Sections : SectionsWithoutSystem;
+
+    protected override void OnInitialized()
+    {
+        if (Setup is not null) Setup.Changed += OnAvailabilityChanged;
+        if (UpdateUi is not null) UpdateUi.StateChanged += OnAvailabilityChanged;
+        base.OnInitialized();
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        await EnsureActiveSectionAvailableAsync();
+        await base.OnParametersSetAsync();
+    }
+
+    private void OnAvailabilityChanged() => _ = InvokeAsync(async () =>
+    {
+        await EnsureActiveSectionAvailableAsync();
+        StateHasChanged();
+    });
+
+    private async Task EnsureActiveSectionAvailableAsync()
+    {
+        if (SystemAvailable || ActiveSection != SettingsSection.System) return;
+        await ActiveSectionChanged.InvokeAsync(SettingsSection.Translation);
+    }
+
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (Open && !_trapActive)
-        {
-            try
-            {
-                await Js.TrapFocusAsync(_dialogRef, FocusOwnerId);
-                _trapActive = true;
-            }
-            catch (Exception)
-            {
-                // JS focus is best-effort while the WebView bridge is starting.
-            }
-        }
-        else if (!Open && _trapActive)
-        {
-            _trapActive = false;
-            try { await Js.ReleaseFocusAsync(FocusOwnerId); }
-            catch (Exception) { /* The module may already be unavailable during teardown. */ }
-        }
+        if (_disposed) return;
+        if (Open && !_trapActive && !_trapPending) await InitializeFocusTrapAsync();
+        else if (!Open && (_trapActive || _trapPending)) await ReleaseFocusTrapAsync();
 
         if (_pendingTabFocus is int index)
         {
@@ -91,6 +118,47 @@
         await base.OnAfterRenderAsync(firstRender);
     }
 
+    private async Task InitializeFocusTrapAsync()
+    {
+        _trapPending = true;
+        int revision = ++_trapRevision;
+        string ownerId = $"{FocusOwnerId}-{revision}";
+        try
+        {
+            await Js.TrapFocusAsync(_dialogRef, ownerId);
+            if (revision != _trapRevision || !Open || _disposed)
+            {
+                // A late completion still owns a JS session and must release exactly that owner.
+                try { await Js.ReleaseFocusAsync(ownerId); }
+                catch (Exception) { /* The module may already be unavailable during teardown. */ }
+                return;
+            }
+            _activeFocusOwner = ownerId;
+            _trapActive = true;
+        }
+        catch (Exception)
+        {
+            // JS focus is best-effort while the WebView bridge is starting.
+        }
+        finally
+        {
+            if (revision == _trapRevision) _trapPending = false;
+        }
+    }
+
+    private async Task ReleaseFocusTrapAsync()
+    {
+        ++_trapRevision;
+        _trapPending = false;
+        if (!_trapActive) return;
+        _trapActive = false;
+        string? ownerId = _activeFocusOwner;
+        _activeFocusOwner = null;
+        if (ownerId is null) return;
+        try { await Js.ReleaseFocusAsync(ownerId); }
+        catch (Exception) { /* The module may already be unavailable during teardown. */ }
+    }
+
     private async Task CloseAsync() => await Closed.InvokeAsync();
 
     private async Task OnDialogKeyDown(KeyboardEventArgs e)
@@ -100,19 +168,21 @@
 
     private async Task OnTablistKeyDown(KeyboardEventArgs e)
     {
-        int current = (int)ActiveSection;
+        SettingsSection[] sections = VisibleSections;
+        int current = Math.Max(0, Array.IndexOf(sections, ActiveSection));
         int? next = e.Key switch
         {
-            "ArrowRight" or "ArrowDown" => (current + 1) % Sections.Length,
-            "ArrowLeft" or "ArrowUp" => (current + Sections.Length - 1) % Sections.Length,
+            "ArrowRight" or "ArrowDown" => (current + 1) % sections.Length,
+            "ArrowLeft" or "ArrowUp" => (current + sections.Length - 1) % sections.Length,
             "Home" => 0,
-            "End" => Sections.Length - 1,
+            "End" => sections.Length - 1,
             _ => null,
         };
         if (next is not int index) return;
 
-        _pendingTabFocus = index;
-        await ActiveSectionChanged.InvokeAsync(Sections[index]);
+        SettingsSection selected = sections[index];
+        _pendingTabFocus = (int)selected;
+        await ActiveSectionChanged.InvokeAsync(selected);
     }
 
     private async Task SelectSectionAsync(SettingsSection section) =>
@@ -139,9 +209,10 @@
     /// <summary>Releases the owned focus trap without restoring a disconnected trigger. Giải phóng focus trap đang sở hữu mà không khôi phục trigger đã bị ngắt kết nối.</summary>
     public async ValueTask DisposeAsync()
     {
-        if (!_trapActive) return;
-        _trapActive = false;
-        try { await Js.ReleaseFocusAsync(FocusOwnerId); }
-        catch (Exception) { /* Focus release is idempotent and best-effort during disposal. */ }
+        if (_disposed) return;
+        if (Setup is not null) Setup.Changed -= OnAvailabilityChanged;
+        if (UpdateUi is not null) UpdateUi.StateChanged -= OnAvailabilityChanged;
+        _disposed = true;
+        await ReleaseFocusTrapAsync();
     }
 }

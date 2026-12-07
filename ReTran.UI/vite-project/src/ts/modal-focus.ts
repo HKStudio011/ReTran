@@ -26,17 +26,21 @@ function removeSession(ownerId: string, restore: boolean): void {
   if (!session) return;
   session.container.removeEventListener('keydown', session.onKeyDown);
   sessions.delete(ownerId);
-  if (restore && session.trigger?.isConnected) {
+  if (restore && sessions.size === 0 && session.trigger?.isConnected) {
     session.trigger.focus({ preventScroll: true });
   }
 }
 
 /** Traps Tab navigation inside a modal and records its connected trigger. Giữ Tab trong modal và ghi nhận trigger còn kết nối. */
 export function trapFocus(container: HTMLElement, ownerId: string): void {
+  const previousTrigger = sessions.get(ownerId)?.trigger;
+  const hadSession = sessions.has(ownerId);
   removeSession(ownerId, false);
-  const trigger = document.activeElement instanceof HTMLElement
-    ? document.activeElement
-    : null;
+  const trigger = hadSession
+    ? previousTrigger ?? null
+    : document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
   const onKeyDown = (event: KeyboardEvent): void => {
     if (event.key !== 'Tab') return;
     const focusable = focusableElements(container);

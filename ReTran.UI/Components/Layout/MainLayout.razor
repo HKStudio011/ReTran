@@ -234,7 +234,12 @@
 
     private void OpenSettingsFromLocation()
     {
-        if (ReadSettingsQuery() is not { } value) return;
+        if (ReadSettingsQuery() is not { } value)
+        {
+            // External navigation/Back owns the URL; close locally without navigating back.
+            _settingsOpen = false;
+            return;
+        }
         var section = ReTran_App.Core.SettingsNavigation.Parse(value);
         if (_settingsOpen) _settingsSection = section;
         else OpenSettings(section);

@@ -83,6 +83,118 @@ public class SettingsModalStateTests
         Assert.Single(SettingsModalContract.FindElements(frames,
             attributes => attributes.ContainsKey("data-settings-state-owner")));
     }
+
+    [Fact]
+    public async Task SettingsModal_RerenderWhileTrapPending_DoesNotInitializeTwice()
+    {
+        Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
+        IComponent modal = SettingsModalContract.CreateComponent(modalType);
+        var module = new DeferredFocusModule();
+        await using JsInteropService js = CreateDeferredFocusService(modal, module);
+        modalType.GetProperty("Open")!.SetValue(modal, true);
+
+        Task firstRender = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", true);
+        Task secondRender = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", false);
+        int callsWhilePending = module.TrapCalls;
+        module.CompleteTrap();
+        await Task.WhenAll(firstRender, secondRender);
+
+        Assert.Equal(1, callsWhilePending);
+        modalType.GetProperty("Open")!.SetValue(modal, false);
+        await SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", false);
+        Assert.Equal(1, module.ReleaseCalls);
+    }
+
+    [Fact]
+    public async Task SettingsModal_CloseBeforeTrapCompletion_ReleasesWithoutLateActivation()
+    {
+        Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
+        IComponent modal = SettingsModalContract.CreateComponent(modalType);
+        var module = new DeferredFocusModule();
+        await using JsInteropService js = CreateDeferredFocusService(modal, module);
+        modalType.GetProperty("Open")!.SetValue(modal, true);
+
+        Task opening = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", true);
+        modalType.GetProperty("Open")!.SetValue(modal, false);
+        Task closing = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", false);
+        module.CompleteTrap();
+        await Task.WhenAll(opening, closing);
+
+        Assert.Equal(1, module.ReleaseCalls);
+        Assert.False(SettingsModalContract.GetPrivateField<bool>(modal, "_trapActive"));
+    }
+
+    [Fact]
+    public async Task SettingsModal_DisposeBeforeTrapCompletion_ReleasesWithoutLateActivation()
+    {
+        Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
+        IComponent modal = SettingsModalContract.CreateComponent(modalType);
+        var module = new DeferredFocusModule();
+        await using JsInteropService js = CreateDeferredFocusService(modal, module);
+        modalType.GetProperty("Open")!.SetValue(modal, true);
+
+        Task opening = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", true);
+        await ((IAsyncDisposable)modal).DisposeAsync();
+        module.CompleteTrap();
+        await opening;
+
+        Assert.Equal(1, module.ReleaseCalls);
+        Assert.False(SettingsModalContract.GetPrivateField<bool>(modal, "_trapActive"));
+    }
+
+    private static JsInteropService CreateDeferredFocusService(
+        IComponent modal, DeferredFocusModule module)
+    {
+        var service = new JsInteropService();
+        service.Initialize(new DeferredFocusRuntime(module));
+        service.NotifyWebViewReady();
+        SettingsModalContract.SetInjected(modal, service);
+        return service;
+    }
+
+    private sealed class DeferredFocusRuntime(DeferredFocusModule module) : IJSRuntime
+    {
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
+            ValueTask.FromResult((TValue)(object)module);
+
+        public ValueTask<TValue> InvokeAsync<TValue>(
+            string identifier, CancellationToken cancellationToken, object?[]? args) =>
+            ValueTask.FromResult((TValue)(object)module);
+    }
+
+    private sealed class DeferredFocusModule : IJSObjectReference
+    {
+        private readonly TaskCompletionSource _trapCompletion = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int TrapCalls { get; private set; }
+        public int ReleaseCalls { get; private set; }
+
+        public void CompleteTrap() => _trapCompletion.TrySetResult();
+
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args)
+        {
+            if (identifier == "trapFocus")
+            {
+                TrapCalls++;
+                return new ValueTask<TValue>(WaitForTrapAsync<TValue>());
+            }
+            if (identifier == "releaseFocus") ReleaseCalls++;
+            return ValueTask.FromResult(default(TValue)!);
+        }
+
+        public ValueTask<TValue> InvokeAsync<TValue>(
+            string identifier, CancellationToken cancellationToken, object?[]? args) =>
+            InvokeAsync<TValue>(identifier, args);
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        private async Task<TValue> WaitForTrapAsync<TValue>()
+        {
+            await _trapCompletion.Task;
+            return default!;
+        }
+    }
 }
 
 internal static class SettingsModalContract
@@ -261,6 +373,23 @@ internal static class SettingsModalContract
         try
         {
             method!.Invoke(target, arguments);
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+            ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+        }
+    }
+
+    internal static async Task InvokeMethodAsync(object target, string methodName, params object?[] arguments)
+    {
+        MethodInfo? method = target.GetType()
+            .GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
+            .SingleOrDefault(candidate => candidate.Name == methodName &&
+                candidate.GetParameters().Length == arguments.Length);
+        Assert.NotNull(method);
+        try
+        {
+            await AwaitResult(method!.Invoke(target, arguments));
         }
         catch (TargetInvocationException ex) when (ex.InnerException is not null)
         {

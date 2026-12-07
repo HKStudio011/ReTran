@@ -120,6 +120,10 @@ test('settings modal traps Tab and Shift+Tab and restores only a connected trigg
     await runBrowserContract('focus');
 });
 
+test('settings modal duplicate trap initialization preserves the original trigger', async () => {
+    await runBrowserContract('repeat-focus');
+});
+
 test('settings modal is centered with a vertical rail on a wide viewport', async () => {
     await runBrowserContract('wide');
 });

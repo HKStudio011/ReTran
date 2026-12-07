@@ -85,6 +85,25 @@
       assert(document.activeElement !== trigger, 'a disconnected trigger must not be refocused');
     }
 
+    async function repeatedFocusContract() {
+      const trigger = document.getElementById('open-settings');
+      const dialog = document.getElementById('settings-modal');
+      const module = await import('/ReTran.UI/wwwroot/build/assets/main.js');
+      let restores = 0;
+      trigger.focus();
+      trigger.addEventListener('focus', () => { restores++; });
+
+      module.trapFocus(dialog, 'repeat-owner');
+      module.trapFocus(dialog, 'repeat-owner');
+      module.releaseFocus('repeat-owner');
+
+      assert(document.activeElement === trigger,
+        'duplicate trap initialization must restore the original connected trigger');
+      assert(restores === 1, `the original trigger must be restored exactly once, got ${restores}`);
+      module.releaseFocus('repeat-owner');
+      assert(restores === 1, 'idempotent release must not restore the trigger twice');
+    }
+
     function centeredDialog() {
       const dialog = document.getElementById('settings-modal');
       const rect = dialog.getBoundingClientRect();
@@ -135,6 +154,7 @@
 
     try {
       if (testCase === 'focus') await focusContract();
+      else if (testCase === 'repeat-focus') await repeatedFocusContract();
       else if (testCase === 'wide') wideLayout();
       else if (testCase === 'narrow') narrowLayout();
       else if (testCase === 'reduced-motion') reducedMotion();

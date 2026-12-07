@@ -134,6 +134,26 @@ public class UiSettingsContractTests
     }
 
     [Fact]
+    public void SettingsShell_BackRemovingQuery_ClosesWithoutRedirectOrGenerationChurn()
+    {
+        using var fx = new SettingsTestHarness();
+        MainLayout layout = CreateLayout(fx);
+        SettingsModalContract.SetInjected<NavigationManager>(layout, fx.Navigation);
+        fx.Navigation.SetCurrentLocation("http://localhost/?settings=appearance");
+        SettingsModalContract.InvokePrivate(layout, "OpenSettingsFromLocation");
+        Assert.True(SettingsModalContract.GetPrivateField<bool>(layout, "_settingsOpen"));
+        int generation = SettingsModalContract.GetPrivateField<int>(layout, "_sheetGeneration");
+
+        // Simulate browser Back/external navigation, then run the same location-sync entry point.
+        fx.Navigation.SetCurrentLocation("http://localhost/");
+        SettingsModalContract.InvokePrivate(layout, "OpenSettingsFromLocation");
+
+        Assert.False(SettingsModalContract.GetPrivateField<bool>(layout, "_settingsOpen"));
+        Assert.Equal(generation, SettingsModalContract.GetPrivateField<int>(layout, "_sheetGeneration"));
+        Assert.Null(fx.Navigation.LastLocation);
+    }
+
+    [Fact]
     public async Task SettingsShell_UpdateBadge_OpensSystemInTheCenteredModal()
     {
         await using var fx = new SettingsTestHarness();
@@ -194,6 +214,60 @@ public class UiSettingsContractTests
             "ReTran_App.Components.Shared.SettingsModal");
         Assert.Equal("Appearance", changed.Attributes.GetValueOrDefault("ActiveSection")?.ToString());
         Assert.Equal(generation, SettingsModalContract.GetPrivateField<int>(layout, "_sheetGeneration"));
+    }
+
+    [Fact]
+    public async Task SettingsModal_SystemUnavailable_HidesMatchingTabAndPanel()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.Setup.IsRunning = true;
+        fx.Updates.FeatureEnabled = false;
+        Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
+        IComponent modal = SettingsModalContract.CreateComponent(modalType);
+        SettingsModalContract.TrySetInjected<ISetupWizardUi>(modal, fx.Setup);
+        SettingsModalContract.TrySetInjected<IUpdateUi>(modal, fx.Updates);
+        modalType.GetProperty("Open")!.SetValue(modal, true);
+        modalType.GetProperty("ActiveSection")!.SetValue(modal, SettingsSection.Translation);
+
+        RenderTreeFrame[] modalFrames = SettingsModalContract.RenderFrames(modal);
+        Assert.Equal(4, SettingsModalContract.FindElements(modalFrames,
+            attributes => Equals(attributes.GetValueOrDefault("role"), "tab")).Count);
+        Assert.Empty(SettingsModalContract.FindElements(modalFrames, attributes =>
+            Equals(attributes.GetValueOrDefault("id"), "settings-tab-system") ||
+            Equals(attributes.GetValueOrDefault("aria-controls"), "settings-panel-system")));
+
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.SetPanelSectionAsync(panel, SettingsSection.System);
+        RenderTreeFrame[] panelFrames = SettingsModalContract.RenderFrames(panel);
+        Assert.Empty(SettingsModalContract.FindElements(panelFrames,
+            attributes => Equals(attributes.GetValueOrDefault("id"), "settings-panel-system")));
+    }
+
+    [Fact]
+    public async Task SettingsModal_SystemBecomingUnavailable_SelectsTranslationWithoutReplacingChildContent()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.Setup.IsRunning = false;
+        fx.Updates.FeatureEnabled = false;
+        Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
+        IComponent modal = SettingsModalContract.CreateComponent(modalType);
+        SettingsModalContract.TrySetInjected<ISetupWizardUi>(modal, fx.Setup);
+        SettingsModalContract.TrySetInjected<IUpdateUi>(modal, fx.Updates);
+        object? selected = null;
+        modalType.GetProperty("ActiveSection")!.SetValue(modal, SettingsSection.System);
+        PropertyInfo changed = modalType.GetProperty("ActiveSectionChanged")!;
+        changed.SetValue(modal, SettingsModalContract.CreateEventCallback(
+            changed.PropertyType, typeof(SettingsSection), value => selected = value));
+        RenderFragment child = builder => builder.AddContent(0, "single settings owner");
+        modalType.GetProperty("ChildContent")!.SetValue(modal, child);
+
+        await SettingsModalContract.InvokeMethodAsync(modal, "OnParametersSetAsync");
+        Assert.Null(selected);
+        fx.Setup.IsRunning = true;
+        await SettingsModalContract.InvokeMethodAsync(modal, "OnParametersSetAsync");
+
+        Assert.Equal(SettingsSection.Translation, selected);
+        Assert.Same(child, modalType.GetProperty("ChildContent")!.GetValue(modal));
     }
 
     [Fact]
@@ -531,6 +605,8 @@ public class UiSettingsContractTests
 
         public string? LastLocation { get; private set; }
 
+        public void SetCurrentLocation(string uri) => Uri = uri;
+
         protected override void NavigateToCore(string uri, bool forceLoad) => LastLocation = uri;
 
         protected override void NavigateToCore(string uri, NavigationOptions options) => LastLocation = uri;
@@ -709,7 +785,7 @@ public class UiSettingsContractTests
         public FlavorSwitchInfo? PendingFlavorSwitch => null;
         public bool CanSwitchToCpuFlavor => false;
         public bool IsComplete => true;
-        public bool IsRunning => false;
+        public bool IsRunning { get; set; }
         public bool SkippedForSession => false;
         public List<string> DeletedOcrModels { get; } = [];
         public List<string> DeletedLlmModels { get; } = [];
@@ -758,7 +834,7 @@ public class UiSettingsContractTests
     private sealed class FakeUpdateUi : IUpdateUi
     {
         public string Version => "0.3.0";
-        public bool FeatureEnabled => true;
+        public bool FeatureEnabled { get; set; } = true;
         public UpdateReleaseInfo? AvailableRelease { get; } = new("v9.9.9");
         public bool UpdateInProgress => false;
         public bool IsFinalizing => false;

@@ -44,11 +44,12 @@ function f(e) {
 }
 function p(e, t) {
 	let n = d.get(e);
-	n && (n.container.removeEventListener("keydown", n.onKeyDown), d.delete(e), t && n.trigger?.isConnected && n.trigger.focus({ preventScroll: !0 }));
+	n && (n.container.removeEventListener("keydown", n.onKeyDown), d.delete(e), t && d.size === 0 && n.trigger?.isConnected && n.trigger.focus({ preventScroll: !0 }));
 }
 function m(e, t) {
+	let n = d.get(t)?.trigger, r = d.has(t);
 	p(t, !1);
-	let n = document.activeElement instanceof HTMLElement ? document.activeElement : null, r = (t) => {
+	let i = r ? n ?? null : document.activeElement instanceof HTMLElement ? document.activeElement : null, a = (t) => {
 		if (t.key !== "Tab") return;
 		let n = f(e);
 		if (n.length === 0) {
@@ -60,9 +61,9 @@ function m(e, t) {
 	};
 	d.set(t, {
 		container: e,
-		trigger: n,
-		onKeyDown: r
-	}), e.addEventListener("keydown", r), (e.querySelector("[role=\"tab\"][aria-selected=\"true\"]") ?? f(e)[0] ?? e).focus({ preventScroll: !0 });
+		trigger: i,
+		onKeyDown: a
+	}), e.addEventListener("keydown", a), (e.querySelector("[role=\"tab\"][aria-selected=\"true\"]") ?? f(e)[0] ?? e).focus({ preventScroll: !0 });
 }
 function h(e) {
 	p(e, !0);
