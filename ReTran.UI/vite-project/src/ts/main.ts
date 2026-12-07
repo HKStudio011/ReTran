@@ -10,6 +10,8 @@ export {
   initTheme,
 } from './theme-manager'
 
+export { trapFocus, releaseFocus } from './modal-focus'
+
 /** Copies text to the clipboard. Sao chép văn bản vào clipboard. */
 export async function copyText(text: string): Promise<void> {
   await navigator.clipboard.writeText(text);

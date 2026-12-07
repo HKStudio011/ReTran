@@ -10,7 +10,7 @@ using ReTran_App.Services;
 #pragma warning disable BL0006 // Test-only render-tree inspection.
 public class SettingsModalStateTests
 {
-    [Fact(Skip = "US1 T003")]
+    [Fact]
     public async Task SettingsModal_EscapeAndBackdrop_InvokeTheSameClosedCallback()
     {
         Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
@@ -37,7 +37,7 @@ public class SettingsModalStateTests
         Assert.Equal(2, closed);
     }
 
-    [Fact(Skip = "US1 T003")]
+    [Fact]
     public async Task SettingsModal_ArrowKeyOnTablist_ChangesOnlyTheActiveSection()
     {
         Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
@@ -60,7 +60,7 @@ public class SettingsModalStateTests
         Assert.Equal("Ocr", Enum.GetName(sectionType, selected!));
     }
 
-    [Fact(Skip = "US1 T003")]
+    [Fact]
     public void SettingsModal_Open_RendersFiveTabsAndOneChildStateOwner()
     {
         Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
@@ -195,9 +195,12 @@ internal static class SettingsModalContract
         Delegate? callback = handler as Delegate;
         if (callback is null)
         {
-            callback = handler!.GetType()
+            Type handlerType = handler!.GetType();
+            callback = handlerType
                 .GetProperty("Delegate", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                ?.GetValue(handler) as Delegate;
+                ?.GetValue(handler) as Delegate
+                ?? handlerType.GetField("Delegate", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                    ?.GetValue(handler) as Delegate;
         }
 
         if (callback is not null)
@@ -210,8 +213,13 @@ internal static class SettingsModalContract
             return;
         }
 
-        MethodInfo? invoke = handler!.GetType().GetMethods()
-            .SingleOrDefault(method => method.Name == "InvokeAsync" && method.GetParameters().Length <= 1);
+        MethodInfo[] invocations = handler!.GetType().GetMethods()
+            .Where(method => method.Name == "InvokeAsync" && method.GetParameters().Length <= 1)
+            .ToArray();
+        MethodInfo? invoke = invocations.SingleOrDefault(method =>
+            method.GetParameters().Length == 1 && argument is not null &&
+            method.GetParameters()[0].ParameterType.IsInstanceOfType(argument))
+            ?? invocations.SingleOrDefault(method => method.GetParameters().Length == 0);
         Assert.NotNull(invoke);
         object? invocation = invoke!.GetParameters().Length == 0
             ? invoke.Invoke(handler, null)
@@ -235,7 +243,10 @@ internal static class SettingsModalContract
                 method.GetParameters()[1].ParameterType.IsGenericType &&
                 method.GetParameters()[1].ParameterType.GetGenericTypeDefinition() == typeof(Action<>))
             .MakeGenericMethod(valueType);
-        object eventCallback = factory.Invoke(null, [target, strongDelegate])!;
+        object factoryInstance = typeof(EventCallback)
+            .GetField("Factory", BindingFlags.Public | BindingFlags.Static)!
+            .GetValue(null)!;
+        object eventCallback = factory.Invoke(factoryInstance, [target, strongDelegate])!;
         Assert.Equal(callbackType, eventCallback.GetType());
         return eventCallback;
     }

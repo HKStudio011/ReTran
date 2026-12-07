@@ -22,7 +22,7 @@ public class JsInteropServiceTests
         Assert.Equal("ReTran.UI", typeof(JsInteropService).Assembly.GetName().Name);
     }
 
-    [Fact(Skip = "US1 T003")]
+    [Fact]
     public async Task FocusInterop_ForwardsOwnedModalTrapAndReleaseToTheUiModule()
     {
         var module = new RecordingJSObjectReference();

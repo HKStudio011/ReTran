@@ -169,7 +169,7 @@ public class UiProjectBoundaryTests
         Type[] expected =
         [
             typeof(I18nService), typeof(IPipelineUi), typeof(IJSRuntime),
-            typeof(IUpdateUi), typeof(JsInteropService), typeof(ToastService),
+            typeof(IUpdateUi), typeof(JsInteropService), typeof(ToastService), typeof(NavigationManager),
         ];
 
         Assert.Equal(expected.Select(type => type.FullName).Order().ToArray(),
@@ -179,7 +179,7 @@ public class UiProjectBoundaryTests
 
 #pragma warning disable BL0006 // Test-only shell render-tree and lifecycle inspection.
     [Fact]
-    public void MainLayout_RuntimeSmoke_OpensDrawersAndKeepsGlobalModals()
+    public void MainLayout_RuntimeSmoke_OpensSettingsModalAndProfilesDrawerAndKeepsGlobalModals()
     {
         Type layoutType = RequireUiType("ReTran_App.Components.Layout.MainLayout");
         var layout = Assert.IsAssignableFrom<IComponent>(Activator.CreateInstance(layoutType));
@@ -194,7 +194,7 @@ public class UiProjectBoundaryTests
             "ReTran_App.Components.Shared.UpdateModal",
             "ReTran_App.Components.Shared.SetupModal",
             "ReTran_App.Components.Shared.LlmStartupModal",
-            "ReTran_App.Components.Shared.SettingsPanel",
+            "ReTran_App.Components.Shared.SettingsModal",
             "ReTran_App.Components.Shared.ProfilesPanel",
         ];
         foreach (string componentName in globalComponents)
@@ -207,7 +207,10 @@ public class UiProjectBoundaryTests
         RenderTreeFrame[] settingsOpen = RenderFrames(layout);
         Assert.True(GetField<bool>(layout, "_settingsOpen"));
         Assert.False(GetField<bool>(layout, "_profilesOpen"));
-        Assert.Equal("rt-sheet open", ElementClass(settingsOpen, "settings-sheet"));
+        SettingsComponentFrame settings = SettingsModalContract.FindComponent(
+            settingsOpen, "ReTran_App.Components.Shared.SettingsModal");
+        Assert.Equal(true, settings.Attributes["Open"]);
+        Assert.NotNull(settings.Attributes["ChildContent"]);
 
         InvokePrivate(layout, "OpenProfiles");
         RenderTreeFrame[] profilesOpen = RenderFrames(layout);
@@ -335,8 +338,8 @@ public class UiProjectBoundaryTests
 
     private static void InvokePrivate(IComponent component, string methodName)
     {
-        MethodInfo method = component.GetType().GetMethod(
-            methodName, BindingFlags.Instance | BindingFlags.NonPublic)
+        MethodInfo method = component.GetType().GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
+            .SingleOrDefault(candidate => candidate.Name == methodName && candidate.GetParameters().Length == 0)
             ?? throw new MissingMethodException(component.GetType().Name, methodName);
         method.Invoke(component, null);
     }

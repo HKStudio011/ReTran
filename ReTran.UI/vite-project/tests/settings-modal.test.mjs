@@ -116,18 +116,18 @@ async function runBrowserContract(testCase, options = {}) {
     }
 }
 
-test('settings modal traps Tab and Shift+Tab and restores only a connected trigger', { skip: 'US1 T003' }, async () => {
+test('settings modal traps Tab and Shift+Tab and restores only a connected trigger', async () => {
     await runBrowserContract('focus');
 });
 
-test('settings modal is centered with a vertical rail on a wide viewport', { skip: 'US1 T003' }, async () => {
+test('settings modal is centered with a vertical rail on a wide viewport', async () => {
     await runBrowserContract('wide');
 });
 
-test('settings modal turns the rail into reachable horizontal tabs on a narrow viewport', { skip: 'US1 T003' }, async () => {
+test('settings modal turns the rail into reachable horizontal tabs on a narrow viewport', async () => {
     await runBrowserContract('narrow', { width: 480 });
 });
 
-test('settings modal suppresses transition and animation under reduced motion', { skip: 'US1 T003' }, async () => {
-    await runBrowserContract('reduced-motion');
+test('settings modal suppresses transition and animation under reduced motion', async () => {
+    await runBrowserContract('reduced-motion', { reducedMotion: true });
 });

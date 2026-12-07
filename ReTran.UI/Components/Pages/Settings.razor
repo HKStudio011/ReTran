@@ -1,28 +1,16 @@
 @page "/settings"
+@using ReTran_App.Core
 @using ReTran_App.Services
-@using ReTran_App.Components.Shared
 @inject I18nService L
-@implements IDisposable
+@inject NavigationManager Navigation
 
 <PageTitle>@(L["settings.title"])</PageTitle>
-
-<div class="rt-page">
-    <div class="rt-page-head">
-        <h1>@(L["settings.title"])</h1>
-    </div>
-    <div class="rt-panel">
-        <SettingsPanel />
-    </div>
-</div>
 
 @code {
     protected override void OnInitialized()
     {
-        L.Changed += OnStateChanged;
+        string section = SettingsNavigation.ToQueryValue(SettingsSection.Translation);
+        Navigation.NavigateTo($"/?settings={section}", new NavigationOptions { ReplaceHistoryEntry = true });
         base.OnInitialized();
     }
-
-    private void OnStateChanged() => _ = InvokeAsync(StateHasChanged);
-
-    public void Dispose() => L.Changed -= OnStateChanged;
 }

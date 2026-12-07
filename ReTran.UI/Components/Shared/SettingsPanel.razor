@@ -15,7 +15,8 @@
 @inject JsInteropService Js
 @implements IDisposable
 
-<section class="rt-sect">
+<section class="rt-sect" id="settings-panel-translation" role="tabpanel"
+         aria-labelledby="settings-tab-translation" hidden="@(ActiveSection != SettingsSection.Translation)">
     <h3>@(L["deck.settings.section.provider"])</h3>
     <div class="rt-settings-group">
         <h4 class="rt-group-title">@(L["deck.settings.group.provider"])</h4>
@@ -223,7 +224,8 @@
     </div>
 </section>
 
-<section class="rt-sect">
+<section class="rt-sect" id="settings-panel-ocr" role="tabpanel"
+         aria-labelledby="settings-tab-ocr" hidden="@(ActiveSection != SettingsSection.Ocr)">
     <h3>@(L["deck.settings.section.ocr"])</h3>
     <div class="rt-settings-group">
         <h4 class="rt-group-title">@(L["deck.settings.group.ocrModels"])</h4>
@@ -460,7 +462,8 @@
     </div>
 </section>
 
-<section class="rt-sect">
+<section class="rt-sect" id="settings-panel-overlay" role="tabpanel"
+         aria-labelledby="settings-tab-overlay" hidden="@(ActiveSection != SettingsSection.Overlay)">
     <h3>@(L["deck.settings.section.overlay"])</h3>
     <div class="rt-srow">
         <span>@(L["deck.settings.overlay.cornerTicks"])</span>
@@ -470,7 +473,8 @@
     </div>
 </section>
 
-<section class="rt-sect">
+<section class="rt-sect" id="settings-panel-appearance" role="tabpanel"
+         aria-labelledby="settings-tab-appearance" hidden="@(ActiveSection != SettingsSection.Appearance)">
     <h3>@(L["deck.settings.section.look"])</h3>
     <div class="rt-srow">
         <span>@(L["deck.settings.theme"])</span>
@@ -493,7 +497,8 @@
    runtime llama.cpp outdated vẫn update. System ẩn hoàn toàn khi cả setup lẫn update đều không có hành động khả dụng. *@
 @if (!Setup.IsRunning || UpdateUi.FeatureEnabled)
 {
-    <section class="rt-sect">
+    <section class="rt-sect" id="settings-panel-system" role="tabpanel"
+             aria-labelledby="settings-tab-system" hidden="@(ActiveSection != SettingsSection.System)">
         <h3>@(L["deck.settings.section.system"])</h3>
         @if (!Setup.IsRunning)
         {
@@ -526,6 +531,12 @@
 }
 
 @code {
+    /// <summary>Gets or sets the visible section without recreating this state owner. Lấy hoặc đặt section hiển thị mà không tạo lại state owner này.</summary>
+    [Parameter] public SettingsSection ActiveSection { get; set; } = SettingsSection.Translation;
+
+    /// <summary>Gets or sets the section-change callback forwarded by the shell. Lấy hoặc đặt callback đổi section do shell chuyển tiếp.</summary>
+    [Parameter] public EventCallback<SettingsSection> ActiveSectionChanged { get; set; }
+
     // Model mutable cho @bind — AppSettings là record init-only nên không bind trực tiếp được.
     private sealed class SettingsModel
     {

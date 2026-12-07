@@ -119,7 +119,7 @@ public class UiSettingsContractTests
         Assert.Single(services, descriptor => descriptor.ServiceType == typeof(ISetupWizardUi));
     }
 
-    [Fact(Skip = "US1 T003")]
+    [Fact]
     public async Task SettingsPage_DeepLink_UsesShellModalInsteadOfASecondLongPage()
     {
         await using var fx = new SettingsTestHarness();
@@ -133,7 +133,7 @@ public class UiSettingsContractTests
             frame.ComponentType == typeof(SettingsPanel));
     }
 
-    [Fact(Skip = "US1 T003")]
+    [Fact]
     public async Task SettingsShell_UpdateBadge_OpensSystemInTheCenteredModal()
     {
         await using var fx = new SettingsTestHarness();
@@ -154,7 +154,7 @@ public class UiSettingsContractTests
         Assert.Equal(1, SettingsModalContract.GetPrivateField<int>(layout, "_sheetGeneration"));
     }
 
-    [Fact(Skip = "US1 T003")]
+    [Fact]
     public void SettingsShell_WhatsNewEntryPoint_OpensAppearanceAndCanReturnToThePreviousSection()
     {
         using var fx = new SettingsTestHarness();
@@ -174,7 +174,7 @@ public class UiSettingsContractTests
         Assert.Equal("System", returned.Attributes.GetValueOrDefault("ActiveSection")?.ToString());
     }
 
-    [Fact(Skip = "US1 T003")]
+    [Fact]
     public async Task SettingsShell_ActiveSectionChange_DoesNotCreateANewSettingsGeneration()
     {
         await using var fx = new SettingsTestHarness();
@@ -196,7 +196,7 @@ public class UiSettingsContractTests
         Assert.Equal(generation, SettingsModalContract.GetPrivateField<int>(layout, "_sheetGeneration"));
     }
 
-    [Fact(Skip = "US1 T003")]
+    [Fact]
     public async Task SettingsPanel_SectionChanges_PreserveDraftAndCatalogSchemaRequestCounts()
     {
         await using var fx = new SettingsTestHarness();

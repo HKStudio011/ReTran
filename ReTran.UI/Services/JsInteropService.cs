@@ -1,4 +1,5 @@
-﻿using Microsoft.JSInterop;
+﻿using Microsoft.AspNetCore.Components;
+using Microsoft.JSInterop;
 
 namespace ReTran_App.Services;
 
@@ -109,6 +110,17 @@ public class JsInteropService : IAsyncDisposable
 
     /// <summary>Persists the UI language to WebView storage. Lưu ngôn ngữ UI vào WebView storage.</summary>
     public async ValueTask SetLangAsync(string lang) => await InvokeVoidAsync("setLang", lang);
+
+    /// <summary>Contains keyboard focus inside a modal under an owner ID. Giữ focus bàn phím trong một modal theo owner ID.</summary>
+    /// <param name="container">The modal element that owns focus containment. Phần tử modal sở hữu focus containment.</param>
+    /// <param name="ownerId">The stable owner ID used to release this trap. Owner ID ổn định dùng để giải phóng trap này.</param>
+    public async ValueTask TrapFocusAsync(ElementReference container, string ownerId) =>
+        await InvokeVoidAsync("trapFocus", container, ownerId);
+
+    /// <summary>Releases an owned focus trap and restores a connected trigger. Giải phóng focus trap theo owner và khôi phục trigger nếu còn kết nối.</summary>
+    /// <param name="ownerId">The owner ID passed to <see cref="TrapFocusAsync"/>. Owner ID đã truyền cho <see cref="TrapFocusAsync"/>.</param>
+    public async ValueTask ReleaseFocusAsync(string ownerId) =>
+        await InvokeVoidAsync("releaseFocus", ownerId);
 
     /// <summary>
     /// Disposes the imported JS module.
