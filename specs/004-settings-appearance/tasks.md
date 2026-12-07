@@ -14,7 +14,7 @@ description: "Task list for Settings modal, Appearance và What’s New"
 
 ## Phase 1: Setup
 
-- [ ] T001 Xác nhận branch `settings-appearance` từ `master`, không worktree mới; chạy baseline theo `specs/004-settings-appearance/quickstart.md`, bảo toàn bốn untracked docs tiền tồn và commit approved design + SpecKit artifacts mà không sửa production code.
+- [x] T001 Xác nhận branch `settings-appearance` từ `master`, không worktree mới; chạy baseline theo `specs/004-settings-appearance/quickstart.md`, bảo toàn bốn untracked docs tiền tồn và commit approved design + SpecKit artifacts mà không sửa production code.
 
 ---
 
