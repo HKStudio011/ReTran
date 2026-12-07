@@ -75,7 +75,7 @@ public interface IWallpaperStore
 
 - `ImportAsync` nhận PNG/JPEG ≤10 MB/4096×4096 và trả normalized PNG info ≤64 MiB; không chấp path destination từ UI. Mỗi prepared PNG cũng ≤64 MiB và store giữ tối đa hai prepared variants/asset.
 - `OpenReadAsync` trả read-only stream của prepared variant. Caller owns/disposes returned stream. Missing/invalid id/blur → `FileNotFoundException`/`ArgumentException`; UI fallback không crash.
-- `DeleteAsync` idempotent cho asset đã biết; không nhận arbitrary path.
+- `DeleteAsync` idempotent cho source asset đã biết và không nhận arbitrary path. Replace/remove chỉ xóa source/prepared variants sau settings update; API này không được xóa immutable session copies mà capture/OBS còn sở hữu.
 
 App implementation `AppWallpaperStore` có thêm App-only API không nằm trong UI contract:
 
@@ -85,15 +85,32 @@ internal Task<PreparedWallpaperAsset> PrepareAsync(
     int blur,
     CancellationToken cancellationToken);
 
+internal Task<SessionWallpaperCopy> PrepareSessionCopyAsync(
+    string assetId,
+    int blur,
+    int revision,
+    CancellationToken cancellationToken);
+
+internal Task<Stream> OpenSessionReadAsync(
+    int revision,
+    CancellationToken cancellationToken);
+
 internal sealed record PreparedWallpaperAsset(
     string AssetId,
     int Width,
     int Height,
     int Blur,
     string Path);
+
+internal sealed record SessionWallpaperCopy(
+    int Revision,
+    long LengthBytes,
+    string Path);
 ```
 
-`PreparedWallpaperAsset.Path` chỉ được dùng bởi `PipelineController`/App render/feed; không đưa vào UI DTO, `OverlayFrame` hay OBS.
+`PipelineController` gọi `PrepareSessionCopyAsync` trước `core.start`; mỗi session copy là immutable PNG ≤64 MiB keyed bằng `AppearanceRevision`. `SessionWallpaperCopy.Path` chỉ được App gửi cho Core như read-only input; không đưa path vào UI DTO, `OverlayFrame` hay OBS. Feed chỉ gọi `OpenSessionReadAsync(revision)` sau khi xác nhận revision của frame, không mở source bằng asset id/blur.
+
+Session-copy resolver giữ tối đa current + previous session copies cho late reads. Copy rời retention window thì ngừng nhận read/session mới và chỉ bị physical-delete sau khi scene/session references cùng open OBS responses kết thúc. Replace/remove không thay bytes hoặc xóa active copy.
 
 ## `SettingsSection` và modal parameters
 
@@ -191,7 +208,7 @@ export function releaseFocus(ownerId: string): void;
 ```
 
 - `setWallpaper` đọc stream một lần thành Blob/object URL, revoke URL cũ khi replace/dispose; blur được chọn từ prepared stream, không base64.
-- `applyAppearance` chỉ đổi root CSS attributes/tokens; không đổi `data-theme` do theme-manager sở hữu.
+- `applyAppearance` chỉ đổi root CSS attributes/tokens; không đổi `data-theme` hoặc `retran-theme` do theme-manager/localStorage sở hữu. Stored Light/Dark/System preference phải được giữ qua Appearance init/apply/reload; chỉ thiếu preference mới fallback System. Preservation tests seed storage ở theme/UI layer và kiểm tra cả `applyAppearance` lẫn theme init, không đặt tests này trong `AppSettingsServiceTests`.
 - Focus exports quản lý focus containment/restore theo `ownerId`; release idempotent khi modal đã đóng/dispose.
 
 ## DI registrations

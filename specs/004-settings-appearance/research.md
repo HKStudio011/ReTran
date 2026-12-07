@@ -28,27 +28,27 @@ Không còn `NEEDS CLARIFICATION`. Các quyết định dưới đây lấy từ
 
 ## R4 — Theme và localization giữ ranh giới hiện tại
 
-**Decision**: Light/Dark/System chỉ WebView. Menu native và result surfaces giữ palette tối. UI language tiếp tục WebView + `I18nService` của menu native; không gửi language resources sang Core/OBS.
+**Decision**: Light/Dark/System chỉ WebView và stored `retran-theme` preference được giữ nguyên. `System` chỉ là fallback khi chưa có preference; Appearance import/default không migrate hoặc ghi đè Light/Dark/System đã lưu. Preservation được kiểm ở theme/UI tests với seeded storage, không phải AppSettings tests. Menu native và result surfaces giữ palette tối. UI language tiếp tục WebView + `I18nService` của menu native; không gửi language resources sang Core/OBS.
 
-**Rationale**: User đã chọn ngoại lệ này để giữ contrast và tránh mở rộng theme/resource protocol.
+**Rationale**: User đã chọn ngoại lệ này để giữ contrast, tương thích preference hiện có và tránh mở rộng theme/resource protocol.
 
-**Alternatives rejected**: Theme toàn bộ surfaces cần resolved-theme IPC và contrast matrix lớn hơn; localize translated result text như UI chrome là sai semantics.
+**Alternatives rejected**: Reset mọi cấu hình cũ về System; migrate theme vào AppSettings; theme toàn bộ surfaces cần resolved-theme IPC và contrast matrix lớn hơn; localize translated result text như UI chrome là sai semantics.
 
 ## R5 — Stream-based wallpaper adapter, App-owned files
 
-**Decision**: RCL nhận file bằng `InputFile`, giao stream cho `IWallpaperStore`; App validate/decode/normalize PNG/JPEG thành app-owned PNG. UI đọc bằng stream/object URL, Core nhận prepared path chỉ trong `core.start`.
+**Decision**: RCL nhận file bằng `InputFile`, giao stream cho `IWallpaperStore`; App validate/decode/normalize PNG/JPEG thành app-owned PNG. UI đọc bằng stream/object URL. `PipelineController` tạo immutable session copy keyed bằng `AppearanceRevision` và chỉ gửi read-only path của copy đó trong `core.start`.
 
-**Rationale**: Không đưa MAUI FilePicker/path APIs vào RCL, không base64 settings và không phục vụ arbitrary path.
+**Rationale**: Không đưa MAUI FilePicker/path APIs vào RCL, không base64 settings, không phục vụ arbitrary path và tách source-asset deletion khỏi session đang chạy.
 
-**Alternatives rejected**: localStorage/IndexedDB làm source of truth; WebP cần decoder native chưa có; Core đọc trực tiếp path user chọn; package xử lý ảnh mới.
+**Alternatives rejected**: localStorage/IndexedDB làm source of truth; WebP cần decoder native chưa có; Core đọc trực tiếp path user chọn hoặc source prepared variant có thể bị replace/remove xóa; package xử lý ảnh mới.
 
 ## R6 — Blur preprocess và revisioned cache
 
-**Decision**: App tạo biến thể blur theo `(asset id, blur)` ngoài frame loop, mỗi normalized/prepared PNG ≤64 MiB và tối đa hai variants/asset; App/Core scale/cache theo `(revision, content size)` với byte bounds. Browser cache theo revisioned loopback URL.
+**Decision**: App tạo biến thể blur theo `(asset id, blur)` ngoài frame loop, mỗi normalized/prepared PNG ≤64 MiB và tối đa hai variants/asset. Mỗi session copy cũng ≤64 MiB và được key bằng `AppearanceRevision`; resolver chỉ giữ current + previous session copies, còn physical delete được hoãn tới khi scene/session/OBS references kết thúc. App/Core scale/cache theo `(revision, content size)` với byte bounds. Browser cache theo revisioned loopback URL.
 
-**Rationale**: Blur/crop mỗi box/frame sẽ phá 40 ms annotate budget và gây allocations/RSS không kiểm soát.
+**Rationale**: Blur/crop mỗi box/frame sẽ phá 40 ms annotate budget và gây allocations/RSS không kiểm soát; copy tách ownership giúp late OBS reads sống độc lập với replace/remove.
 
-**Alternatives rejected**: CSS/GDI blur mỗi pill; gửi PNG qua SSE/stdio; unbounded tile cache; blur game/scene mà OBS không thể nhận qua backdrop-filter.
+**Alternatives rejected**: CSS/GDI blur mỗi pill; gửi PNG qua SSE/stdio; unbounded tile/session cache; xóa ngay file mà scene/OBS còn tham chiếu; blur game/scene mà OBS không thể nhận qua backdrop-filter.
 
 ## R7 — Spatial wallpaper mapping
 
@@ -60,19 +60,19 @@ Không còn `NEEDS CLARIFICATION`. Các quyết định dưới đây lấy từ
 
 ## R8 — Immutable style snapshot khi `core.start`
 
-**Decision**: `PipelineController` prepare/sanitize snapshot, gửi metadata + prepared path cho Core, rồi gắn App-owned snapshot vào `OverlayFrame`. Core không trả path cho App/OBS.
+**Decision**: `PipelineController` prepare/sanitize snapshot và session copy, gửi metadata + read-only session-copy path cho Core, rồi gắn App-owned snapshot/retention lease vào `OverlayFrame`. Core chỉ trả effective metadata + `hasWallpaper`; App/OBS không nhận path/asset id từ Core và không resolve lại source asset.
 
-**Rationale**: Giữ App/Core isolation và đảm bảo preview/in-game/OBS không lệch khi settings đổi giữa phiên.
+**Rationale**: Giữ App/Core isolation và đảm bảo preview/in-game/OBS không lệch hoặc mất wallpaper khi settings/assets đổi giữa phiên.
 
-**Alternatives rejected**: Runtime RPC style changes; mỗi surface tự Load settings; Core là owner của OBS asset URL.
+**Alternatives rejected**: Runtime RPC style changes; mỗi surface tự Load settings; Core là owner của OBS asset URL; App/OBS resolve source bằng asset id/blur sau mỗi frame.
 
 ## R9 — Backward-compatible OBS contract
 
-**Decision**: Root payload có optional `appearance`; vắng/invalid → Off. `/appearance/wallpaper?revision=N` chỉ serve asset của current session snapshot và không nhận path.
+**Decision**: Root payload có optional `appearance`; vắng/invalid → Off. `/appearance/wallpaper?revision=N` xác nhận revision theo latest session snapshot rồi mở immutable session copy tương ứng, không nhận path và không lookup source asset id/blur. Replace/remove giữa session không được làm late request của active revision mất ảnh.
 
-**Rationale**: Client cũ vẫn hoạt động; browser kết nối muộn nhận đúng session style và rỗng vẫn clear scene.
+**Rationale**: Client cũ vẫn hoạt động; browser kết nối muộn/reload nhận đúng session style ngay cả khi source asset đã thay/xóa, và payload rỗng vẫn clear scene.
 
-**Alternatives rejected**: Endpoint filesystem chung; ảnh data URI trong mỗi payload; global latest settings khiến session cũ đổi giữa chừng.
+**Alternatives rejected**: Endpoint filesystem chung; ảnh data URI trong mỗi payload; global latest settings hoặc `AppWallpaperStore` source lookup khiến session cũ đổi/mất wallpaper giữa chừng.
 
 ## R10 — What’s New độc lập UpdateModal
 

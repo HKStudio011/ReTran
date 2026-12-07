@@ -33,6 +33,7 @@ node --test "ReTran.Tests/Overlay/overlay-renderer.test.cjs"
 
 ### US1 — Settings modal
 
+- T002 viết/chạy toàn bộ navigation, keyboard/focus/reduced-motion/responsive, draft/request-count regressions trước production modal ở T003; T004 chỉ xác nhận GREEN/runtime/review.
 - Năm sections điều hướng được; đổi tab giữ draft và không tăng catalog/schema calls.
 - Update badge → System, CTA/deep-link → đúng section; `/settings` không còn trang dài.
 - Keyboard/focus trap/restore, Escape/backdrop, responsive tabs và reduced motion đạt.
@@ -40,15 +41,16 @@ node --test "ReTran.Tests/Overlay/overlay-renderer.test.cjs"
 
 ### US2 — Appearance WebView + native menu
 
-- File cũ Off/System/no wallpaper; ApplyAppearance chỉ tăng revision khi thực sự đổi.
+- File cũ có Glass Off/no wallpaper; stored Light/Dark/System preference được giữ nguyên và chỉ thiếu preference mới fallback System. Preservation tests nằm ở theme/UI layer với seeded storage, không nằm trong `AppSettingsServiceTests`; ApplyAppearance chỉ tăng revision khi thực sự đổi.
 - PNG/JPEG hợp lệ round-trip; normalized/prepared PNG ≤64 MiB và tối đa hai variants/asset; invalid/oversized/missing/save failure giữ asset/settings cũ.
 - Fill/Fit/Stretch/opacity/blur/fade và preview đúng; menu native giữ palette tối khi WebView Light.
 - Không có MAUI/System.Drawing/Win32 reference trong `ReTran.UI` và không base64 settings.
 
 ### US3 — Preview/in-game/OBS parity
 
-- `core.start` có sanitized snapshot; Core effective metadata quyết định App snapshot; revision mismatch/missing → Off.
-- Mid-session edit không thay snapshot hiện tại; Start tiếp theo dùng revision mới.
+- `PipelineController` tạo immutable session-owned prepared copy ≤64 MiB keyed bằng `AppearanceRevision` trước `core.start`; Core chỉ nhận read-only session-copy path và Core effective metadata quyết định App snapshot; revision mismatch/missing → Off.
+- Mid-session edit/replace/remove không thay snapshot hoặc active session copy; Start tiếp theo dùng revision/copy mới. Resolver giữ current + previous session copies và deferred cleanup tới khi scene/session/OBS references kết thúc.
+- Sau replace/remove giữa session, late OBS request/reload với active revision vẫn nhận đúng bytes của session copy; endpoint mở theo revision, không lookup source asset id/blur hoặc latest settings.
 - Golden fixtures chứng minh geometry không đổi, crop đúng content rect, ngoài pill alpha 0 và text/ticks không blur.
 - OBS payload cũ an toàn; endpoint revision mismatch/path attempt →404; SSE không có bytes ảnh.
 
@@ -97,7 +99,7 @@ Expected: C#/Node 0 failures, Release 0 errors, tracked build assets cập nhậ
 
 1. Clean self-contained publish theo release workflow hiện có; không đổi version hoặc tạo release chỉ để test.
 2. Mở app: Settings/deep-link/drawers/modals, theme/language, wallpaper restart và native menu.
-3. Chạy capture fixture: preview/in-game/OBS cùng revision/style; Start mới sau khi edit; OBS wallpaper URL tải từ loopback và không external request.
+3. Chạy capture fixture: preview/in-game/OBS cùng revision/style; replace/remove giữa session rồi gửi late OBS request/reload cho active revision và xác nhận vẫn đúng bytes; Start mới dùng revision/copy mới, current + previous retention và deferred cleanup đúng references; OBS wallpaper URL tải từ loopback và không external request.
 4. Dùng fake version harness cho What’s New auto/gates/CTA/manual; giữ UpdateModal exclusion nếu không có release mới thật.
 5. Kiểm tra RCL build assets + original What’s New illustration + overlay-feed trong gói publish.
 6. Ghi commands/results và mọi phần chưa kiểm tra; không suy runtime acceptance từ file presence.

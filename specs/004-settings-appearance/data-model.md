@@ -16,7 +16,7 @@ Mọi field có default để file trước feature deserialize không đổi be
 | `AppearanceRevision` | `int = 0` | Giá trị âm →0 khi sanitize. Tăng khi Glass/wallpaper thay đổi; không tăng cho theme/language/What’s New. Tràn int → lỗi update, không wrap về cache cũ. |
 | `LastSeenWhatsNewVersion` | `string? = null` | Full assembly version đã dismiss/CTA; không phải display tag và không tự ghi khi render. |
 
-`Theme` và UI language không được thêm vào `AppSettings` trong feature này: tiếp tục WebView localStorage/I18nService hiện có.
+`Theme` và UI language không được thêm vào `AppSettings` trong feature này: tiếp tục WebView localStorage/I18nService hiện có. Stored `light`/`dark`/`system` preference phải được giữ nguyên; `system` chỉ là fallback khi chưa có theme preference. Theme-preservation tests thuộc theme/UI layer với storage được seed, không thuộc `AppSettingsServiceTests`.
 
 ## `WallpaperAssetInfo`
 
@@ -28,16 +28,34 @@ Mọi field có default để file trước feature deserialize không đổi be
 | `LengthBytes` | `long` | Kích thước normalized/prepared PNG, `1..67.108.864` bytes (64 MiB); input nguyên gốc tối đa 10 MB. |
 | `ContentType` | `string = "image/png"` | Chỉ normalized PNG được persist/serve. |
 
-### Asset lifecycle
+### Source asset lifecycle
 
-`none → importing → validated → prepared(asset,blur) → active(session revision) → removed`.
+`none → importing → validated → prepared(asset,blur) → selected → removed`.
 
 - Import: temp file → signature/decode/dimensions validation → normalize → atomic move → settings update. Settings failure xóa asset mới, giữ cũ.
-- Replace: cùng sequence; asset cũ chỉ bị xóa sau settings update thành công.
-- Remove: clear settings trước, sau đó delete asset; file orphan không được rediscovery/load.
-- Missing/corrupt ở Start: log/toast + snapshot no-wallpaper; capture tiếp tục.
+- Replace: cùng sequence; source asset cũ và prepared variants của nó chỉ bị xóa sau settings update thành công. Không xóa session copies.
+- Remove: clear settings trước, sau đó delete source asset/prepared variants; file orphan không được rediscovery/load. Active/previous session copies vẫn giữ lifecycle độc lập bên dưới.
+- Missing/corrupt source ở Start: log/toast + snapshot no-wallpaper; capture tiếp tục. Missing/corrupt source sau Start không ảnh hưởng session copy đã sở hữu.
 - Input formats: PNG/JPEG; WebP/unsupported/sai signature/quá 10 MB hoặc 4096×4096 → reject trước settings update.
 - Normalized/prepared PNG vượt 64 MiB → reject/fallback; giữ tối đa hai prepared variants/asset (tối đa 128 MiB disk cache trên asset), evict variant cũ hơn theo LRU trước khi tạo variant mới.
+
+## `SessionWallpaperCopy` — immutable App-owned copy per appearance revision
+
+| Field | Type/default | Validation và semantics |
+|---|---|---|
+| `Revision` | `int` | Key bắt buộc khớp `AppearanceRevision` của session; cùng revision chỉ tới cùng bytes immutable. |
+| `LengthBytes` | `long` | PNG `1..67.108.864` bytes (64 MiB), kiểm tra trước khi session sở hữu. |
+| `Path` | `string` | App-only read-only path gửi cho Core; không serialize vào `OverlayFrame`/OBS và không nhận từ Core. |
+| `Retention` | `current/previous/pending-delete` | Resolver giữ tối đa current + previous session copies; pending-delete không nhận read/session mới. |
+
+### Session-copy lifecycle
+
+`none → preparing(revision) → current(session) → previous → pending-delete → removed`.
+
+- `PipelineController` chọn `(asset id, blur)` từ settings đã sanitize rồi gọi prepare/copy trước `core.start`. Start thành công chuyển copy/lease cho immutable session snapshot; Start failure cleanup copy chưa được sở hữu mà không đụng current/previous.
+- Core nhận read-only session-copy path, decode trước session loop và không giữ lock hoặc quyền delete. App/OBS không resolve lại source asset id/blur.
+- New Start chuyển current thành previous và loại copy cũ hơn khỏi resolver. Physical delete của copy pending-delete chỉ chạy sau khi scene/session references và mọi OBS response/stream đang mở kết thúc; file pending-delete không thể được rediscovery.
+- Replace/remove giữa session chỉ đổi source/settings cho Start tiếp theo, không mutate/delete active session copy. Late OBS request theo active revision vẫn đọc cùng bytes sau khi source asset đã bị thay/xóa.
 
 ## `OverlayAppearanceSnapshot` — App-owned, immutable per session
 
@@ -47,15 +65,15 @@ Mọi field có default để file trước feature deserialize không đổi be
 | `Strength` | `int = 60` | Clamp `0..100`. |
 | `Fit` | `string = "fill"` | Cùng enum `AppearancePreference.WallpaperFit`. |
 | `Opacity` | `int = 25` | Clamp `0..100`. |
-| `Blur` | `int = 8` | Clamp `0..24`; chọn prepared variant tương ứng. |
+| `Blur` | `int = 8` | Clamp `0..24`; chọn session copy của prepared variant tương ứng. |
 | `Fade` | `bool = true` | Không đổi trong session. |
-| `Revision` | `int = 0` | Bắt buộc khớp session; cache/OBS URL dùng giá trị này. |
-| `WallpaperAssetId` | `string? = null` | App-validated id; null → base pill/no URL. Không serialize filesystem path. |
+| `Revision` | `int = 0` | Bắt buộc khớp session copy; cache/OBS URL dùng giá trị này. |
+| `HasWallpaper` | `bool = false` | Chỉ true khi revision khớp, Core `hasWallpaper=true` và session copy còn hợp lệ; false → base pill/no URL. Không có path/asset id trong snapshot. |
 
-- Tạo sau prepare và trước `core.start`; không mutate sau khi session bắt đầu.
-- `PipelineController` giữ App snapshot; Core có snapshot riêng từ JSON. `frame.translated` trả effective appearance metadata + revision + `hasWallpaper`, không trả path/asset id. App chỉ ghép asset của session khi revision khớp và `hasWallpaper=true`; nếu Core fallback no-wallpaper thì App/OBS cũng fallback.
-- `OverlayFrame.Appearance` optional/null → Off cho frames/tests cũ. Payload rỗng vẫn clear và không cần asset.
-- Mid-session settings update tạo snapshot mới cho lần Start sau, không ghi đè snapshot hiện tại.
+- Tạo sau prepare session copy và trước `core.start`; không mutate sau khi session bắt đầu. Snapshot/session giữ retention lease của copy.
+- `PipelineController` giữ App snapshot; Core có snapshot riêng từ JSON. `frame.translated` trả effective appearance metadata + revision + `hasWallpaper`, không trả path/asset id. App chỉ đặt `HasWallpaper=true` khi revision khớp và session copy tương ứng tồn tại; nếu Core fallback no-wallpaper thì App/OBS cũng fallback.
+- `OverlayFrame.Appearance` optional/null → Off cho frames/tests cũ. Payload rỗng vẫn clear và không cần session copy.
+- Mid-session settings update/replace/remove tạo snapshot và copy mới cho lần Start sau, không ghi đè snapshot/copy hiện tại.
 
 ## `SettingsSection`
 
@@ -101,8 +119,9 @@ Manifest khởi tạo cho assembly version hiện tại khi implement; mọi rel
 
 ## Cache invariants
 
-- Prepared source key: `(WallpaperAssetId, WallpaperBlur)`; mỗi variant ≤64 MiB và tối đa hai variants/asset (≤128 MiB disk cache).
+- Prepared source key: `(WallpaperAssetId, WallpaperBlur)`; mỗi variant ≤64 MiB và tối đa hai variants/asset (≤128 MiB disk cache). Source eviction không được xóa session copies.
+- Session copy key: `AppearanceRevision`; mỗi immutable PNG ≤64 MiB và resolver giữ tối đa current + previous session copies. Copy pending-delete không nhận read mới và chỉ được xóa physical sau khi scene/session/OBS stream references kết thúc.
 - Native render surface key: `(Revision, content width, content height, Glass, Blur)`.
 - Mỗi native process tối đa hai content-sized RGBA surfaces; mọi tile/additional cache có explicit byte bound.
 - 1080p acceptance: Appearance delta ≤64 MB tổng App + Core và ≤64 MB OBS decoded + GPU estimate.
-- Resize/revision change dispose/revoke surface cũ theo ownership; không giữ stream/object URL sau dispose.
+- Resize/revision change dispose/revoke surface cũ theo ownership; không giữ stream/object URL sau dispose. Session-copy lease chỉ release theo retention policy ở trên, không theo source `WallpaperAssetId`.

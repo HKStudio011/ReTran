@@ -138,7 +138,7 @@ Thêm các giá trị optional vào `settings.json` để file cũ deserialize �
 
 | Nhóm | Giá trị | Default khi thiếu |
 |---|---|---|
-| Theme | `light`, `dark`, `system` trong `localStorage` hiện có | `system` |
+| Theme | `light`, `dark`, `system` trong `localStorage` hiện có | `system` chỉ khi chưa có preference; giữ nguyên preference đã lưu |
 | Glass | `off`, `transparent`, `frosted` | `off` |
 | Glass strength | số nguyên 0–100 | `60`, inert khi Off |
 | Wallpaper asset | id do App sinh, không phải path do user nhập | `null` |
@@ -148,7 +148,7 @@ Thêm các giá trị optional vào `settings.json` để file cũ deserialize �
 | Wallpaper fade | boolean | `true` |
 | What’s New | full assembly version đã xem gần nhất | `null` |
 
-- Theme/language giữ storage và behavior hiện tại. **User đã chọn Light/Dark/System chỉ áp cho WebView.** Menu nổi native và preview/in-game/OBS giữ pill/text tương phản tối hiện tại và chỉ chia sẻ **glass/wallpaper**, tránh làm chữ mất tương phản trên game.
+- Theme/language giữ storage và behavior hiện tại. **Stored Light/Dark/System preference không bị migrate hoặc reset; System chỉ là fallback khi chưa có theme preference.** Theme-preservation tests seed WebView storage ở theme/UI layer, không đặt trong `AppSettingsServiceTests`. **User đã chọn Light/Dark/System chỉ áp cho WebView.** Menu nổi native và preview/in-game/OBS giữ pill/text tương phản tối hiện tại và chỉ chia sẻ **glass/wallpaper**, tránh làm chữ mất tương phản trên game.
 - **Localization không mở rộng trong feature này:** UI language tiếp tục đổi các control WebView; menu nổi vốn đã nhận `I18nService` nên tiếp tục dùng cùng ngôn ngữ app. Preview/in-game/OBS chỉ render source/translated text, không có chrome hoặc chuỗi UI mới cần localize và không thêm kênh resource ngôn ngữ vào Core/OBS.
 - Giá trị lạ do sửa tay JSON được sanitize ở boundary: enum lạ → Off/Fill, số ngoài range → clamp, asset không tồn tại → không vẽ wallpaper. Không ghi defaults đè lên file khi chỉ Load.
 - Preset đề xuất khi user bật Frosted lần đầu: strength 60%, opacity 25%, blur candidate 8 px, fade bật. What’s New chỉ mở Appearance, không tự ghi preset.
@@ -167,9 +167,12 @@ Thêm các giá trị optional vào `settings.json` để file cũ deserialize �
 - RCL dùng `InputFile`; không reference MAUI `FilePicker`. Một UI contract do App implement xử lý import, đọc và xóa asset.
 - Chấp nhận PNG/JPEG, tối đa 10 MB và 4096×4096 px. Kiểm tra signature/decode/dimensions, không chỉ extension. Không thêm WebP cho tới khi có decoder dùng chung cho native.
 - App normalize/re-encode ảnh đã chọn thành PNG do app sở hữu dưới `%LOCALAPPDATA%\ReTran\appearance\`, tên file là id ngẫu nhiên. Mỗi normalized/prepared PNG tối đa 64 MiB; giữ tối đa hai prepared variants/asset (tối đa 128 MiB disk cache trên asset hiện hành). Không ghi đè file nguồn và không giữ path ngoài do user chọn.
-- Import ghi file tạm → validate/normalize → move nguyên tử → update settings. Nếu settings update lỗi, xóa asset mới và giữ asset/settings cũ. Xóa wallpaper: update settings trước, sau đó xóa asset; orphan không được load lại.
-- WebView nhận image bằng stream/object URL có vòng đời rõ ràng; không base64 vào `AppSettings`. Revoke object URL khi thay asset/dispose.
-- Core nhận path **read-only của asset đã chuẩn bị** trong `core.start`; không biết thư mục gốc từ input user và không ghi/xóa asset. Feed server tự resolve asset của session, không phục vụ arbitrary path/query.
+- Import ghi file tạm → validate/normalize → move nguyên tử → update settings. Nếu settings update lỗi, xóa asset mới và giữ asset/settings cũ. Replace/remove chỉ đổi settings và xóa **source asset/prepared variants không còn được settings tham chiếu** sau khi update thành công; thao tác này không được xóa session copies.
+- Trước mỗi `core.start`, `PipelineController` chọn prepared variant và tạo một **immutable session-owned prepared copy** dưới `%LOCALAPPDATA%\ReTran\appearance\sessions\`, keyed bằng `AppearanceRevision`. Mỗi copy là PNG ≤64 MiB, được kiểm tra trước khi gắn vào session; cùng revision phải chỉ tới cùng nội dung immutable.
+- Core nhận read-only path của session copy, không biết thư mục nguồn từ input user và không ghi/xóa file. App snapshot giữ ownership/lease của copy; `OverlayFrame` chỉ cần `HasWallpaper`, không mang path hoặc asset id.
+- Session-copy resolver giữ tối đa copies của **current + previous capture sessions** cho late reads. Khi một copy ra khỏi retention window, nó không nhận session/read mới; physical delete được hoãn tới khi scene/session references và các OBS responses đang mở đều kết thúc. Một file pending-delete không được quay lại resolver.
+- Replace/remove giữa session chỉ áp cho session tiếp theo và không thay bytes hay xóa active session copy. OBS mở copy theo revision của frame đã xác nhận, không resolve lại `WallpaperAssetId`/blur từ latest settings, nên late request hoặc reload vẫn nhận đúng wallpaper của session đang chạy.
+- WebView nhận image bằng stream/object URL có vòng đời rõ ràng; không base64 vào `AppSettings`. Revoke object URL khi thay asset/dispose. Feed server không phục vụ arbitrary path/query.
 
 ### 6.4 Preview và save behavior
 
@@ -183,13 +186,13 @@ Thêm các giá trị optional vào `settings.json` để file cũ deserialize �
 
 ### 7.1 Snapshot và ranh giới App/Core
 
-Một `OverlayAppearanceSnapshot` theo session chứa mode, strength, fit, opacity, blur, fade, revision và tham chiếu asset đã chuẩn bị. Snapshot là immutable sau khi Start thành công.
+Một `OverlayAppearanceSnapshot` theo session chứa mode, strength, fit, opacity, blur, fade, revision và `HasWallpaper`. Snapshot là immutable sau khi Start thành công, không chứa path/asset id và giữ retention lease tới session copy theo revision.
 
-1. `PipelineController` đọc settings, sanitize và chuẩn bị asset trước `core.start`.
-2. Request gửi style metadata + read-only path cho Core. Không gửi bytes ảnh qua stdio.
+1. `PipelineController` đọc settings, sanitize, chuẩn bị variant và tạo immutable session-owned copy keyed bằng `AppearanceRevision` trước `core.start`.
+2. Request gửi style metadata + read-only session-copy path cho Core. Không gửi bytes ảnh qua stdio; Core không có quyền mutate/delete copy.
 3. Core parse vào type Core-owned, validate/clamp và giữ trong `AnnotSnapshot`; field vắng → Off để client cũ tương thích.
-4. App giữ snapshot tương ứng của session và gắn vào `OverlayFrame` khi nhận `frame.translated`. Core không được trả arbitrary file path để App/OBS sử dụng.
-5. Native overlay và OBS chỉ đọc snapshot từ `OverlayFrame`; đổi settings giữa phiên không thay snapshot này.
+4. App giữ snapshot/lease tương ứng của session và gắn vào `OverlayFrame` khi nhận `frame.translated`. Core chỉ trả effective metadata + `hasWallpaper`, không trả path/asset id; App chỉ đặt `HasWallpaper` khi revision khớp và copy còn hợp lệ.
+5. Native overlay và OBS chỉ đọc snapshot từ `OverlayFrame`; đổi settings hoặc replace/remove source giữa phiên không thay snapshot/copy này. OBS mở copy theo revision sau khi validate frame, không lookup source id/blur.
 
 Không tạo assembly DTO chung mới cho Core. JSON là boundary; App/Core có test đối chiếu cùng fixtures.
 
@@ -214,7 +217,7 @@ Không tạo assembly DTO chung mới cho Core. JSON là boundary; App/Core có 
 ### 7.4 Preview Core
 
 - `AnnotSnapshot` giữ appearance của session; `FrameAnnotator` dùng cùng thứ tự fill/crop/border/ticks/text như native.
-- Blur được đọc từ asset App đã xử lý; Core không chạy blur filter trong annotate loop.
+- Blur được đọc từ immutable session copy App đã xử lý; Core không chạy blur filter trong annotate loop và không lookup source asset trong session.
 - Benchmark lại chính đường `FrameAnnotator` với ~60 box cho Off, Transparent và Frosted + wallpaper.
 
 ### 7.5 OBS payload và assets
@@ -240,9 +243,10 @@ Payload mở rộng có appearance metadata nhỏ, ví dụ:
 }
 ```
 
-- Không có `blur` trong URL/payload vì asset tại revision đã là biến thể đúng blur; URL không chứa filesystem path.
+- Không có `blur` trong URL/payload vì session copy tại revision đã là biến thể đúng blur; URL không chứa filesystem path/asset id.
 - Appearance vắng/không hợp lệ → Off; payload cũ vẫn render. Payload rỗng xóa scene như hiện tại.
-- Wallpaper được serve cùng loopback origin, có content type/length giới hạn, cache theo revision và không external network. Browser cache ảnh theo URL; SSE không mang bytes ảnh.
+- Wallpaper được serve cùng loopback origin từ immutable session copy sau khi endpoint xác nhận revision của latest frame. Server mở copy theo revision từ current/previous retention, không resolve source id/blur hoặc latest settings; content type/length giới hạn 64 MiB, cache theo revision và không external network.
+- Replace/remove giữa session phải có regression chứng minh late OBS request/reload vẫn nhận đúng bytes của active revision. Copy rồi retention window chỉ bị physical-delete sau khi scene/session/open-response references kết thúc. Browser cache ảnh theo URL; SSE không mang bytes ảnh.
 - `overlay.js` dùng cùng content rect, pill rect và crop mapping như native; resize gom qua `requestAnimationFrame` như hiện tại. Không dùng `backdrop-filter` để giả blur scene.
 
 ## 8. What’s New
@@ -295,17 +299,17 @@ Một helper thuần nhận snapshots và quyết định eligibility; MainLayou
 - Existing `UiSettingsContractTests` và runtime smokes được cập nhật nhưng vẫn chứng minh Translation/LLM/OCR/Overlay/System giữ behavior.
 - Đổi tab giữ draft, không tăng catalog/schema calls; đóng/mở lại đọc persisted state.
 - Keyboard/focus trap/restore, Escape/backdrop, responsive rail→tabs, reduced motion và `/settings` deep-link.
-- File cũ giữ Off/System và round-trip mọi field; invalid enum/range/asset không crash hoặc ghi defaults khi Load.
-- Import PNG/JPEG hợp lệ; reject sai signature, quá size/dimensions; replace/remove atomic; settings failure giữ asset cũ; missing/corrupt asset fallback.
+- File cũ giữ Glass Off/no wallpaper và round-trip mọi Appearance field; stored Light/Dark/System preference được giữ, System chỉ khi chưa có preference. Theme/UI tests seed storage cho init/apply/reload; AppSettings tests không sở hữu theme. Invalid enum/range/asset không crash hoặc ghi defaults khi Load.
+- Import PNG/JPEG hợp lệ; reject sai signature, quá size/dimensions; replace/remove source atomic; settings failure giữ asset cũ; missing/corrupt source ở Start fallback. Replace/remove giữa session không xóa active/previous session copies.
 - Fill/Fit/Stretch, opacity/fade/strength có pure fixtures và visual smoke ở cả Light/Dark trên WebView; native/result surfaces được kiểm tra giữ palette tối khi WebView đổi theme.
 
 ### Preview/native/OBS
 
-- `core.start` snapshot đúng; mid-session edit chỉ áp session tiếp theo; client cũ thiếu appearance → Off.
+- `core.start` snapshot và immutable session copy đúng revision; mid-session edit/replace/remove chỉ áp session tiếp theo và không xóa active copy; client cũ thiếu appearance → Off.
 - Cùng fixtures cho App/Core/JS: Off, Transparent, Frosted có/không wallpaper; Fill/Fit/Stretch; fade; paragraph/pill-grow; corner ticks on/off.
 - Geometry trước/sau style không đổi ở viewport 16:9, vuông, resize và content letterbox.
 - Vùng ngoài pill giữ alpha 0; text/border/ticks không bị blur; ảnh liền mạch theo content rect.
-- OBS payload cũ/malformed appearance an toàn; wallpaper cache theo revision, không arbitrary file read/external request và không image bytes trong SSE.
+- OBS payload cũ/malformed appearance an toàn; late request/reload sau replace/remove vẫn trả đúng active session-copy bytes; current + previous retention và deferred cleanup sau references; không source id/blur lookup, arbitrary file read/external request hoặc image bytes trong SSE.
 - Perf evidence đạt các gate ở §9 trước khi chốt default Frosted/blur.
 
 ### What’s New

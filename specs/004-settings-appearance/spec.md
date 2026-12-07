@@ -38,7 +38,7 @@ Người dùng chọn Light/Dark/System cho WebView, bật Off/Transparent/Frost
 
 **Acceptance Scenarios**:
 
-1. **Given** settings từ phiên bản trước, **When** mở app mới, **Then** giao diện giữ Off/System và không có wallpaper hoặc Frosted được tự bật.
+1. **Given** settings từ phiên bản trước, **When** mở app mới, **Then** Glass giữ Off và không có wallpaper/Frosted được tự bật; stored Light/Dark/System preference của WebView được giữ nguyên, còn `System` chỉ được dùng khi chưa có theme preference.
 2. **Given** Frosted được chọn lần đầu, **When** dùng preset đề xuất, **Then** strength là 60%, wallpaper opacity 25%, blur candidate 8 px và fade bật; giá trị blur cuối cùng chỉ được chấp nhận sau performance gate.
 3. **Given** wallpaper hợp lệ, **When** đổi Fill/Fit/Stretch/opacity/blur/fade, **Then** WebView và preview phản ánh lựa chọn; menu nổi dùng cùng vật liệu trong panel/chip.
 4. **Given** WebView đang Light, **When** quan sát menu nổi, **Then** menu vẫn giữ palette tối tương phản; Light/Dark/System không đổi palette của các bề mặt kết quả.
@@ -63,6 +63,7 @@ Người dùng bắt đầu capture và thấy cùng Glass + wallpaper trong res
 4. **Given** Frosted trên in-game/OBS, **When** render, **Then** blur áp cho wallpaper đã chuẩn bị trong pill, không được mô tả hoặc triển khai như blur game/scene.
 5. **Given** wallpaper bị xóa/hỏng sau khi đã lưu, **When** bắt đầu session, **Then** capture vẫn chạy với base pill và lỗi được báo/ghi nhận thay vì làm pipeline dừng.
 6. **Given** payload cũ hoặc thiếu appearance, **When** OBS nhận frame, **Then** nó dùng Off tương thích và vẫn giữ behavior hiện tại.
+7. **Given** một session đang chạy với wallpaper và source asset bị replace/remove giữa session, **When** OBS kết nối muộn hoặc reload bằng active revision, **Then** endpoint vẫn trả đúng bytes của immutable session copy; session hiện tại không đổi style và Start tiếp theo mới dùng settings/copy mới.
 
 ---
 
@@ -88,7 +89,7 @@ Sau khi cài hoặc nâng cấp lên một phiên bản có nội dung giới th
 
 - Chuyển tab trong lúc OCR/LLM catalog đang tải hoặc một save đang chạy không được tạo thêm request hoặc mất kết quả callback.
 - Wallpaper 0% opacity, strength 0/100, blur 0, ảnh panorama/portrait, pill rất nhỏ và pill-grow vẫn phải có fallback đọc được.
-- Asset bị thay/xóa giữa hai session không được cung cấp arbitrary file path cho preview hoặc OBS.
+- Asset bị replace/remove giữa session không được cung cấp arbitrary file path cho preview/OBS, không được xóa active session copy và không được làm late OBS request/reload của active revision mất wallpaper.
 - Thay đổi viewport/content size chỉ được tạo lại cache theo revision/size có giới hạn, không phát sinh cache tăng vô hạn.
 - Một OBS client kết nối muộn nhận style của session hiện tại; payload rỗng vẫn xóa scene như trước.
 - Nếu auto What’s New đang mở mà capture/update bắt đầu từ tray, dialog tự nhường workflow và chưa bị đánh dấu là đã xem.
@@ -103,16 +104,16 @@ Sau khi cài hoặc nâng cấp lên một phiên bản có nội dung giới th
 - **FR-002**: Chuyển mục MUST giữ draft, async state và request lifecycle; đóng/mở lại MUST đọc persisted state với semantics hiện tại.
 - **FR-003**: Mọi hành vi Translation/LLM/OCR/Overlay/System, setup rerun, update và DI singleton identity hiện có MUST được giữ nguyên.
 - **FR-004**: Settings MUST hỗ trợ keyboard/focus containment/restore, Escape/backdrop close, reduced motion và deep-link `/settings` tới cùng modal.
-- **FR-005**: File settings cũ MUST mặc định Glass Off, không wallpaper và theme System; app MUST NOT tự bật Frosted hoặc đổi theme của native/result surfaces.
+- **FR-005**: File settings cũ MUST mặc định Glass Off và không wallpaper; stored Light/Dark/System preference của WebView MUST được giữ nguyên, chỉ dùng System khi chưa có theme preference. App MUST NOT tự bật Frosted, migrate theme vào AppSettings hoặc đổi theme của native/result surfaces.
 - **FR-006**: Appearance MUST cung cấp Light/Dark/System cho WebView, Glass Off/Transparent/Frosted, strength 0–100 và preset 60%; Off + wallpaper giữ base surface solid và blend ảnh theo opacity, không glass blur/translucency; menu nổi/result surfaces giữ palette tối tương phản.
 - **FR-007**: Wallpaper MUST hỗ trợ PNG/JPEG tối đa 10 MB và 4096×4096, Fill/Fit/Stretch, opacity 0–100 với default 25, blur 0–24 với candidate 8 và fade default on.
-- **FR-008**: Wallpaper import/replace/remove MUST validate nội dung, dùng app-owned assets, giữ mỗi normalized/prepared PNG ≤64 MiB và tối đa hai prepared variants/asset, tránh ghi đè dữ liệu cũ khi lỗi và không lưu bytes ảnh trong settings hoặc frame payload.
+- **FR-008**: Wallpaper import/replace/remove MUST validate nội dung, dùng app-owned assets, giữ mỗi normalized/prepared PNG ≤64 MiB và tối đa hai prepared variants/asset, tránh ghi đè dữ liệu cũ khi lỗi và không lưu bytes ảnh trong settings hoặc frame payload. Replace/remove MUST NOT xóa active/previous session copies.
 - **FR-009**: Appearance changes MUST preview ngay trên WebView/menu nổi; lỗi lưu MUST rollback về giá trị persisted gần nhất và báo lỗi.
-- **FR-010**: Preview/in-game/OBS MUST dùng cùng immutable style snapshot theo capture session; thay đổi giữa session chỉ áp cho session tiếp theo.
+- **FR-010**: Preview/in-game/OBS MUST dùng cùng immutable style snapshot theo capture session; `PipelineController` MUST tạo immutable session-owned prepared wallpaper copy ≤64 MiB keyed bằng `AppearanceRevision` trước Start. Thay đổi/replace/remove giữa session chỉ áp cho session tiếp theo; resolver giữ tối đa current + previous copies và deferred cleanup tới khi scene/session/OBS references kết thúc.
 - **FR-011**: Wallpaper trên result surfaces MUST layout theo content rect và chỉ lộ qua result pill; vùng ngoài pill giữ alpha 0 và các box dùng crop tương ứng vị trí.
 - **FR-012**: Frosted trên native/OBS MUST làm mờ wallpaper đã chuẩn bị trong pill/panel, không làm mờ game/scene; geometry, font-fit, pill-grow, alignment, inset, text và corner ticks MUST giữ nguyên.
-- **FR-013**: Blur/scaling MUST được chuẩn bị/cache ngoài frame loop với revision/size bounds; missing/corrupt asset MUST fallback base pill và không chặn capture.
-- **FR-014**: OBS MUST tương thích payload cũ/thiếu appearance, chỉ tải wallpaper từ app-controlled session asset qua loopback và không gửi bytes ảnh trong SSE.
+- **FR-013**: Blur/scaling MUST được chuẩn bị/cache ngoài frame loop với revision/size bounds; missing/corrupt source asset ở Start MUST fallback base pill và không chặn capture, còn session copy đã sở hữu MUST tiếp tục phục vụ session hiện tại.
+- **FR-014**: OBS MUST tương thích payload cũ/thiếu appearance, chỉ tải wallpaper bằng revision từ app-controlled immutable session copy qua loopback, không lookup source id/blur hoặc nhận path/asset id từ Core và không gửi bytes ảnh trong SSE. Late request/reload sau replace/remove MUST vẫn nhận đúng active-session wallpaper.
 - **FR-015**: What’s New MUST có nội dung local theo đúng version với 1–3 feature rows đủ cả hai ngôn ngữ, tự mở tối đa một lần sau fresh install/upgrade khi eligible và cho phép xem lại từ Settings → Hệ thống.
 - **FR-016**: Auto-show MUST nhường setup/update/LLM startup/capture/dialog khác; dismiss/CTA ghi version đã xem, downgrade/no-content không auto-show và persistence failure không khóa dialog.
 - **FR-017**: “Khám phá Appearance” MUST mở Settings → Giao diện; “Để sau” chỉ đóng; manual What’s New đóng xong quay lại section trước đó.
@@ -122,9 +123,9 @@ Sau khi cài hoặc nâng cấp lên một phiên bản có nội dung giới th
 
 ### Key Entities *(include if feature involves data)*
 
-- **Appearance Preference**: Lựa chọn theme, Glass, strength và wallpaper được lưu giữa các lần chạy; giá trị cũ tương thích Off/System.
-- **Wallpaper Asset**: Ảnh PNG do app sở hữu sau khi validate/normalize, có id, kích thước, revision và các biến thể được chuẩn bị theo blur.
-- **Capture Session Style**: Snapshot bất biến của Glass + wallpaper và revision cho một capture session, được preview/in-game/OBS dùng chung.
+- **Appearance Preference**: Lựa chọn theme, Glass, strength và wallpaper được lưu giữa các lần chạy; cấu hình cũ có Glass Off/no wallpaper, stored theme được giữ và System chỉ dùng khi chưa có preference.
+- **Wallpaper Asset**: Ảnh PNG do app sở hữu sau khi validate/normalize, có id, kích thước và tối đa hai source variants theo blur; replace/remove source không sở hữu session copies.
+- **Capture Session Style**: Snapshot bất biến của Glass + wallpaper và revision cho một capture session, được preview/in-game/OBS dùng chung; immutable prepared copy keyed bằng revision được giữ theo current/previous retention cho late OBS reads.
 - **What’s New State**: Current version, last-seen version và nội dung local tương ứng; quyết định auto/manual visibility.
 
 ## Success Criteria *(mandatory)*
@@ -133,9 +134,9 @@ Sau khi cài hoặc nâng cấp lên một phiên bản có nội dung giới th
 
 - **SC-001**: 100% năm Settings sections giữ draft khi đổi tab và không tạo thêm catalog/schema request chỉ vì navigation; toàn bộ workflow Settings regression đạt.
 - **SC-002**: 100% Settings controls tiếp cận được bằng bàn phím ở desktop/viewport hẹp; focus được khôi phục sau đóng và `/settings` mở cùng modal.
-- **SC-003**: 100% file settings trước feature mở với Off/System/no wallpaper; không có native/result palette đổi theo Light/Dark.
+- **SC-003**: 100% file settings trước feature mở với Glass Off/no wallpaper; 100% seeded Light/Dark/System preferences được giữ qua theme init/Appearance apply/reload và chỉ absent preference fallback System; không có native/result palette đổi theo Light/Dark.
 - **SC-004**: Wallpaper hợp lệ round-trip đúng mọi lựa chọn sau restart; 100% input sai signature, quá giới hạn hoặc hỏng bị từ chối mà không thay cấu hình cũ.
-- **SC-005**: Trong cùng session, preview/in-game/OBS có style revision giống nhau ở mọi frame; 100% thay đổi giữa session chỉ xuất hiện ở session tiếp theo.
+- **SC-005**: Trong cùng session, preview/in-game/OBS có style revision giống nhau ở mọi frame; 100% thay đổi/replace/remove giữa session chỉ xuất hiện ở session tiếp theo, active session copy không bị xóa và late OBS request/reload vẫn nhận đúng bytes; retention chỉ gồm current + previous copies và cleanup đợi references kết thúc.
 - **SC-006**: Với fixtures parity, vùng ngoài pill giữ alpha 0, geometry trước/sau style không đổi và wallpaper crop khớp content rect ở viewport 16:9, vuông và resize.
 - **SC-007**: Off + no wallpaper có frame-time delta ≤5%, không asset/cache mới hoặc steady growth; ba batch Core annotate liên tiếp đạt avg ≤40 ms @ ~60 box và scripted delta App + Core ≤0,5 logical core @10 fps cho mức được công bố.
 - **SC-008**: Native/WebView đạt p95 ≤66,7 ms @15 fps và OBS p95 ≤100 ms @10 fps ở fixture 1920×1080/~60 box; memory delta ≤64 MB App + Core và ≤64 MB OBS tại cùng fixture.
@@ -147,7 +148,7 @@ Sau khi cài hoặc nâng cấp lên một phiên bản có nội dung giới th
 ## Assumptions
 
 - Phạm vi chỉ Windows MAUI host và `ReTran.UI` RCL hiện tại; không tạo Linux/Web host hoặc project contracts riêng.
-- Light/Dark/System chỉ áp cho WebView; menu nổi và result surfaces giữ palette tối, còn UI language trên WebView/menu nổi giữ behavior hiện tại.
+- Light/Dark/System chỉ áp cho WebView; stored preference được giữ nguyên và System chỉ là fallback khi chưa có preference. Menu nổi và result surfaces giữ palette tối, còn UI language trên WebView/menu nổi giữ behavior hiện tại.
 - Wallpaper trên result surfaces chỉ nằm trong textbox; không có toàn-screen wallpaper hoặc true game/scene blur.
 - Preset blur 8 px là candidate, không phải giá trị được phép bỏ qua performance gate; thứ tự fallback là 8 → 4 → 2 px, nếu vẫn fail thì dừng trước merge để user quyết định.
 - Open item tổng RAM do OCR sidecar vẫn được ghi nhận; memory gate của feature là delta, không xóa open item đó.
