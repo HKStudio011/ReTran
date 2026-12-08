@@ -2,10 +2,12 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Rendering;
 using Microsoft.AspNetCore.Components.RenderTree;
 using Microsoft.AspNetCore.Components.Web;
+using Microsoft.AspNetCore.Components.Web.HtmlRendering;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.JSInterop;
@@ -151,6 +153,53 @@ public class UiSettingsContractTests
         Assert.False(SettingsModalContract.GetPrivateField<bool>(layout, "_settingsOpen"));
         Assert.Equal(generation, SettingsModalContract.GetPrivateField<int>(layout, "_sheetGeneration"));
         Assert.Null(fx.Navigation.LastLocation);
+    }
+
+    [Fact]
+    public async Task SettingsShell_GlobalModalPriority_UsesActualComponentMarkupAndGeneratedCss()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.Updates.UpdateInProgress = true;
+        fx.Setup.Step = SetupStep.Checking;
+        fx.Setup.NeedsSetupResult = true;
+        fx.Pipeline.LlmStartup = new LlmStartupInfo(
+            0, "priority-fixture.gguf", "loading", null, null, null, false, null)
+        {
+            Generation = 101,
+        };
+        fx.Navigation.SetCurrentLocation("http://localhost/?settings=translation");
+
+        string html = await fx.RenderLayoutHtmlAsync();
+        string css = await File.ReadAllTextAsync(Path.Combine(
+            FindRepositoryRoot(), "ReTran.UI", "wwwroot", "build", "assets", "styles.css"),
+            TestContext.Current.CancellationToken);
+
+        const string updateMarkup = "class=\"fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4\"";
+        const string setupMarkup = "class=\"fixed inset-0 flex items-center justify-center bg-black/50 p-4\" style=\"z-index: 60;\"";
+        const string llmMarkup = "class=\"rt-llm-startup-backdrop\"";
+        const string settingsMarkup = "class=\"rt-settings-modal open\" role=\"dialog\" aria-modal=\"true\"";
+        int updateIndex = RequireSingleMarkup(html, updateMarkup, "UpdateModal");
+        int setupIndex = RequireSingleMarkup(html, setupMarkup, "SetupModal");
+        int llmIndex = RequireSingleMarkup(html, llmMarkup, "LlmStartupModal");
+        int settingsIndex = RequireSingleMarkup(html, settingsMarkup, "SettingsModal");
+        Assert.True(updateIndex < setupIndex && setupIndex < llmIndex && llmIndex < settingsIndex,
+            "MainLayout must preserve the real Update/Setup/LLM/Settings composition order.");
+
+        Match updateClass = Regex.Match(updateMarkup, @"(?<![\w-])z-(?<value>\d+)(?![\w-])");
+        Match setupStyle = Regex.Match(setupMarkup, @"z-index:\s*(?<value>\d+)");
+        Assert.True(updateClass.Success && setupStyle.Success);
+        int updateZ = int.Parse(updateClass.Groups["value"].Value);
+        int setupZ = int.Parse(setupStyle.Groups["value"].Value);
+        Assert.Equal(updateZ, CssZIndex(css, $"z-{updateZ}"));
+        int llmZ = CssZIndex(css, "rt-llm-startup-backdrop");
+        int settingsZ = CssZIndex(css, "rt-settings-modal");
+
+        Assert.Equal(45, settingsZ);
+        Assert.Equal(50, updateZ);
+        Assert.Equal(60, setupZ);
+        Assert.Equal(65, llmZ);
+        Assert.True(settingsZ < updateZ && updateZ < setupZ && setupZ < llmZ,
+            $"Unexpected production priority: Settings={settingsZ}, Update={updateZ}, Setup={setupZ}, LLM={llmZ}.");
     }
 
     [Fact]
@@ -428,6 +477,23 @@ public class UiSettingsContractTests
         await fx.WaitUntilAsync(() => fx.Setup.ForcedStarts.Contains(true));
     }
 
+    private static int RequireSingleMarkup(string html, string markup, string componentName)
+    {
+        int index = html.IndexOf(markup, StringComparison.Ordinal);
+        Assert.True(index >= 0, $"Actual {componentName} markup was not rendered: {markup}");
+        Assert.Equal(index, html.LastIndexOf(markup, StringComparison.Ordinal));
+        return index;
+    }
+
+    private static int CssZIndex(string css, string selector)
+    {
+        Match match = Regex.Match(css,
+            $@"\.{Regex.Escape(selector)}\{{[^}}]*\bz-index:(?<value>\d+)",
+            RegexOptions.CultureInvariant);
+        Assert.True(match.Success, $"Generated CSS has no z-index rule for .{selector}.");
+        return int.Parse(match.Groups["value"].Value);
+    }
+
     private static MainLayout CreateLayout(SettingsTestHarness fx)
     {
         var layout = new MainLayout();
@@ -500,6 +566,9 @@ public class UiSettingsContractTests
             services.AddSingleton<IUpdateUi>(Updates);
             services.AddSingleton<NavigationManager>(Navigation);
             services.AddSingleton<IJSRuntime>(new FakeJsRuntime(JsModule));
+            services.AddSingleton<IErrorBoundaryLogger>(new NullErrorBoundaryLogger());
+            services.AddSingleton<IProfileStore>(new EmptyProfileStore());
+            services.AddSingleton<IProfileFileAdapter>(new NullProfileFileAdapter());
             Provider = services.BuildServiceProvider();
             Renderer = new SettingsTestRenderer(Provider, Provider.GetRequiredService<ILoggerFactory>());
         }
@@ -519,6 +588,16 @@ public class UiSettingsContractTests
 
         public Task<SettingsPanel> RenderPanelAsync() => Renderer.RenderAsync<SettingsPanel>();
         public Task<Settings> RenderPageAsync() => Renderer.RenderAsync<Settings>();
+
+        public async Task<string> RenderLayoutHtmlAsync()
+        {
+            await using var renderer = new HtmlRenderer(Provider, Provider.GetRequiredService<ILoggerFactory>());
+            return await renderer.Dispatcher.InvokeAsync(async () =>
+            {
+                HtmlRootComponent root = await renderer.RenderComponentAsync<MainLayout>(ParameterView.Empty);
+                return root.ToHtmlString();
+            });
+        }
 
         public Task InvokePanelAsync(SettingsPanel panel, string name, params object?[] args) =>
             Renderer.Dispatcher.InvokeAsync(async () =>
@@ -639,7 +718,7 @@ public class UiSettingsContractTests
     {
         public bool IsRunning { get; private set; }
         public SourceSelection? ActiveSource { get; private set; }
-        public LlmStartupInfo? LlmStartup => null;
+        public LlmStartupInfo? LlmStartup { get; set; }
         public bool ApplyOcrPairResult { get; set; } = true;
         public int OcrCatalogCalls { get; private set; }
         public int LlmCatalogCalls { get; private set; }
@@ -772,7 +851,7 @@ public class UiSettingsContractTests
 
     private sealed class FakeSetupWizard : ISetupWizardUi
     {
-        public SetupStep Step { get; } = SetupStep.Done;
+        public SetupStep Step { get; set; } = SetupStep.Done;
         public SetupMessage? Error => null;
         public SetupMessage? Notice => null;
         public IReadOnlyList<SetupCheckItem> Checks => [];
@@ -784,7 +863,7 @@ public class UiSettingsContractTests
         public string? ActiveLlm => null;
         public FlavorSwitchInfo? PendingFlavorSwitch => null;
         public bool CanSwitchToCpuFlavor => false;
-        public bool IsComplete => true;
+        public bool IsComplete => Step == SetupStep.Done;
         public bool IsRunning { get; set; }
         public bool SkippedForSession => false;
         public List<string> DeletedOcrModels { get; } = [];
@@ -792,7 +871,9 @@ public class UiSettingsContractTests
         public List<bool> ForcedStarts { get; } = [];
         public event Action? Changed;
 
-        public bool NeedsSetup() => false;
+        public bool NeedsSetupResult { get; set; }
+
+        public bool NeedsSetup() => NeedsSetupResult;
         public SetupOcrQuestionSnapshot GetOcrQuestionSnapshot() => throw new NotSupportedException();
         public Task<SetupLlmQuestionSnapshot> GetLlmQuestionSnapshotAsync(CancellationToken ct = default) =>
             throw new NotSupportedException();
@@ -836,7 +917,7 @@ public class UiSettingsContractTests
         public string Version => "0.3.0";
         public bool FeatureEnabled { get; set; } = true;
         public UpdateReleaseInfo? AvailableRelease { get; } = new("v9.9.9");
-        public bool UpdateInProgress => false;
+        public bool UpdateInProgress { get; set; }
         public bool IsFinalizing => false;
         public int DownloadPercent => 0;
         public int CheckCalls { get; private set; }
@@ -893,6 +974,35 @@ public class UiSettingsContractTests
         public ValueTask<TValue> InvokeAsync<TValue>(
             string identifier, CancellationToken cancellationToken, object?[]? args) =>
             ValueTask.FromResult((TValue)(object)module);
+    }
+
+    private sealed class NullErrorBoundaryLogger : IErrorBoundaryLogger
+    {
+        public ValueTask LogErrorAsync(Exception exception) => ValueTask.CompletedTask;
+    }
+
+    private sealed class EmptyProfileStore : IProfileStore
+    {
+        public Task<IReadOnlyList<ProfileContextInfo>> GetContextsAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<ProfileContextInfo>>([]);
+        public Task<IReadOnlyList<ProfileEntryInfo>> GetEntriesAsync(
+            string context, string? search, int limit, CancellationToken ct) => throw new NotSupportedException();
+        public Task<bool> UpdateEntryAsync(string context, string text, string src, string dst,
+            string translated, CancellationToken ct) => throw new NotSupportedException();
+        public Task<bool> DeleteEntryAsync(string context, string text, string src, string dst,
+            CancellationToken ct) => throw new NotSupportedException();
+        public Task<int> DeleteContextAsync(string context, CancellationToken ct) => throw new NotSupportedException();
+        public Task ExportAsync(Stream output, string? context, CancellationToken ct) => throw new NotSupportedException();
+        public Task<ProfileImportResult> ImportAsync(Stream input, CancellationToken ct) => throw new NotSupportedException();
+    }
+
+    private sealed class NullProfileFileAdapter : IProfileFileAdapter
+    {
+        public Task<Stream?> PickImportJsonAsync(string pickerTitle, CancellationToken ct) =>
+            Task.FromResult<Stream?>(null);
+        public Task<string> WriteExportAsync(string suggestedFileName,
+            Func<Stream, CancellationToken, Task> writeAsync, CancellationToken ct) => throw new NotSupportedException();
+        public void OpenExportFolder(string exportPath) { }
     }
 
     private sealed class SettingsTestRenderer(IServiceProvider services, ILoggerFactory loggerFactory)

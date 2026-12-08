@@ -132,8 +132,8 @@ test('settings modal turns the rail into reachable horizontal tabs on a narrow v
     await runBrowserContract('narrow', { width: 480 });
 });
 
-test('settings modal stays below update setup and llm priority layers', async () => {
-    await runBrowserContract('priority');
+test('settings modal uses the generated 45 priority layer', async () => {
+    await runBrowserContract('settings-priority');
 });
 
 test('settings modal suppresses transition and animation under reduced motion', async () => {
