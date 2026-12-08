@@ -57,7 +57,7 @@ public class AppWallpaperStoreTests
             typeof(string), typeof(CancellationToken));
     }
 
-    [Theory(Skip = "US2 T007")]
+    [Theory]
     [InlineData("png")]
     [InlineData("jpeg")]
     public async Task ImportAsync_ValidPngOrJpeg_NormalizesAndReturnsCallerOwnedReadOnlyPng(string format)
@@ -83,7 +83,7 @@ public class AppWallpaperStoreTests
         AssertPng(await ReadAllBytesAsync(opened), 7, 5);
     }
 
-    [Fact(Skip = "US2 T007")]
+    [Fact]
     public async Task ImportAsync_WrongSignature_RejectsAndLeavesNoFiles()
     {
         using var fx = new WallpaperStoreFixture();
@@ -95,7 +95,7 @@ public class AppWallpaperStoreTests
         Assert.Empty(fx.AllFiles());
     }
 
-    [Fact(Skip = "US2 T007")]
+    [Fact]
     public async Task ImportAsync_InputAbove10MiB_RejectsBeforeCreatingAnAsset()
     {
         using var fx = new WallpaperStoreFixture();
@@ -109,7 +109,7 @@ public class AppWallpaperStoreTests
         Assert.Empty(fx.AllFiles());
     }
 
-    [Theory(Skip = "US2 T007")]
+    [Theory]
     [InlineData(4097, 1)]
     [InlineData(1, 4097)]
     public async Task ImportAsync_DecodedDimensionAbove4096_RejectsAndLeavesNoFiles(int width, int height)
@@ -124,7 +124,7 @@ public class AppWallpaperStoreTests
         Assert.Empty(fx.AllFiles());
     }
 
-    [Fact(Skip = "US2 T007")]
+    [Fact]
     public async Task PrepareAsync_NormalizedSourceAbove64MiB_RejectsWithoutEvictingValidVariant()
     {
         using var fx = new WallpaperStoreFixture();
@@ -140,7 +140,7 @@ public class AppWallpaperStoreTests
         Assert.Equal(preparedBytes, await File.ReadAllBytesAsync(existing.Path));
     }
 
-    [Fact(Skip = "US2 T007")]
+    [Fact]
     public async Task OpenReadAsync_PreparedPngAbove64MiB_RejectsInsteadOfServingIt()
     {
         using var fx = new WallpaperStoreFixture();
@@ -152,7 +152,7 @@ public class AppWallpaperStoreTests
             fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
     }
 
-    [Theory(Skip = "US2 T007")]
+    [Theory]
     [InlineData("truncated")]
     [InlineData("bad-signature")]
     public async Task OpenReadAsync_CorruptPreparedPng_ThrowsInvalidDataInsteadOfServingBytes(string corruption)
@@ -181,7 +181,7 @@ public class AppWallpaperStoreTests
             fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
     }
 
-    [Fact(Skip = "US2 T007")]
+    [Fact]
     public async Task ImportAsync_InvalidReplacementCandidate_PreservesExistingSourceAndPreparedBytes()
     {
         using var fx = new WallpaperStoreFixture();
@@ -202,7 +202,7 @@ public class AppWallpaperStoreTests
         Assert.Equal(before[fx.RelativePath(prepared.Path)], await ReadAllBytesAsync(opened));
     }
 
-    [Fact(Skip = "US2 T007")]
+    [Fact]
     public async Task DeleteAsync_ReplacedSource_RemovesOnlyOldAssetAndKeepsNewAssetReadable()
     {
         using var fx = new WallpaperStoreFixture();
@@ -223,7 +223,7 @@ public class AppWallpaperStoreTests
         AssertPng(await ReadAllBytesAsync(opened), 9, 7);
     }
 
-    [Fact(Skip = "US2 T007")]
+    [Fact]
     public async Task DeleteAsync_KnownSource_IsIdempotentAndRemovesSourceAndPreparedVariantsOnly()
     {
         using var fx = new WallpaperStoreFixture();
@@ -245,7 +245,7 @@ public class AppWallpaperStoreTests
             fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
     }
 
-    [Fact(Skip = "US2 T007")]
+    [Fact]
     public async Task OpenReadAsync_MissingSource_ThrowsFileNotFound()
     {
         using var fx = new WallpaperStoreFixture();
@@ -257,7 +257,7 @@ public class AppWallpaperStoreTests
             fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
     }
 
-    [Fact(Skip = "US2 T007")]
+    [Fact]
     public async Task OpenReadAsync_CorruptSource_ThrowsInvalidDataInsteadOfServingBytes()
     {
         using var fx = new WallpaperStoreFixture();
@@ -269,7 +269,7 @@ public class AppWallpaperStoreTests
             fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
     }
 
-    [Theory(Skip = "US2 T007")]
+    [Theory]
     [InlineData("../outside.png")]
     [InlineData("..\\outside.png")]
     [InlineData("01234567-89ab-cdef-0123-456789abcdef")]
@@ -300,7 +300,7 @@ public class AppWallpaperStoreTests
             Assert.Equal(sentinelBytes, await File.ReadAllBytesAsync(sentinelPath));
     }
 
-    [Theory(Skip = "US2 T007")]
+    [Theory]
     [InlineData(-1)]
     [InlineData(25)]
     [InlineData(int.MaxValue)]
@@ -316,7 +316,7 @@ public class AppWallpaperStoreTests
         Assert.Equal(before, fx.AllFiles());
     }
 
-    [Fact(Skip = "US2 T007")]
+    [Fact]
     public async Task ImportAsync_FileNamePath_CannotChooseDestinationOrOverwriteCallerFile()
     {
         using var fx = new WallpaperStoreFixture();
@@ -337,7 +337,7 @@ public class AppWallpaperStoreTests
         Assert.NotEqual(Path.GetFullPath(callerPath), fullSource);
     }
 
-    [Fact(Skip = "US2 T007")]
+    [Fact]
     public async Task PrepareAsync_ThirdVariant_EvictsLeastRecentlyUsedAndKeepsOnlyTwo()
     {
         using var fx = new WallpaperStoreFixture();

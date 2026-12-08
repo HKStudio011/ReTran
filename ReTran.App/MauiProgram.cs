@@ -5,6 +5,7 @@ using Microsoft.Maui.LifecycleEvents;
 using ReTran_App.Core;
 using ReTran_App.Data;
 using ReTran_App.Services;
+using ReTran_App.Services.Appearance;
 using ReTran_App.Services.Diagnostics;
 using ReTran_App.Services.FloatingMenu;
 using ReTran_App.Services.OverlayFeed;
@@ -121,6 +122,8 @@ namespace ReTran_App
             builder.Services.AddSingleton<CoreProcessClient>();
             builder.Services.AddSingleton<ICorePeer>(sp => sp.GetRequiredService<CoreProcessClient>());
             builder.Services.AddSingleton<TranslationCache>();
+            builder.Services.AddSingleton<AppWallpaperStore>();
+            builder.Services.AddSingleton<IWallpaperStore>(sp => sp.GetRequiredService<AppWallpaperStore>());
             AddProfileServices(builder.Services);
             AddPipelineServices(builder.Services);
 
