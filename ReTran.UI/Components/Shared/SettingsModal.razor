@@ -152,21 +152,25 @@
 
     private async Task ReleaseFocusTrapAsync()
     {
-        ++_trapRevision;
+        int revision = ++_trapRevision;
         _trapPending = false;
         if (!_trapActive) return;
         _trapActive = false;
         string? ownerId = _activeFocusOwner;
         _activeFocusOwner = null;
+        ElementReference? returnFocus = ReturnFocus;
         if (ownerId is null) return;
         try { await Js.ReleaseFocusAsync(ownerId); }
         catch (Exception) { /* The module may already be unavailable during teardown. */ }
-        await RestoreReturnFocusAsync();
+        if (revision == _trapRevision && !Open && !_disposed)
+            await RestoreReturnFocusAsync(returnFocus);
     }
 
-    private async Task RestoreReturnFocusAsync()
+    private Task RestoreReturnFocusAsync() => RestoreReturnFocusAsync(ReturnFocus);
+
+    private async Task RestoreReturnFocusAsync(ElementReference? returnFocus)
     {
-        if (ReturnFocus is not ElementReference element || string.IsNullOrEmpty(element.Id)) return;
+        if (returnFocus is not ElementReference element || string.IsNullOrEmpty(element.Id)) return;
         try { await element.FocusAsync(); }
         catch (Exception) { /* A detached trigger must not prevent the modal from closing. */ }
     }

@@ -170,6 +170,44 @@ public class SettingsModalStateTests
                 argument is ElementReference element && element.Id == "settings-return-trigger"));
     }
 
+    [Fact]
+    public async Task SettingsModal_ReopenWhileReleasePending_DoesNotRestoreStaleFocus()
+    {
+        Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
+        IComponent modal = SettingsModalContract.CreateComponent(modalType);
+        var module = new DeferredFocusModule { DeferRelease = true };
+        var runtime = new RecordingFocusRuntime(module);
+        await using var service = new JsInteropService();
+        service.Initialize(runtime);
+        service.NotifyWebViewReady();
+        SettingsModalContract.SetInjected(modal, service);
+        var oldTrigger = new ElementReference("old-settings-trigger", new WebElementReferenceContext(runtime));
+        var newTrigger = new ElementReference("new-settings-trigger", new WebElementReferenceContext(runtime));
+        modalType.GetProperty("ReturnFocus")!.SetValue(modal, oldTrigger);
+        modalType.GetProperty("Open")!.SetValue(modal, true);
+
+        Task opening = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", true);
+        module.CompleteTrap();
+        await opening;
+        modalType.GetProperty("Open")!.SetValue(modal, false);
+        Task closing = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", false);
+        modalType.GetProperty("ReturnFocus")!.SetValue(modal, newTrigger);
+        modalType.GetProperty("Open")!.SetValue(modal, true);
+        Task reopening = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", false);
+        module.CompleteRelease();
+        await Task.WhenAll(closing, reopening);
+
+        Assert.Equal(2, module.TrapCalls);
+        Assert.Equal(1, module.ReleaseCalls);
+        Assert.True(SettingsModalContract.GetPrivateField<bool>(modal, "_trapActive"));
+        Assert.DoesNotContain(runtime.Calls, call =>
+            call.Identifier.Contains("focus", StringComparison.OrdinalIgnoreCase) &&
+            call.Arguments.Any(argument =>
+                Equals(argument, "old-settings-trigger") || Equals(argument, "new-settings-trigger") ||
+                argument is ElementReference element &&
+                (element.Id == "old-settings-trigger" || element.Id == "new-settings-trigger")));
+    }
+
     private static JsInteropService CreateDeferredFocusService(
         IComponent modal, DeferredFocusModule module)
     {
@@ -210,11 +248,15 @@ public class SettingsModalStateTests
     {
         private readonly TaskCompletionSource _trapCompletion = new(
             TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _releaseCompletion = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
 
         public int TrapCalls { get; private set; }
         public int ReleaseCalls { get; private set; }
+        public bool DeferRelease { get; set; }
 
         public void CompleteTrap() => _trapCompletion.TrySetResult();
+        public void CompleteRelease() => _releaseCompletion.TrySetResult();
 
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args)
         {
@@ -223,7 +265,11 @@ public class SettingsModalStateTests
                 TrapCalls++;
                 return new ValueTask<TValue>(WaitForTrapAsync<TValue>());
             }
-            if (identifier == "releaseFocus") ReleaseCalls++;
+            if (identifier == "releaseFocus")
+            {
+                ReleaseCalls++;
+                if (DeferRelease) return new ValueTask<TValue>(WaitForReleaseAsync<TValue>());
+            }
             return ValueTask.FromResult(default(TValue)!);
         }
 
@@ -236,6 +282,12 @@ public class SettingsModalStateTests
         private async Task<TValue> WaitForTrapAsync<TValue>()
         {
             await _trapCompletion.Task;
+            return default!;
+        }
+
+        private async Task<TValue> WaitForReleaseAsync<TValue>()
+        {
+            await _releaseCompletion.Task;
             return default!;
         }
     }
