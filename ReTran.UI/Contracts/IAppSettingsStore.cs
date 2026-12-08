@@ -6,12 +6,13 @@ namespace ReTran_App.Services;
 /// Translation settings persisted in <c>settings.json</c>: provider, language pair and an
 /// optional API key for providers that need one, plus game-overlay display options, the OCR
 /// model pair and engine parameter overrides requested on start, the pipeline rhythm, the
-/// merge-lines toggle and its thresholds, the floating desktop menu state, and the last
-/// capture source.
+/// merge-lines toggle and its thresholds, the floating desktop menu state, the last capture
+/// source, and glass/wallpaper preferences with their revision.
 /// Cài đặt dịch thuật lưu trong <c>settings.json</c>: nhà cung cấp, cặp ngôn ngữ và API key tùy
 /// chọn cho các nhà cung cấp cần key, kèm tùy chọn hiển thị overlay trên game, cặp model OCR,
 /// các tham số engine ghi đè yêu cầu khi start, nhịp pipeline, công tắc gộp dòng cùng các ngưỡng
-/// gộp, trạng thái menu nổi trên desktop, và nguồn capture đã dùng lần cuối.
+/// gộp, trạng thái menu nổi trên desktop, nguồn capture đã dùng lần cuối, và các tùy chọn
+/// glass/wallpaper cùng revision của chúng.
 /// </summary>
 /// <param name="Provider">Provider name, e.g. <c>google</c>. Tên nhà cung cấp, ví dụ <c>google</c>.</param>
 /// <param name="Src">Source language code, or <c>auto</c>. Mã ngôn ngữ nguồn, hoặc <c>auto</c>.</param>
@@ -66,6 +67,14 @@ namespace ReTran_App.Services;
 /// <param name="LlmSystemPrompt">System prompt override; <see langword="null"/> keeps the Hy-MT2 default (empty). System prompt ghi đè; <see langword="null"/> giữ mặc định Hy-MT2 (trống).</param>
 /// <param name="LlmUserPrompt">User prompt template override; <see langword="null"/> keeps the Hy-MT2 default. Template user prompt ghi đè; <see langword="null"/> giữ mặc định Hy-MT2.</param>
 /// <param name="OverlayCornerTicks">Stored preference for four corner ticks around overlay text boxes; defaults to <see langword="true"/> when omitted. Tùy chọn đã lưu cho bốn tick góc quanh hộp văn bản overlay; mặc định <see langword="true"/> khi field bị bỏ qua.</param>
+/// <param name="AppearanceGlass">Glass preference: <c>off</c>, <c>transparent</c> or <c>frosted</c>; omitted values default to <c>off</c>, and <see cref="AppearanceRules"/> maps invalid values to <c>off</c>. Tùy chọn glass: <c>off</c>, <c>transparent</c> hoặc <c>frosted</c>; giá trị bị bỏ qua mặc định là <c>off</c>, và <see cref="AppearanceRules"/> chuyển giá trị không hợp lệ thành <c>off</c>.</param>
+/// <param name="AppearanceGlassStrength">Glass strength from 0 to 100, defaulting to 60; <see cref="AppearanceRules"/> clamps out-of-range values. Cường độ glass từ 0 đến 100, mặc định 60; <see cref="AppearanceRules"/> kẹp giá trị ngoài phạm vi.</param>
+/// <param name="WallpaperAssetId">Wallpaper asset ID in GUID <c>N</c> format, or <see langword="null"/> for no wallpaper; invalid IDs become <see langword="null"/> when sanitized. ID asset wallpaper ở định dạng GUID <c>N</c>, hoặc <see langword="null"/> nếu không có wallpaper; ID không hợp lệ trở thành <see langword="null"/> khi chuẩn hóa.</param>
+/// <param name="WallpaperFit">Wallpaper fit: <c>fill</c>, <c>fit</c> or <c>stretch</c>; omitted or invalid values use <c>fill</c> after sanitization. Kiểu hiển thị wallpaper: <c>fill</c>, <c>fit</c> hoặc <c>stretch</c>; giá trị bị bỏ qua hoặc không hợp lệ dùng <c>fill</c> sau chuẩn hóa.</param>
+/// <param name="WallpaperOpacity">Wallpaper opacity percentage from 0 to 100, defaulting to 25; <see cref="AppearanceRules"/> clamps out-of-range values. Phần trăm độ mờ wallpaper từ 0 đến 100, mặc định 25; <see cref="AppearanceRules"/> kẹp giá trị ngoài phạm vi.</param>
+/// <param name="WallpaperBlur">Wallpaper blur in pixels from 0 to 24, defaulting to the performance-gate candidate value 8; <see cref="AppearanceRules"/> clamps out-of-range values. Độ blur wallpaper tính bằng pixel từ 0 đến 24, mặc định giá trị candidate chờ performance gate là 8; <see cref="AppearanceRules"/> kẹp giá trị ngoài phạm vi.</param>
+/// <param name="WallpaperFade">Whether wallpaper fades into the base surface at its edges; defaults to <see langword="true"/> when omitted. Có làm wallpaper nhạt dần vào nền ở các cạnh hay không; mặc định <see langword="true"/> khi bị bỏ qua.</param>
+/// <param name="AppearanceRevision">Revision of effective appearance changes, defaulting to 0; negative values become 0 when sanitized. Revision của các thay đổi appearance hiệu lực, mặc định 0; giá trị âm trở thành 0 khi chuẩn hóa.</param>
 public sealed record AppSettings(
     string Provider, string Src, string Dst, string? ApiKey,
     bool OverlayOnGame = false,
@@ -92,11 +101,19 @@ public sealed record AppSettings(
     string LlmActiveModel = "Hy-MT2-1.8B-UD-Q4_K_XL",
     string? LlmSystemPrompt = null,
     string? LlmUserPrompt = null,
-    bool OverlayCornerTicks = true)
+    bool OverlayCornerTicks = true,
+    string AppearanceGlass = "off",
+    int AppearanceGlassStrength = 60,
+    string? WallpaperAssetId = null,
+    string WallpaperFit = "fill",
+    int WallpaperOpacity = 25,
+    int WallpaperBlur = 8,
+    bool WallpaperFade = true,
+    int AppearanceRevision = 0)
 {
     /// <summary>
-    /// Factory default: Google Translate, auto source, Vietnamese target, no API key.
-    /// Mặc định từ đầu: Google Translate, nguồn auto, đích tiếng Việt, không API key.
+    /// Factory default: Google Translate, auto source, Vietnamese target, no API key, glass Off and no wallpaper.
+    /// Mặc định từ đầu: Google Translate, nguồn auto, đích tiếng Việt, không API key, glass Off và không wallpaper.
     /// </summary>
     public static AppSettings Default { get; } = new("google", "auto", "vi", null);
 }
