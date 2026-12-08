@@ -363,6 +363,103 @@ public class AppWallpaperStoreTests
         Assert.Equal(2, fx.PreparedPngFiles(info.Id, source).Length);
     }
 
+    [Fact]
+    public async Task PrepareAsync_DiscoveredCacheHit_TrimsToTwoUsingTouchedRecency()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 6, 5);
+        PreparedAsset zero = await fx.PrepareAsync(info.Id, 0);
+        PreparedAsset one = await fx.PrepareAsync(info.Id, 1);
+        string twoPath = PreparedPathFor(zero, 2);
+        File.Copy(one.Path, twoPath);
+        var timestamp = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(zero.Path, timestamp);
+        File.SetLastWriteTimeUtc(one.Path, timestamp.AddSeconds(1));
+        File.SetLastWriteTimeUtc(twoPath, timestamp.AddSeconds(2));
+        byte[] zeroBytes = await File.ReadAllBytesAsync(zero.Path);
+        byte[] twoBytes = await File.ReadAllBytesAsync(twoPath);
+        fx.RestartStore();
+
+        PreparedAsset hit = await fx.PrepareAsync(info.Id, 0);
+
+        Assert.Equal(zero.Path, hit.Path);
+        Assert.True(File.Exists(zero.Path));
+        Assert.False(File.Exists(one.Path));
+        Assert.True(File.Exists(twoPath));
+        Assert.Equal(zeroBytes, await File.ReadAllBytesAsync(zero.Path));
+        Assert.Equal(twoBytes, await File.ReadAllBytesAsync(twoPath));
+        string source = fx.FindSourcePath(info.Id, zero.Path, one.Path, twoPath);
+        Assert.Equal(
+            new[] { zero.Path, twoPath }.Select(Path.GetFullPath).Order().ToArray(),
+            fx.PreparedPngFiles(info.Id, source).Select(Path.GetFullPath).Order().ToArray());
+    }
+
+    [Fact]
+    public async Task PrepareAsync_ThirdVariantPublishFailure_PreservesBothVariantsAndLeavesNoTemp()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 6, 5);
+        PreparedAsset zero = await fx.PrepareAsync(info.Id, 0);
+        PreparedAsset one = await fx.PrepareAsync(info.Id, 1);
+        Dictionary<string, byte[]> before = fx.SnapshotFiles();
+        string blockedDestination = PreparedPathFor(zero, 2);
+        Directory.CreateDirectory(blockedDestination);
+
+        await Assert.ThrowsAsync<IOException>(() => fx.PrepareAsync(info.Id, 2));
+
+        Dictionary<string, byte[]> after = fx.SnapshotFiles();
+        Assert.Equal(before.Keys.Order().ToArray(), after.Keys.Order().ToArray());
+        foreach (string path in before.Keys) Assert.Equal(before[path], after[path]);
+        Assert.Equal(before[fx.RelativePath(zero.Path)], await File.ReadAllBytesAsync(zero.Path));
+        Assert.Equal(before[fx.RelativePath(one.Path)], await File.ReadAllBytesAsync(one.Path));
+        Assert.Empty(Directory.EnumerateFiles(fx.Root, "*.tmp", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task OpenReadAsync_ConcurrentDelete_OpensBeforeDeleteAndReturnedStreamRemainsReadable()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 6, 5);
+        PreparedAsset prepared = await fx.PrepareAsync(info.Id, 0);
+        byte[] expected = await File.ReadAllBytesAsync(prepared.Path);
+        using var coordination = new PauseSecondPostContext();
+        Task<Stream> readTask = Task.Run(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(coordination);
+            try
+            {
+                return fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(null);
+            }
+        });
+
+        try
+        {
+            Task signaled = await Task.WhenAny(coordination.Paused, readTask)
+                .WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(
+                ReferenceEquals(coordination.Paused, signaled),
+                $"Read completed before the controlled pause (posts {coordination.PostCount}, status {readTask.Status}).");
+            Task deleteTask = fx.Store.DeleteAsync(info.Id, CancellationToken.None);
+            coordination.Resume();
+            await using Stream opened = await readTask.WaitAsync(TimeSpan.FromSeconds(10));
+            await deleteTask.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(expected, await ReadAllBytesAsync(opened));
+        }
+        finally
+        {
+            coordination.Resume();
+        }
+    }
+
+    private static string PreparedPathFor(PreparedAsset prepared, int blur) =>
+        Path.Combine(
+            Path.GetDirectoryName(prepared.Path) ?? throw new InvalidOperationException("Prepared path has no parent."),
+            $"{prepared.AssetId}.{blur}.png");
+
     private static void AssertMethod(MethodInfo method, Type returnType, params Type[] parameterTypes)
     {
         Assert.Equal(returnType, method.ReturnType);
@@ -417,6 +514,35 @@ public class AppWallpaperStoreTests
     private sealed record PreparedAsset(
         string AssetId, int Width, int Height, int Blur, string Path);
 
+    private sealed class PauseSecondPostContext : SynchronizationContext, IDisposable
+    {
+        private readonly TaskCompletionSource _paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim _resume = new(false);
+        private int _postCount;
+
+        public Task Paused => _paused.Task;
+
+        public int PostCount => Volatile.Read(ref _postCount);
+
+        public void Resume() => _resume.Set();
+
+        public override void Post(SendOrPostCallback callback, object? state)
+        {
+            if (Interlocked.Increment(ref _postCount) == 2)
+            {
+                _paused.TrySetResult();
+                _resume.Wait();
+            }
+            callback(state);
+        }
+
+        public void Dispose()
+        {
+            Resume();
+            _resume.Dispose();
+        }
+    }
+
     private sealed class WallpaperStoreFixture : IDisposable
     {
         private IWallpaperStore? _store;
@@ -436,6 +562,8 @@ public class AppWallpaperStoreTests
         public string OutsideRoot { get; }
         public string RootWithSeparator => Path.EndsInDirectorySeparator(Root) ? Root : Root + Path.DirectorySeparatorChar;
         public IWallpaperStore Store => _store ??= CreateStore(Root);
+
+        public void RestartStore() => _store = CreateStore(Root);
 
         public async Task<PreparedAsset> PrepareAsync(string assetId, int blur)
         {

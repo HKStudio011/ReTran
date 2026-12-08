@@ -96,14 +96,25 @@ public sealed class AppWallpaperStore : IWallpaperStore
         int blur,
         CancellationToken cancellationToken)
     {
-        PreparedWallpaperAsset prepared = await PrepareAsync(assetId, blur, cancellationToken);
-        return new FileStream(
-            prepared.Path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read | FileShare.Delete,
-            81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        string id = ValidateAssetId(assetId);
+        ValidateBlur(blur);
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            PreparedWallpaperAsset prepared = await PrepareCoreAsync(id, blur, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            return new FileStream(
+                prepared.Path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read | FileShare.Delete,
+                81920,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <inheritdoc/>
@@ -148,6 +159,25 @@ public sealed class AppWallpaperStore : IWallpaperStore
         string id = ValidateAssetId(assetId);
         ValidateBlur(blur);
         await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            return await PrepareCoreAsync(id, blur, cancellationToken);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    // Caller must hold _gate and pass an already validated canonical ID/blur. Keeping stream
+    // opening in OpenReadAsync inside this same critical section closes the validate/open race.
+    // Caller phải giữ _gate và truyền ID/blur canonical đã validate. Giữ việc mở stream trong
+    // OpenReadAsync ở cùng critical section này loại bỏ race giữa validation và open.
+    private async Task<PreparedWallpaperAsset> PrepareCoreAsync(
+        string id,
+        int blur,
+        CancellationToken cancellationToken)
+    {
         string outputTemporary = TemporaryPath();
         try
         {
@@ -173,14 +203,16 @@ public sealed class AppWallpaperStore : IWallpaperStore
                     cancellationToken);
                 EnsureMatchingDimensions(source, existing);
                 Touch(id, blur);
+                while (PreparedCount(id) > MaxPreparedVariants) EvictOldest(id);
                 return new PreparedWallpaperAsset(id, existing.Width, existing.Height, blur, preparedPath);
             }
 
-            // One gate protects both the LRU order and file lifecycle. At most one slot is freed
-            // before a new variant; deterministic blur-ID tie-breaking handles equal timestamps.
-            // Một gate bảo vệ cả thứ tự LRU và lifecycle file. Chỉ giải phóng slot cần thiết trước
-            // variant mới; tie-break theo blur-ID xử lý deterministic khi timestamp bằng nhau.
-            while (PreparedCount(id) >= MaxPreparedVariants) EvictOldest(id);
+            // Finish and validate the new temporary bytes before any eviction. Publishing happens
+            // under the same gate before trimming, so a prepare/move failure leaves both old variants
+            // untouched. If an eviction fails after publish, roll back only the new variant.
+            // Hoàn tất và validate bytes tạm mới trước mọi eviction. Publish diễn ra dưới cùng gate
+            // trước khi trim, nên lỗi prepare/move không làm mất hai variant cũ. Nếu eviction lỗi sau
+            // publish, chỉ rollback variant mới.
             WallpaperImageInfo prepared = await Task.Run(
                 () => WallpaperImage.Prepare(sourcePath, outputTemporary, blur, cancellationToken),
                 cancellationToken);
@@ -188,12 +220,21 @@ public sealed class AppWallpaperStore : IWallpaperStore
             cancellationToken.ThrowIfCancellationRequested();
             File.Move(outputTemporary, preparedPath);
             Touch(id, blur);
+            try
+            {
+                while (PreparedCount(id) > MaxPreparedVariants) EvictOldest(id);
+            }
+            catch
+            {
+                TryDelete(preparedPath);
+                _preparedAccess.Remove((id, blur));
+                throw;
+            }
             return new PreparedWallpaperAsset(id, prepared.Width, prepared.Height, blur, preparedPath);
         }
         finally
         {
             TryDelete(outputTemporary);
-            _gate.Release();
         }
     }
 
