@@ -152,6 +152,35 @@ public class AppWallpaperStoreTests
             fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
     }
 
+    [Theory(Skip = "US2 T007")]
+    [InlineData("truncated")]
+    [InlineData("bad-signature")]
+    public async Task OpenReadAsync_CorruptPreparedPng_ThrowsInvalidDataInsteadOfServingBytes(string corruption)
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 4, 4);
+        PreparedAsset prepared = await fx.PrepareAsync(info.Id, 0);
+        byte[] validBytes = await File.ReadAllBytesAsync(prepared.Path);
+        AssertPng(validBytes, 4, 4);
+
+        if (corruption == "truncated")
+        {
+            using var stream = new FileStream(prepared.Path, FileMode.Open, FileAccess.Write, FileShare.None);
+            stream.SetLength(validBytes.LongLength / 2);
+        }
+        else
+        {
+            byte[] corruptBytes = (byte[])validBytes.Clone();
+            corruptBytes[0] = 0;
+            corruptBytes[1] = 0;
+            await File.WriteAllBytesAsync(prepared.Path, corruptBytes);
+        }
+        Assert.NotEqual(validBytes, await File.ReadAllBytesAsync(prepared.Path));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
+    }
+
     [Fact(Skip = "US2 T007")]
     public async Task ImportAsync_InvalidReplacementCandidate_PreservesExistingSourceAndPreparedBytes()
     {
@@ -249,16 +278,26 @@ public class AppWallpaperStoreTests
     public async Task OpenReadAndDelete_InvalidOrTraversalId_RejectWithoutTouchingOutsideFile(string assetId)
     {
         using var fx = new WallpaperStoreFixture();
-        string outside = Path.Combine(fx.OutsideRoot, "outside-sentinel.png");
-        byte[] sentinel = CreateImage(2, 2, "png");
-        await File.WriteAllBytesAsync(outside, sentinel);
+        string? sentinelPath = null;
+        byte[]? sentinelBytes = null;
+        if (assetId is "../outside.png" or "..\\outside.png")
+        {
+            sentinelPath = Path.Combine(fx.SandboxRoot, "outside.png");
+            string resolvedTarget = Path.GetFullPath(Path.Combine(fx.Root, assetId));
+            Assert.Equal(Path.GetFullPath(sentinelPath), resolvedTarget);
+            sentinelBytes = CreateImage(2, 2, "png");
+            await File.WriteAllBytesAsync(sentinelPath, sentinelBytes);
+        }
 
-        await Assert.ThrowsAnyAsync<ArgumentException>(() =>
+        await Assert.ThrowsAsync<ArgumentException>(() =>
             fx.Store.OpenReadAsync(assetId, 0, CancellationToken.None));
-        await Assert.ThrowsAnyAsync<ArgumentException>(() =>
-            fx.Store.DeleteAsync(assetId, CancellationToken.None));
+        if (sentinelPath is not null)
+            Assert.Equal(sentinelBytes, await File.ReadAllBytesAsync(sentinelPath));
 
-        Assert.Equal(sentinel, await File.ReadAllBytesAsync(outside));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            fx.Store.DeleteAsync(assetId, CancellationToken.None));
+        if (sentinelPath is not null)
+            Assert.Equal(sentinelBytes, await File.ReadAllBytesAsync(sentinelPath));
     }
 
     [Theory(Skip = "US2 T007")]
@@ -271,7 +310,7 @@ public class AppWallpaperStoreTests
         WallpaperAssetInfo info = await ImportPngAsync(fx, 2, 2);
         string[] before = fx.AllFiles();
 
-        await Assert.ThrowsAnyAsync<ArgumentException>(() =>
+        await Assert.ThrowsAsync<ArgumentException>(() =>
             fx.Store.OpenReadAsync(info.Id, blur, CancellationToken.None));
 
         Assert.Equal(before, fx.AllFiles());
@@ -385,12 +424,14 @@ public class AppWallpaperStoreTests
         public WallpaperStoreFixture()
         {
             string id = Guid.NewGuid().ToString("N");
-            Root = Path.Combine(Path.GetTempPath(), $"retran-wallpaper-{id}");
-            OutsideRoot = Path.Combine(Path.GetTempPath(), $"retran-wallpaper-outside-{id}");
+            SandboxRoot = Path.Combine(Path.GetTempPath(), $"retran-wallpaper-{id}");
+            Root = Path.Combine(SandboxRoot, "store");
+            OutsideRoot = Path.Combine(SandboxRoot, "external");
             Directory.CreateDirectory(Root);
             Directory.CreateDirectory(OutsideRoot);
         }
 
+        public string SandboxRoot { get; }
         public string Root { get; }
         public string OutsideRoot { get; }
         public string RootWithSeparator => Path.EndsInDirectorySeparator(Root) ? Root : Root + Path.DirectorySeparatorChar;
@@ -466,8 +507,7 @@ public class AppWallpaperStoreTests
             if (_store is IDisposable disposable) disposable.Dispose();
             else if (_store is IAsyncDisposable asyncDisposable)
                 asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            if (Directory.Exists(Root)) Directory.Delete(Root, recursive: true);
-            if (Directory.Exists(OutsideRoot)) Directory.Delete(OutsideRoot, recursive: true);
+            if (Directory.Exists(SandboxRoot)) Directory.Delete(SandboxRoot, recursive: true);
         }
 
         private static IWallpaperStore CreateStore(string root)
