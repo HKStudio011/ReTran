@@ -134,6 +134,32 @@
         'the close control must remain reachable in the narrow viewport');
     }
 
+    function priorityLayers() {
+      const dialog = document.getElementById('settings-modal');
+      const layers = [];
+      for (const [id, zIndex] of [['update', 50], ['setup', 60]]) {
+        const layer = document.createElement('div');
+        layer.id = `${id}-priority`;
+        layer.style.position = 'fixed';
+        layer.style.zIndex = String(zIndex);
+        document.body.appendChild(layer);
+        layers.push(layer);
+      }
+      const llm = document.createElement('div');
+      llm.className = 'rt-llm-startup-backdrop';
+      document.body.appendChild(llm);
+      layers.push(llm);
+
+      const settingsZ = Number(getComputedStyle(dialog).zIndex);
+      const [update, setup] = layers;
+      assert(Number(getComputedStyle(update).zIndex) > settingsZ,
+        `Update must outrank Settings: ${getComputedStyle(update).zIndex} <= ${settingsZ}`);
+      assert(Number(getComputedStyle(setup).zIndex) > settingsZ,
+        'Setup priority must remain above Settings');
+      assert(Number(getComputedStyle(layers[2]).zIndex) > settingsZ,
+        'LLM startup priority must remain above Settings');
+    }
+
     function milliseconds(value) {
       const duration = Number.parseFloat(value);
       return value.trim().endsWith('ms') ? duration : duration * 1000;
@@ -157,6 +183,7 @@
       else if (testCase === 'repeat-focus') await repeatedFocusContract();
       else if (testCase === 'wide') wideLayout();
       else if (testCase === 'narrow') narrowLayout();
+      else if (testCase === 'priority') priorityLayers();
       else if (testCase === 'reduced-motion') reducedMotion();
       else throw new Error(`Unknown browser contract: ${testCase}`);
       report('pass', `${testCase}: PASS`);

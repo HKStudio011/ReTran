@@ -142,6 +142,34 @@ public class SettingsModalStateTests
         Assert.False(SettingsModalContract.GetPrivateField<bool>(modal, "_trapActive"));
     }
 
+    [Fact]
+    public async Task SettingsModal_Close_RestoresExplicitReturnFocusAfterJsRelease()
+    {
+        Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
+        IComponent modal = SettingsModalContract.CreateComponent(modalType);
+        var module = new DeferredFocusModule();
+        var runtime = new RecordingFocusRuntime(module);
+        await using var service = new JsInteropService();
+        service.Initialize(runtime);
+        service.NotifyWebViewReady();
+        SettingsModalContract.SetInjected(modal, service);
+        var returnFocus = new ElementReference(
+            "settings-return-trigger", new WebElementReferenceContext(runtime));
+        modalType.GetProperty("ReturnFocus")!.SetValue(modal, returnFocus);
+        modalType.GetProperty("Open")!.SetValue(modal, true);
+
+        Task opening = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", true);
+        module.CompleteTrap();
+        await opening;
+        modalType.GetProperty("Open")!.SetValue(modal, false);
+        await SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", false);
+
+        Assert.Equal(1, module.ReleaseCalls);
+        Assert.Contains(runtime.Calls, call => call.Identifier.Contains("focus", StringComparison.OrdinalIgnoreCase) &&
+            call.Arguments.Any(argument => Equals(argument, "settings-return-trigger") ||
+                argument is ElementReference element && element.Id == "settings-return-trigger"));
+    }
+
     private static JsInteropService CreateDeferredFocusService(
         IComponent modal, DeferredFocusModule module)
     {
@@ -150,6 +178,22 @@ public class SettingsModalStateTests
         service.NotifyWebViewReady();
         SettingsModalContract.SetInjected(modal, service);
         return service;
+    }
+
+    private sealed class RecordingFocusRuntime(DeferredFocusModule module) : IJSRuntime
+    {
+        public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];
+
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args)
+        {
+            if (identifier == "import") return ValueTask.FromResult((TValue)(object)module);
+            Calls.Add((identifier, args ?? []));
+            return ValueTask.FromResult(default(TValue)!);
+        }
+
+        public ValueTask<TValue> InvokeAsync<TValue>(
+            string identifier, CancellationToken cancellationToken, object?[]? args) =>
+            InvokeAsync<TValue>(identifier, args);
     }
 
     private sealed class DeferredFocusRuntime(DeferredFocusModule module) : IJSRuntime

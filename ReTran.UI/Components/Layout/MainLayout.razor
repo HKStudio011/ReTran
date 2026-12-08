@@ -41,7 +41,7 @@
 
             @if (UpdateUi.AvailableRelease is not null)
             {
-                <button type="button" class="rt-chip live" title="@(L["update.badge"])" @onclick="() => OpenSettings(ReTran_App.Core.SettingsSection.System)">
+                <button type="button" class="rt-chip live" title="@(L["update.badge"])" @ref="_updateSettingsTrigger" @onclick="OpenUpdateSettings">
                     <span class="rt-lamp"></span><span class="rt-txt">@(L["update.badge"])</span>
                 </button>
             }
@@ -60,7 +60,7 @@
                 <span class="rt-settings-label">@(L["profiles.open"])</span>
             </button>
 
-            <button type="button" class="rt-btn rt-btn-ghost" @onclick="OpenSettings">
+            <button type="button" class="rt-btn rt-btn-ghost" @ref="_settingsTrigger" @onclick="OpenSettings">
                 <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.38.4.7.75.94"/></svg>
                 <span class="rt-settings-label">@(L["deck.settings.open"])</span>
             </button>
@@ -101,6 +101,7 @@
 </div>
 
 <SettingsModal Open="_settingsOpen"
+               ReturnFocus="_settingsReturnFocus"
                ActiveSection="_settingsSection"
                ActiveSectionChanged="OnSettingsSectionChanged"
                Closed="CloseSettings">
@@ -132,6 +133,9 @@
     private bool _settingsOpen;
     private int _sheetGeneration;
     private ReTran_App.Core.SettingsSection _settingsSection = ReTran_App.Core.SettingsSection.Translation;
+    private ElementReference _settingsTrigger;
+    private ElementReference _updateSettingsTrigger;
+    private ElementReference? _settingsReturnFocus;
     private bool _profilesOpen;
     private int _profilesGeneration;
     private bool _focusProfilesSheet;
@@ -207,7 +211,17 @@
         }
     }
 
-    private void OpenSettings() => OpenSettings(ReTran_App.Core.SettingsSection.Translation);
+    private void OpenSettings()
+    {
+        _settingsReturnFocus = _settingsTrigger;
+        OpenSettings(ReTran_App.Core.SettingsSection.Translation);
+    }
+
+    private void OpenUpdateSettings()
+    {
+        _settingsReturnFocus = _updateSettingsTrigger;
+        OpenSettings(ReTran_App.Core.SettingsSection.System);
+    }
 
     private void OpenSettings(ReTran_App.Core.SettingsSection section)
     {
@@ -242,7 +256,11 @@
         }
         var section = ReTran_App.Core.SettingsNavigation.Parse(value);
         if (_settingsOpen) _settingsSection = section;
-        else OpenSettings(section);
+        else
+        {
+            _settingsReturnFocus = null;
+            OpenSettings(section);
+        }
     }
 
     private void OnLocationChanged(object? sender, Microsoft.AspNetCore.Components.Routing.LocationChangedEventArgs e) =>

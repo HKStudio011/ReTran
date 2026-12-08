@@ -60,6 +60,9 @@
     /// <summary>Gets or sets whether the dialog is visible. Lấy hoặc đặt trạng thái hiển thị của dialog.</summary>
     [Parameter] public bool Open { get; set; }
 
+    /// <summary>Gets or sets the explicit connected trigger to refocus after closing. Lấy hoặc đặt trigger còn kết nối cần focus lại sau khi đóng.</summary>
+    [Parameter] public ElementReference? ReturnFocus { get; set; }
+
     /// <summary>Gets or sets the selected settings section. Lấy hoặc đặt mục cài đặt đang được chọn.</summary>
     [Parameter] public SettingsSection ActiveSection { get; set; }
 
@@ -131,6 +134,7 @@
                 // A late completion still owns a JS session and must release exactly that owner.
                 try { await Js.ReleaseFocusAsync(ownerId); }
                 catch (Exception) { /* The module may already be unavailable during teardown. */ }
+                if (!Open || _disposed) await RestoreReturnFocusAsync();
                 return;
             }
             _activeFocusOwner = ownerId;
@@ -157,6 +161,14 @@
         if (ownerId is null) return;
         try { await Js.ReleaseFocusAsync(ownerId); }
         catch (Exception) { /* The module may already be unavailable during teardown. */ }
+        await RestoreReturnFocusAsync();
+    }
+
+    private async Task RestoreReturnFocusAsync()
+    {
+        if (ReturnFocus is not ElementReference element || string.IsNullOrEmpty(element.Id)) return;
+        try { await element.FocusAsync(); }
+        catch (Exception) { /* A detached trigger must not prevent the modal from closing. */ }
     }
 
     private async Task CloseAsync() => await Closed.InvokeAsync();

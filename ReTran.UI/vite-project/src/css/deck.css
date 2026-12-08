@@ -796,7 +796,7 @@ body { background: var(--rt-page); }
 /* ---------- centered settings modal ---------- */
 .rt-settings-modal {
   position: fixed;
-  z-index: 50;
+  z-index: 45;
   top: 50%;
   left: 50%;
   width: min(960px, calc(100vw - 48px));
