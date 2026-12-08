@@ -689,6 +689,273 @@ public class UiSettingsContractTests
     }
 
     [Fact]
+    public async Task AppearancePanel_RemoveDeleteFailureRestoresOldSettingsPreviewAndSource()
+    {
+        const string oldAsset = "0123456789abcdef0123456789abcdef";
+        await using var fx = new SettingsTestHarness();
+        fx.Wallpaper.Seed(oldAsset, [1, 2, 3]);
+        fx.Settings.Update(current => current with
+        {
+            WallpaperAssetId = oldAsset,
+            AppearanceGlassStrength = 47,
+            AppearanceRevision = 5,
+        });
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+        fx.Wallpaper.FailDelete = true;
+
+        await fx.InvokePanelAsync(panel, "RemoveWallpaperAsync");
+
+        Assert.Equal(oldAsset, fx.Settings.Load().WallpaperAssetId);
+        Assert.Equal(47, fx.Settings.Load().AppearanceGlassStrength);
+        Assert.Equal(7, fx.Settings.Load().AppearanceRevision);
+        Assert.Equal(oldAsset, (await fx.GetFieldAsync<AppSettings>(panel, "_appearancePersisted")).WallpaperAssetId);
+        Assert.Equal(oldAsset, (await fx.GetFieldAsync<AppSettings>(panel, "_appearanceDraft")).WallpaperAssetId);
+        Assert.Equal(oldAsset, Assert.Single(fx.Wallpaper.DeleteAttempts));
+        Assert.Empty(fx.Wallpaper.DeletedAssets);
+        Assert.True(fx.Wallpaper.HasAsset(oldAsset));
+        Assert.Equal(oldAsset, fx.Wallpaper.OpenedAssets.Last().AssetId);
+        Assert.Equal("setWallpaper", fx.JsModule.Calls.Last(call => call.Name is "clearWallpaper" or "setWallpaper").Name);
+        Assert.Contains(fx.Toasts, toast => toast.Message.Contains("delete failure", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AppearancePanel_RemoveDeleteAndRollbackFailuresPreserveCurrentStateAndReportBothErrors()
+    {
+        const string oldAsset = "0123456789abcdef0123456789abcdef";
+        await using var fx = new SettingsTestHarness();
+        fx.Wallpaper.Seed(oldAsset, [1, 2, 3]);
+        fx.Settings.Update(current => current with { WallpaperAssetId = oldAsset });
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+        fx.Wallpaper.FailDelete = true;
+        fx.Settings.FailUpdatesFromCall = 3;
+
+        await fx.InvokePanelAsync(panel, "RemoveWallpaperAsync");
+
+        Assert.Null(fx.Settings.Load().WallpaperAssetId);
+        Assert.Null((await fx.GetFieldAsync<AppSettings>(panel, "_appearancePersisted")).WallpaperAssetId);
+        Assert.Null((await fx.GetFieldAsync<AppSettings>(panel, "_appearanceDraft")).WallpaperAssetId);
+        Assert.True(fx.Wallpaper.HasAsset(oldAsset));
+        Assert.Equal(oldAsset, Assert.Single(fx.Wallpaper.DeleteAttempts));
+        Assert.Equal("clearWallpaper", fx.JsModule.Calls.Last(call => call.Name is "clearWallpaper" or "setWallpaper").Name);
+        Assert.Contains(fx.Toasts, toast =>
+            toast.Message.Contains("delete failure", StringComparison.Ordinal) &&
+            toast.Message.Contains("call 3", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AppearancePanel_ReplaceDeleteFailureRestoresOldAssetAndCleansNewAssetOnce()
+    {
+        const string oldAsset = "0123456789abcdef0123456789abcdef";
+        await using var fx = new SettingsTestHarness();
+        fx.Wallpaper.Seed(oldAsset, [1, 2, 3]);
+        fx.Settings.Update(current => current with { WallpaperAssetId = oldAsset, AppearanceRevision = 2 });
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+        fx.Wallpaper.FailDeleteAssetId = oldAsset;
+
+        await fx.InvokePanelAsync(panel, "ImportWallpaperAsync", new FakeBrowserFile("replacement.png"));
+
+        string newAsset = Assert.IsType<string>(fx.Wallpaper.LastImportedId);
+        Assert.Equal(oldAsset, fx.Settings.Load().WallpaperAssetId);
+        Assert.Equal(4, fx.Settings.Load().AppearanceRevision);
+        Assert.Equal(oldAsset, (await fx.GetFieldAsync<AppSettings>(panel, "_appearancePersisted")).WallpaperAssetId);
+        Assert.Equal(oldAsset, (await fx.GetFieldAsync<AppSettings>(panel, "_appearanceDraft")).WallpaperAssetId);
+        Assert.True(fx.Wallpaper.HasAsset(oldAsset));
+        Assert.False(fx.Wallpaper.HasAsset(newAsset));
+        Assert.Equal(newAsset, Assert.Single(fx.Wallpaper.DeletedAssets));
+        Assert.Contains(fx.Wallpaper.DeleteAttempts, id => id == oldAsset);
+        Assert.Equal(oldAsset, fx.Wallpaper.OpenedAssets.Last().AssetId);
+    }
+
+    [Fact]
+    public async Task AppearancePanel_ImportRevisionOverflowCleansNewAssetOnceAndKeepsOldAsset()
+    {
+        const string oldAsset = "0123456789abcdef0123456789abcdef";
+        await using var fx = new SettingsTestHarness();
+        fx.Wallpaper.Seed(oldAsset, [1, 2, 3]);
+        fx.Settings.Update(current => current with
+        {
+            WallpaperAssetId = oldAsset,
+            AppearanceRevision = int.MaxValue,
+        });
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+        int writes = fx.Settings.UpdateCalls;
+
+        await fx.InvokePanelAsync(panel, "ImportWallpaperAsync", new FakeBrowserFile("replacement.png"));
+
+        string newAsset = Assert.IsType<string>(fx.Wallpaper.LastImportedId);
+        Assert.Equal(writes, fx.Settings.UpdateCalls);
+        Assert.Equal(newAsset, Assert.Single(fx.Wallpaper.DeletedAssets));
+        Assert.DoesNotContain(oldAsset, fx.Wallpaper.DeleteAttempts);
+        Assert.True(fx.Wallpaper.HasAsset(oldAsset));
+        Assert.Equal(oldAsset, fx.Settings.Load().WallpaperAssetId);
+        Assert.Equal(int.MaxValue, fx.Settings.Load().AppearanceRevision);
+        Assert.Equal(oldAsset, (await fx.GetFieldAsync<AppSettings>(panel, "_appearanceDraft")).WallpaperAssetId);
+    }
+
+    [Fact]
+    public async Task AppearancePanel_ImportVersionMismatchCleansNewAssetOnceAndKeepsOldAsset()
+    {
+        const string oldAsset = "0123456789abcdef0123456789abcdef";
+        await using var fx = new SettingsTestHarness();
+        fx.Wallpaper.Seed(oldAsset, [1, 2, 3]);
+        fx.Settings.Update(current => current with { WallpaperAssetId = oldAsset, AppearanceRevision = 7 });
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+        fx.Wallpaper.OpenReadHook = () =>
+        {
+            typeof(SettingsPanel)
+                .GetField("_appearanceChangeVersion", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(panel, 999);
+            return Task.CompletedTask;
+        };
+        int writes = fx.Settings.UpdateCalls;
+
+        await fx.InvokePanelAsync(panel, "ImportWallpaperAsync", new FakeBrowserFile("replacement.png"));
+
+        string newAsset = Assert.IsType<string>(fx.Wallpaper.LastImportedId);
+        Assert.Equal(writes, fx.Settings.UpdateCalls);
+        Assert.Equal(newAsset, Assert.Single(fx.Wallpaper.DeletedAssets));
+        Assert.DoesNotContain(oldAsset, fx.Wallpaper.DeleteAttempts);
+        Assert.True(fx.Wallpaper.HasAsset(oldAsset));
+        Assert.Equal(oldAsset, fx.Settings.Load().WallpaperAssetId);
+    }
+
+    [Fact]
+    public async Task AppearancePanel_DisposeAfterImportCleansNewAssetOnceAndRestoresOldPreview()
+    {
+        const string oldAsset = "0123456789abcdef0123456789abcdef";
+        await using var fx = new SettingsTestHarness();
+        fx.Wallpaper.Seed(oldAsset, [1, 2, 3]);
+        fx.Settings.Update(current => current with { WallpaperAssetId = oldAsset, AppearanceRevision = 7 });
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+        fx.Wallpaper.OpenReadHook = async () => await panel.DisposeAsync();
+        int writes = fx.Settings.UpdateCalls;
+
+        await fx.InvokePanelAsync(panel, "ImportWallpaperAsync", new FakeBrowserFile("replacement.png"));
+
+        string newAsset = Assert.IsType<string>(fx.Wallpaper.LastImportedId);
+        Assert.Equal(writes, fx.Settings.UpdateCalls);
+        Assert.Equal(newAsset, Assert.Single(fx.Wallpaper.DeletedAssets));
+        Assert.DoesNotContain(oldAsset, fx.Wallpaper.DeleteAttempts);
+        Assert.True(fx.Wallpaper.HasAsset(oldAsset));
+        Assert.Equal(oldAsset, fx.Settings.Load().WallpaperAssetId);
+        Assert.Equal(oldAsset, (await fx.GetFieldAsync<AppSettings>(panel, "_appearanceDraft")).WallpaperAssetId);
+        Assert.Equal(oldAsset, fx.Wallpaper.OpenedAssets.Last().AssetId);
+    }
+
+    [Fact]
+    public async Task AppearancePanel_DisposeDuringWallpaperPreviewPersistsAndRestoresTheFinalStream()
+    {
+        const string oldAsset = "0123456789abcdef0123456789abcdef";
+        await using var fx = new SettingsTestHarness();
+        fx.Wallpaper.Seed(oldAsset, [1, 2, 3]);
+        fx.Settings.Update(current => current with { WallpaperAssetId = oldAsset });
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+        fx.Wallpaper.OpenReadHook = async () => await panel.DisposeAsync();
+        AppSettings draft = await fx.GetFieldAsync<AppSettings>(panel, "_appearanceDraft");
+
+        await fx.InvokePanelAsync(panel, "PreviewAppearanceAsync", draft with { WallpaperBlur = 12 });
+
+        Assert.Equal(12, fx.Settings.Load().WallpaperBlur);
+        Assert.Equal(12, fx.Wallpaper.OpenedAssets.Last().Blur);
+        Assert.Equal(1, fx.JsModule.Calls.Last(call => call.Name == "setWallpaper").Args[1]);
+        Assert.Equal(2, fx.Settings.UpdateCalls);
+    }
+
+    [Fact]
+    public async Task AppearancePanel_DisposeDuringDebounceFlushesExactlyOnceAndReopensPersistedState()
+    {
+        await using var fx = new SettingsTestHarness();
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+        AppSettings draft = await fx.GetFieldAsync<AppSettings>(panel, "_appearanceDraft");
+        int writes = fx.Settings.UpdateCalls;
+        await fx.InvokePanelAsync(panel, "PreviewAppearanceAsync", draft with { AppearanceGlassStrength = 87 });
+        Assert.Equal(writes, fx.Settings.UpdateCalls);
+
+        await fx.Renderer.DisposeAsync();
+
+        Assert.Equal(writes + 1, fx.Settings.UpdateCalls);
+        Assert.Equal(87, fx.Settings.Load().AppearanceGlassStrength);
+        Assert.Equal(87, ReadAppearanceState(fx.JsModule.Calls.Last(call => call.Name == "applyAppearance"))
+            .GetProperty("strength").GetInt32());
+        await Task.Delay(450, TestContext.Current.CancellationToken);
+        Assert.Equal(writes + 1, fx.Settings.UpdateCalls);
+
+        fx.RecreateRenderer();
+        SettingsPanel reopened = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(reopened, "_appearanceLoaded"));
+        Assert.Equal(87, (await fx.GetFieldAsync<AppSettings>(reopened, "_appearanceDraft")).AppearanceGlassStrength);
+        Assert.Equal(87, fx.Settings.Load().AppearanceGlassStrength);
+        Assert.Equal(writes + 1, fx.Settings.UpdateCalls);
+    }
+
+    [Fact]
+    public async Task AppearanceShell_ModalCloseAwaitsPendingFlushBeforePanelDisposal()
+    {
+        await using var fx = new SettingsTestHarness();
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+        MainLayout layout = CreateLayout(fx);
+        OpenSettingsSection(layout, "Appearance");
+        FieldInfo? panelReference = typeof(MainLayout).GetField(
+            "_settingsPanel", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(panelReference);
+        panelReference!.SetValue(layout, panel);
+        AppSettings draft = await fx.GetFieldAsync<AppSettings>(panel, "_appearanceDraft");
+        int writes = fx.Settings.UpdateCalls;
+        await fx.InvokePanelAsync(panel, "PreviewAppearanceAsync", draft with { AppearanceGlassStrength = 89 });
+        Assert.Equal(writes, fx.Settings.UpdateCalls);
+
+        await SettingsModalContract.InvokeMethodAsync(layout, "CloseSettingsAsync");
+        await panel.DisposeAsync();
+
+        Assert.False(SettingsModalContract.GetPrivateField<bool>(layout, "_settingsOpen"));
+        Assert.Equal(89, fx.Settings.Load().AppearanceGlassStrength);
+        Assert.Equal(writes + 1, fx.Settings.UpdateCalls);
+        Assert.Equal(89, ReadAppearanceState(fx.JsModule.Calls.Last(call => call.Name == "applyAppearance"))
+            .GetProperty("strength").GetInt32());
+    }
+
+    [Fact]
+    public async Task AppearanceShell_ModalCloseDuringWallpaperPreviewRestoresThePersistedStream()
+    {
+        const string oldAsset = "0123456789abcdef0123456789abcdef";
+        await using var fx = new SettingsTestHarness();
+        fx.Wallpaper.Seed(oldAsset, [1, 2, 3]);
+        fx.Settings.Update(current => current with { WallpaperAssetId = oldAsset });
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+        MainLayout layout = CreateLayout(fx);
+        OpenSettingsSection(layout, "Appearance");
+        typeof(MainLayout).GetField("_settingsPanel", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(layout, panel);
+        AppSettings draft = await fx.GetFieldAsync<AppSettings>(panel, "_appearanceDraft");
+        bool closing = false;
+        fx.Wallpaper.OpenReadHook = async () =>
+        {
+            if (closing) return;
+            closing = true;
+            await SettingsModalContract.InvokeMethodAsync(layout, "CloseSettingsAsync");
+            await panel.DisposeAsync();
+        };
+
+        await fx.InvokePanelAsync(panel, "PreviewAppearanceAsync", draft with { WallpaperBlur = 12 });
+
+        Assert.False(SettingsModalContract.GetPrivateField<bool>(layout, "_settingsOpen"));
+        Assert.Equal(12, fx.Settings.Load().WallpaperBlur);
+        Assert.Equal(12, fx.Wallpaper.OpenedAssets.Last().Blur);
+        Assert.Equal(1, fx.JsModule.Calls.Last(call => call.Name == "setWallpaper").Args[1]);
+        Assert.Equal(2, fx.Settings.UpdateCalls);
+    }
+
+    [Fact]
     public async Task AppearanceShell_ReloadStreamsPersistedWallpaperWithoutWritingTheme()
     {
         const string asset = "0123456789abcdef0123456789abcdef";
@@ -826,7 +1093,7 @@ public class UiSettingsContractTests
         }
 
         public ServiceProvider Provider { get; }
-        public SettingsTestRenderer Renderer { get; }
+        public SettingsTestRenderer Renderer { get; private set; }
         public IsolatedSettingsStore Settings { get; }
         public FakeWallpaperStore Wallpaper { get; } = new();
         public I18nService Localization { get; }
@@ -841,6 +1108,9 @@ public class UiSettingsContractTests
 
         public Task<SettingsPanel> RenderPanelAsync() => Renderer.RenderAsync<SettingsPanel>();
         public Task<Settings> RenderPageAsync() => Renderer.RenderAsync<Settings>();
+
+        public void RecreateRenderer() => Renderer = new SettingsTestRenderer(
+            Provider, Provider.GetRequiredService<ILoggerFactory>());
 
         public async Task<string> RenderLayoutHtmlAsync()
         {
@@ -951,6 +1221,7 @@ public class UiSettingsContractTests
         public IsolatedSettingsStore(string path) => _inner = new AppSettingsService(path);
 
         public bool FailUpdates { get; set; }
+        public int? FailUpdatesFromCall { get; set; }
         public int UpdateCalls { get; private set; }
 
         public event Action? Changed
@@ -964,7 +1235,8 @@ public class UiSettingsContractTests
         public AppSettings Update(Func<AppSettings, AppSettings> update)
         {
             UpdateCalls++;
-            if (FailUpdates) throw new IOException("isolated settings write failure");
+            if (FailUpdates || (FailUpdatesFromCall is int firstFailure && UpdateCalls >= firstFailure))
+                throw new IOException($"isolated settings write failure at call {UpdateCalls}");
             return _inner.Update(update);
         }
     }
@@ -974,13 +1246,18 @@ public class UiSettingsContractTests
         private readonly Dictionary<string, byte[]> _assets = new();
 
         public bool FailImport { get; set; }
+        public bool FailDelete { get; set; }
+        public string? FailDeleteAssetId { get; set; }
         public string? LastImportedId { get; private set; }
         public List<string> DeletedAssets { get; } = [];
+        public List<string> DeleteAttempts { get; } = [];
         public List<(string AssetId, int Blur)> OpenedAssets { get; } = [];
         public Dictionary<string, string?> SettingsAssetAtDeletion { get; } = new();
         public Func<AppSettings>? CurrentSettings { get; set; }
+        public Func<Task>? OpenReadHook { get; set; }
 
         public void Seed(string assetId, byte[] bytes) => _assets[assetId] = bytes;
+        public bool HasAsset(string assetId) => _assets.ContainsKey(assetId);
 
         public async Task<WallpaperAssetInfo> ImportAsync(
             Stream input, string fileName, CancellationToken cancellationToken)
@@ -994,19 +1271,23 @@ public class UiSettingsContractTests
             return new WallpaperAssetInfo(id, 1, 1, _assets[id].LongLength, "image/png");
         }
 
-        public Task<Stream> OpenReadAsync(
+        public async Task<Stream> OpenReadAsync(
             string assetId, int blur, CancellationToken cancellationToken)
         {
             if (!_assets.TryGetValue(assetId, out byte[]? bytes))
                 throw new FileNotFoundException("isolated wallpaper missing", assetId);
             OpenedAssets.Add((assetId, blur));
-            return Task.FromResult<Stream>(new MemoryStream(bytes, writable: false));
+            if (OpenReadHook is not null) await OpenReadHook();
+            return new MemoryStream(bytes, writable: false);
         }
 
         public Task DeleteAsync(string assetId, CancellationToken cancellationToken)
         {
-            DeletedAssets.Add(assetId);
+            DeleteAttempts.Add(assetId);
             SettingsAssetAtDeletion[assetId] = CurrentSettings?.Invoke().WallpaperAssetId;
+            if (FailDelete || string.Equals(FailDeleteAssetId, assetId, StringComparison.Ordinal))
+                throw new IOException($"isolated wallpaper delete failure: {assetId}");
+            DeletedAssets.Add(assetId);
             _assets.Remove(assetId);
             return Task.CompletedTask;
         }

@@ -106,8 +106,9 @@
                ReturnFocus="_settingsReturnFocus"
                ActiveSection="_settingsSection"
                ActiveSectionChanged="OnSettingsSectionChanged"
-               Closed="CloseSettings">
-    <SettingsPanel @key="_sheetGeneration"
+               Closed="CloseSettingsAsync">
+    <SettingsPanel @ref="_settingsPanel"
+                   @key="_sheetGeneration"
                    ActiveSection="_settingsSection"
                    ActiveSectionChanged="OnSettingsSectionChanged" />
 </SettingsModal>
@@ -138,6 +139,7 @@
     private ElementReference _settingsTrigger;
     private ElementReference _updateSettingsTrigger;
     private ElementReference? _settingsReturnFocus;
+    private SettingsPanel? _settingsPanel;
     private bool _profilesOpen;
     private int _profilesGeneration;
     private bool _focusProfilesSheet;
@@ -270,6 +272,13 @@
     {
         _settingsSection = section;
         UpdateSettingsQuery();
+    }
+
+    private async Task CloseSettingsAsync()
+    {
+        if (_settingsPanel is not null)
+            await _settingsPanel.FlushAppearanceBeforeCloseAsync();
+        CloseSettings();
     }
 
     private void CloseSettings()

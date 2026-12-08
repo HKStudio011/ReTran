@@ -5,19 +5,20 @@ namespace ReTran_App.Components.Shared;
 
 public partial class SettingsPanel
 {
+    private string? _importedAssetInFlight;
+
     private Task PreviewAppearanceAsync(AppSettings next) =>
         ChangeAppearanceAsync(next, debounce: true);
 
     private Task CommitAppearanceAsync(AppSettings next) =>
         ChangeAppearanceAsync(next, debounce: false);
 
-    private async Task ChangeAppearanceAsync(
+    private async Task<AppearanceSaveOutcome> ChangeAppearanceAsync(
         AppSettings next,
         bool debounce,
-        string? importedAssetId = null,
         string? deleteAssetAfterSave = null)
     {
-        if (_disposed) return;
+        if (_disposed) return AppearanceSaveOutcome.Aborted;
         CancelAppearanceDebounce();
         int version = ++_appearanceChangeVersion;
         AppSettings baseline = _appearancePersisted;
@@ -30,31 +31,31 @@ public partial class SettingsPanel
         {
             await RollbackAppearanceAsync(baseline);
             Toast.Show(L["settings.appearance.saveFailed"], ToastSeverity.Error);
-            return;
+            return AppearanceSaveOutcome.Aborted;
         }
 
         _appearanceDraft = preview;
         await ApplyAppearancePreviewAsync(preview);
         await RequestRenderAsync();
+        if (_disposed) return AppearanceSaveOutcome.Aborted;
         if (debounce)
         {
             var delay = new CancellationTokenSource();
             _appearanceDebounce = delay;
             _appearancePendingSave = PersistAppearanceAfterDelayAsync(
                 preview, version, baseline, delay.Token);
-            return;
+            return AppearanceSaveOutcome.Deferred;
         }
 
-        await PersistAppearanceAsync(
+        return await PersistAppearanceAsync(
             preview,
             version,
             baseline,
-            importedAssetId,
             deleteAssetAfterSave,
             CancellationToken.None);
     }
 
-    private async Task PersistAppearanceAfterDelayAsync(
+    private async Task<AppearanceSaveOutcome> PersistAppearanceAfterDelayAsync(
         AppSettings requested,
         int version,
         AppSettings baseline,
@@ -63,20 +64,19 @@ public partial class SettingsPanel
         try
         {
             await Task.Delay(AppearanceDebounceMilliseconds, cancellationToken);
-            await PersistAppearanceAsync(
-                requested, version, baseline, null, null, cancellationToken);
+            return await PersistAppearanceAsync(
+                requested, version, baseline, null, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // A newer preview owns the next persistence pass.
+            return AppearanceSaveOutcome.Aborted;
         }
     }
 
-    private async Task PersistAppearanceAsync(
+    private async Task<AppearanceSaveOutcome> PersistAppearanceAsync(
         AppSettings requested,
         int version,
         AppSettings baseline,
-        string? importedAssetId,
         string? deleteAssetAfterSave,
         CancellationToken cancellationToken)
     {
@@ -86,17 +86,18 @@ public partial class SettingsPanel
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return;
+            return AppearanceSaveOutcome.Aborted;
         }
 
         try
         {
-            if (version != _appearanceChangeVersion) return;
-            if (importedAssetId is null && AppearanceRules.IsAppearanceEqual(baseline, requested))
+            if (_disposed || version != _appearanceChangeVersion)
+                return AppearanceSaveOutcome.Aborted;
+            if (AppearanceRules.IsAppearanceEqual(baseline, requested))
             {
                 _appearanceDraft = baseline;
                 await RequestRenderAsync();
-                return;
+                return AppearanceSaveOutcome.Committed;
             }
 
             AppSettings saved;
@@ -107,12 +108,10 @@ public partial class SettingsPanel
             }
             catch (Exception)
             {
-                if (importedAssetId is not null)
-                    await TryDeleteWallpaperAsync(importedAssetId);
                 if (version == _appearanceChangeVersion)
                     await RollbackAppearanceAsync(baseline);
                 Toast.Show(L["settings.appearance.saveFailed"], ToastSeverity.Error);
-                return;
+                return AppearanceSaveOutcome.Aborted;
             }
 
             _appearancePersisted = saved;
@@ -121,9 +120,49 @@ public partial class SettingsPanel
             if (deleteAssetAfterSave is not null &&
                 !string.Equals(deleteAssetAfterSave, saved.WallpaperAssetId, StringComparison.Ordinal))
             {
-                await TryDeleteWallpaperAsync(deleteAssetAfterSave);
+                try
+                {
+                    await WallpaperStore.DeleteAsync(deleteAssetAfterSave, CancellationToken.None);
+                }
+                catch (Exception deleteException)
+                {
+                    if (version != _appearanceChangeVersion)
+                    {
+                        Toast.Show(
+                            L.Fmt("settings.appearance.deleteFailed", deleteException.Message),
+                            ToastSeverity.Error);
+                        return AppearanceSaveOutcome.Aborted;
+                    }
+
+                    try
+                    {
+                        AppSettings restored = SettingsStore.Update(current =>
+                            AppearanceRules.ApplyAppearance(current, ToAppearanceUpdate(baseline)));
+                        _appearancePersisted = restored;
+                        await RollbackAppearanceAsync(restored);
+                        Toast.Show(
+                            L.Fmt("settings.appearance.deleteFailed", deleteException.Message),
+                            ToastSeverity.Error);
+                        return AppearanceSaveOutcome.Aborted;
+                    }
+                    catch (Exception rollbackException)
+                    {
+                        // The new settings are still authoritative. Keep their asset and the failed-
+                        // delete source as recovery evidence instead of hiding either failure.
+                        _appearancePersisted = saved;
+                        _appearanceDraft = saved;
+                        Toast.Show(
+                            L.Fmt(
+                                "settings.appearance.deleteRollbackFailed",
+                                deleteException.Message,
+                                rollbackException.Message),
+                            ToastSeverity.Error);
+                        return AppearanceSaveOutcome.RollbackFailed;
+                    }
+                }
             }
             await RequestRenderAsync();
+            return AppearanceSaveOutcome.Committed;
         }
         finally
         {
@@ -138,6 +177,16 @@ public partial class SettingsPanel
         await RequestRenderAsync();
     }
 
+    /// <summary>
+    /// Completes the pending appearance write before the modal removes this state owner.
+    /// Hoàn tất write appearance đang chờ trước khi modal gỡ state owner này.
+    /// </summary>
+    internal async Task FlushAppearanceBeforeCloseAsync()
+    {
+        if (_disposed || _importedAssetInFlight is not null) return;
+        await FlushPendingAppearanceAsync();
+    }
+
     private async Task FlushPendingAppearanceAsync()
     {
         CancelAppearanceDebounce();
@@ -148,7 +197,6 @@ public partial class SettingsPanel
             _appearanceDraft,
             version,
             _appearancePersisted,
-            null,
             null,
             CancellationToken.None);
     }
@@ -161,17 +209,18 @@ public partial class SettingsPanel
         if (_appearanceBusy || _disposed) return;
         _appearanceBusy = true;
         await RequestRenderAsync();
+        WallpaperAssetInfo? imported = null;
+        AppearanceSaveOutcome outcome = AppearanceSaveOutcome.Aborted;
         try
         {
             await FlushPendingAppearanceAsync();
             string? oldAssetId = _appearancePersisted.WallpaperAssetId;
             await using Stream input = file.OpenReadStream(MaxWallpaperInputBytes, CancellationToken.None);
-            WallpaperAssetInfo imported = await WallpaperStore.ImportAsync(
-                input, file.Name, CancellationToken.None);
-            await ChangeAppearanceAsync(
+            imported = await WallpaperStore.ImportAsync(input, file.Name, CancellationToken.None);
+            _importedAssetInFlight = imported.Id;
+            outcome = await ChangeAppearanceAsync(
                 _appearancePersisted with { WallpaperAssetId = imported.Id },
                 debounce: false,
-                importedAssetId: imported.Id,
                 deleteAssetAfterSave: oldAssetId);
         }
         catch (Exception)
@@ -180,6 +229,29 @@ public partial class SettingsPanel
         }
         finally
         {
+            if (imported is not null)
+            {
+                bool retainedBySettings = outcome is AppearanceSaveOutcome.Committed
+                    or AppearanceSaveOutcome.RollbackFailed
+                    || string.Equals(
+                        _appearancePersisted.WallpaperAssetId,
+                        imported.Id,
+                        StringComparison.Ordinal);
+                if (!retainedBySettings)
+                {
+                    try
+                    {
+                        await WallpaperStore.DeleteAsync(imported.Id, CancellationToken.None);
+                    }
+                    catch (Exception cleanupException)
+                    {
+                        Toast.Show(
+                            L.Fmt("settings.appearance.deleteFailed", cleanupException.Message),
+                            ToastSeverity.Error);
+                    }
+                }
+                _importedAssetInFlight = null;
+            }
             _appearanceBusy = false;
             await RequestRenderAsync();
         }
@@ -223,6 +295,7 @@ public partial class SettingsPanel
             return;
         }
 
+        if (requestVersion != _wallpaperPreviewVersion) return;
         if (!forceWallpaperReload && !AppearanceRules.NeedsWallpaperReload(_previewAppearance, appearance))
         {
             _previewAppearance = appearance;
@@ -234,7 +307,8 @@ public partial class SettingsPanel
             try
             {
                 await Js.ClearWallpaperAsync();
-                _previewAppearance = appearance;
+                if (requestVersion == _wallpaperPreviewVersion)
+                    _previewAppearance = appearance;
             }
             catch (Exception)
             {
@@ -269,18 +343,6 @@ public partial class SettingsPanel
         }
     }
 
-    private async Task TryDeleteWallpaperAsync(string assetId)
-    {
-        try
-        {
-            await WallpaperStore.DeleteAsync(assetId, CancellationToken.None);
-        }
-        catch (Exception)
-        {
-            Toast.Show(L["settings.appearance.deleteFailed"], ToastSeverity.Error);
-        }
-    }
-
     private void CancelAppearanceDebounce()
     {
         _appearanceDebounce?.Cancel();
@@ -288,11 +350,43 @@ public partial class SettingsPanel
         _appearanceDebounce = null;
     }
 
-    private void StopAppearanceLifecycle()
+    private async Task StopAppearanceLifecycleAsync()
     {
         CancelAppearanceDebounce();
-        _appearanceChangeVersion++;
-        _wallpaperPreviewVersion++;
+        await _appearanceSaveGate.WaitAsync();
+        try
+        {
+            if (_importedAssetInFlight is not null)
+            {
+                // An uncommitted import belongs to its operation, not to the next Settings owner.
+                _appearanceDraft = _appearancePersisted;
+            }
+            else if (!AppearanceRules.IsAppearanceEqual(_appearanceDraft, _appearancePersisted))
+            {
+                try
+                {
+                    AppSettings saved = SettingsStore.Update(current =>
+                        AppearanceRules.ApplyAppearance(current, ToAppearanceUpdate(_appearanceDraft)));
+                    _appearancePersisted = saved;
+                    _appearanceDraft = saved;
+                }
+                catch (Exception)
+                {
+                    _appearanceDraft = _appearancePersisted;
+                    Toast.Show(L["settings.appearance.saveFailed"], ToastSeverity.Error);
+                }
+            }
+            _appearanceChangeVersion++;
+            _wallpaperPreviewVersion++;
+        }
+        finally
+        {
+            _appearanceSaveGate.Release();
+        }
+
+        // The last write may have completed during CloseSettingsAsync. Always finish with the
+        // persisted stream so an older in-flight preview cannot remain as the global appearance.
+        await ApplyAppearancePreviewAsync(_appearancePersisted, forceWallpaperReload: true);
     }
 
     private static AppearancePreferenceUpdate ToAppearanceUpdate(AppSettings value) => new(
@@ -303,4 +397,12 @@ public partial class SettingsPanel
         value.WallpaperOpacity,
         value.WallpaperBlur,
         value.WallpaperFade);
+
+    private enum AppearanceSaveOutcome
+    {
+        Deferred,
+        Committed,
+        Aborted,
+        RollbackFailed,
+    }
 }

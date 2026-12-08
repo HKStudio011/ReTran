@@ -15,7 +15,7 @@
 @inject ToastService Toast
 @inject JsInteropService Js
 @inject IWallpaperStore WallpaperStore
-@implements IDisposable
+@implements IAsyncDisposable
 
 <section class="rt-sect" id="settings-panel-translation" role="tabpanel"
          aria-labelledby="settings-tab-translation" hidden="@(ActiveSection != SettingsSection.Translation)">
@@ -1697,13 +1697,24 @@
         await LoadLlmServerStatusAsync();
     }
 
-    public void Dispose()
+    /// <summary>
+    /// Flushes pending appearance changes and releases component subscriptions and preview work.
+    /// Hoàn tất các thay đổi appearance đang chờ rồi giải phóng subscriptions và công việc preview.
+    /// </summary>
+    public async ValueTask DisposeAsync()
     {
+        if (_disposed) return;
         _disposed = true; // chặn poll runtime gọi StateHasChanged sau khi sheet bị gỡ.
-        StopAppearanceLifecycle();
-        L.Changed -= OnStateChanged;
-        Js.OnWebViewReady -= OnStateChanged;
-        Setup.Changed -= OnSetupChanged;
-        Pipeline.StateChanged -= OnPipelineChanged;
+        try
+        {
+            await StopAppearanceLifecycleAsync();
+        }
+        finally
+        {
+            L.Changed -= OnStateChanged;
+            Js.OnWebViewReady -= OnStateChanged;
+            Setup.Changed -= OnSetupChanged;
+            Pipeline.StateChanged -= OnPipelineChanged;
+        }
     }
 }
