@@ -11,6 +11,7 @@ public class JsInteropService : IAsyncDisposable
 {
     private Lazy<Task<IJSObjectReference>>? moduleTask;
     private IJSRuntime? jsRuntime;
+    private long appearanceOwner;
 
     /// <summary>
     /// Whether the WebView is ready for JS interop.
@@ -136,6 +137,72 @@ public class JsInteropService : IAsyncDisposable
 
     /// <summary>Clears the WebView wallpaper and revokes its object URL. Xóa wallpaper WebView và thu hồi object URL.</summary>
     public async ValueTask ClearWallpaperAsync() => await InvokeVoidAsync("clearWallpaper");
+
+    /// <summary>
+    /// Claims a process-wide appearance owner ID that invalidates older Settings owners.
+    /// Tạo owner ID appearance toàn tiến trình, vô hiệu hóa các Settings owner cũ hơn.
+    /// </summary>
+    /// <returns>A monotonically increasing owner ID. Owner ID tăng đơn điệu.</returns>
+    public long ClaimAppearanceOwner() => Interlocked.Increment(ref appearanceOwner);
+
+    /// <summary>
+    /// Checks whether an owner still represents the latest Settings appearance lifecycle.
+    /// Kiểm tra owner có còn đại diện lifecycle appearance mới nhất của Settings hay không.
+    /// </summary>
+    /// <param name="owner">The owner ID to validate. Owner ID cần kiểm tra.</param>
+    /// <returns><see langword="true"/> only for the latest owner. Chỉ <see langword="true"/> cho owner mới nhất.</returns>
+    public bool IsAppearanceOwner(long owner) => Volatile.Read(ref appearanceOwner) == owner;
+
+    /// <summary>
+    /// Applies appearance CSS only when the supplied owner is still current.
+    /// Chỉ áp CSS appearance khi owner được cung cấp vẫn còn hiệu lực.
+    /// </summary>
+    /// <param name="settings">Appearance settings to sanitize and map. Cài đặt appearance cần chuẩn hóa và ánh xạ.</param>
+    /// <param name="owner">The claimed Settings owner ID. Owner ID đã claim của Settings.</param>
+    public async ValueTask ApplyOwnedAppearanceAsync(AppSettings settings, long owner)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        if (!IsAppearanceOwner(owner)) return;
+        AppSettings current = AppearanceRules.SanitizeAppearance(settings);
+        await InvokeVoidAsync("applyAppearance", new
+        {
+            glass = current.AppearanceGlass,
+            strength = current.AppearanceGlassStrength,
+            fit = current.WallpaperFit,
+            opacity = current.WallpaperOpacity,
+            fade = current.WallpaperFade,
+        }, owner);
+    }
+
+    /// <summary>
+    /// Streams wallpaper only while the supplied owner remains current and closes the stream after transfer.
+    /// Chỉ truyền wallpaper khi owner được cung cấp còn hiệu lực và đóng stream sau khi truyền.
+    /// </summary>
+    /// <param name="stream">Readable prepared PNG stream owned by the caller. Stream PNG đã chuẩn bị, có thể đọc và do caller sở hữu.</param>
+    /// <param name="revision">Appearance revision associated with this preview. Revision appearance gắn với preview này.</param>
+    /// <param name="owner">The claimed Settings owner ID. Owner ID đã claim của Settings.</param>
+    public async ValueTask SetOwnedWallpaperAsync(Stream stream, int revision, long owner)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        if (!IsAppearanceOwner(owner))
+        {
+            await stream.DisposeAsync();
+            return;
+        }
+        using var reference = new DotNetStreamReference(stream);
+        await InvokeVoidAsync("setWallpaper", reference, revision, owner);
+    }
+
+    /// <summary>
+    /// Clears wallpaper only while the supplied owner remains current.
+    /// Chỉ xóa wallpaper khi owner được cung cấp còn hiệu lực.
+    /// </summary>
+    /// <param name="owner">The claimed Settings owner ID. Owner ID đã claim của Settings.</param>
+    public async ValueTask ClearOwnedWallpaperAsync(long owner)
+    {
+        if (!IsAppearanceOwner(owner)) return;
+        await InvokeVoidAsync("clearWallpaper", owner);
+    }
 
     /// <summary>Copies text to the system clipboard. Sao chép văn bản vào clipboard hệ thống.</summary>
     public async ValueTask CopyTextAsync(string text) => await InvokeVoidAsync("copyText", text);

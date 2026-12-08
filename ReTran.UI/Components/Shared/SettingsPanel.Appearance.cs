@@ -6,6 +6,7 @@ namespace ReTran_App.Components.Shared;
 public partial class SettingsPanel
 {
     private string? _importedAssetInFlight;
+    private long _appearanceOwnerId;
 
     private Task PreviewAppearanceAsync(AppSettings next) =>
         ChangeAppearanceAsync(next, debounce: true);
@@ -283,10 +284,11 @@ public partial class SettingsPanel
         AppSettings appearance,
         bool forceWallpaperReload = false)
     {
+        if (!Js.IsAppearanceOwner(_appearanceOwnerId)) return;
         int requestVersion = ++_wallpaperPreviewVersion;
         try
         {
-            await Js.ApplyAppearanceAsync(appearance);
+            await Js.ApplyOwnedAppearanceAsync(appearance, _appearanceOwnerId);
         }
         catch (Exception)
         {
@@ -295,7 +297,7 @@ public partial class SettingsPanel
             return;
         }
 
-        if (requestVersion != _wallpaperPreviewVersion) return;
+        if (requestVersion != _wallpaperPreviewVersion || !Js.IsAppearanceOwner(_appearanceOwnerId)) return;
         if (!forceWallpaperReload && !AppearanceRules.NeedsWallpaperReload(_previewAppearance, appearance))
         {
             _previewAppearance = appearance;
@@ -306,7 +308,7 @@ public partial class SettingsPanel
         {
             try
             {
-                await Js.ClearWallpaperAsync();
+                await Js.ClearOwnedWallpaperAsync(_appearanceOwnerId);
                 if (requestVersion == _wallpaperPreviewVersion)
                     _previewAppearance = appearance;
             }
@@ -320,19 +322,20 @@ public partial class SettingsPanel
 
         try
         {
+            if (!Js.IsAppearanceOwner(_appearanceOwnerId)) return;
             await using Stream stream = await WallpaperStore.OpenReadAsync(
                 assetId, appearance.WallpaperBlur, CancellationToken.None);
-            if (requestVersion != _wallpaperPreviewVersion) return;
-            await Js.SetWallpaperAsync(stream, appearance.AppearanceRevision);
-            if (requestVersion == _wallpaperPreviewVersion)
+            if (requestVersion != _wallpaperPreviewVersion || !Js.IsAppearanceOwner(_appearanceOwnerId)) return;
+            await Js.SetOwnedWallpaperAsync(stream, appearance.AppearanceRevision, _appearanceOwnerId);
+            if (requestVersion == _wallpaperPreviewVersion && Js.IsAppearanceOwner(_appearanceOwnerId))
                 _previewAppearance = appearance;
         }
         catch (Exception)
         {
-            if (requestVersion != _wallpaperPreviewVersion) return;
+            if (requestVersion != _wallpaperPreviewVersion || !Js.IsAppearanceOwner(_appearanceOwnerId)) return;
             try
             {
-                await Js.ClearWallpaperAsync();
+                await Js.ClearOwnedWallpaperAsync(_appearanceOwnerId);
             }
             catch (Exception)
             {

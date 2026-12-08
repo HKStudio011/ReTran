@@ -644,6 +644,7 @@
 
     protected override void OnInitialized()
     {
+        _appearanceOwnerId = Js.ClaimAppearanceOwner();
         AppSettings current = SettingsStore.Load();
         _appearancePersisted = AppearanceRules.SanitizeAppearance(current);
         _appearanceDraft = _appearancePersisted;

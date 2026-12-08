@@ -123,3 +123,11 @@ test('Appearance wallpaper streams revoke replaced, cleared and disposed object 
 test('Appearance result preview applies spatial Fill/Fit/Stretch, opacity, blur and fade in Chromium', async () => {
     await runBrowserContract('preview');
 });
+
+test('Appearance ownership rejects an older owner stream and CSS after reopen in Chromium', async () => {
+    await runBrowserContract('ownership-stream-race');
+});
+
+test('Appearance ownership rejects an older owner clear after reopen in Chromium', async () => {
+    await runBrowserContract('ownership-clear-race');
+});

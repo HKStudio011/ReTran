@@ -22,6 +22,21 @@ const appearanceTokens = [
 
 let wallpaperUrl: string | null = null;
 let wallpaperGeneration = 0;
+let currentAppearanceOwner = -1;
+
+function claimAppearanceOwner(owner?: number): boolean {
+  if (owner === undefined) return true;
+  if (!Number.isSafeInteger(owner) || owner < currentAppearanceOwner) return false;
+  if (owner > currentAppearanceOwner) {
+    currentAppearanceOwner = owner;
+    wallpaperGeneration++;
+  }
+  return true;
+}
+
+function isAppearanceOwnerCurrent(owner?: number): boolean {
+  return owner === undefined || owner === currentAppearanceOwner;
+}
 
 function clamp(value: number, fallback: number, minimum: number, maximum: number): number {
   return Number.isFinite(value) ? Math.min(maximum, Math.max(minimum, value)) : fallback;
@@ -31,7 +46,8 @@ function clamp(value: number, fallback: number, minimum: number, maximum: number
  * Applies Glass and wallpaper tokens only; theme-manager remains the sole owner of data-theme
  * and the retran-theme localStorage preference.
  */
-export function applyAppearance(state: AppearanceCssState): void {
+export function applyAppearance(state: AppearanceCssState, owner?: number): void {
+  if (!claimAppearanceOwner(owner)) return;
   const root = document.documentElement;
   const glass = state.glass === 'transparent' || state.glass === 'frosted' ? state.glass : 'off';
   const fit = state.fit === 'fit' || state.fit === 'stretch' ? state.fit : 'fill';
@@ -67,11 +83,13 @@ function installWallpaper(url: string, revision: number): void {
 export async function setWallpaper(
   stream: DotNetStreamReference,
   revision: number,
+  owner?: number,
 ): Promise<void> {
+  if (!claimAppearanceOwner(owner)) return;
   const generation = ++wallpaperGeneration;
   const bytes = await stream.arrayBuffer();
   const nextUrl = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
-  if (generation !== wallpaperGeneration) {
+  if (generation !== wallpaperGeneration || !isAppearanceOwnerCurrent(owner)) {
     URL.revokeObjectURL(nextUrl);
     return;
   }
@@ -79,7 +97,8 @@ export async function setWallpaper(
 }
 
 /** Clears the active wallpaper and revokes its object URL without changing Glass or theme. */
-export function clearWallpaper(): void {
+export function clearWallpaper(owner?: number): void {
+  if (!claimAppearanceOwner(owner)) return;
   wallpaperGeneration++;
   if (wallpaperUrl !== null) {
     URL.revokeObjectURL(wallpaperUrl);
@@ -99,4 +118,5 @@ export function disposeAppearance(): void {
   root.removeAttribute('data-wallpaper-fit');
   root.removeAttribute('data-wallpaper-fade');
   for (const token of appearanceTokens) root.style.removeProperty(token);
+  currentAppearanceOwner = -1;
 }

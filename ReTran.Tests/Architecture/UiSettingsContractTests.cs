@@ -956,6 +956,69 @@ public class UiSettingsContractTests
     }
 
     [Fact]
+    public async Task AppearancePanel_OldOwnerOpenReadCompletingAfterReopenCannotOverwriteNewWallpaper()
+    {
+        const string oldAsset = "0123456789abcdef0123456789abcdef";
+        const string newAsset = "fedcba9876543210fedcba9876543210";
+        await using var fx = new SettingsTestHarness();
+        fx.Wallpaper.Seed(oldAsset, [1, 2, 3]);
+        fx.Wallpaper.Seed(newAsset, [4, 5, 6]);
+        fx.Settings.Update(current => current with { WallpaperAssetId = oldAsset, AppearanceRevision = 7 });
+        SettingsPanel oldPanel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(oldPanel, "_appearanceLoaded"));
+        fx.Wallpaper.DeferredOpenAssetId = oldAsset;
+
+        Task oldDisposal = oldPanel.DisposeAsync().AsTask();
+        await fx.Wallpaper.OpenReadStarted.Task.WaitAsync(
+            TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        fx.Settings.Update(current => current with { WallpaperAssetId = newAsset, AppearanceRevision = 8 });
+        SettingsPanel newPanel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(newPanel, "_appearanceLoaded"));
+        Assert.Equal(8, fx.JsModule.Calls.Last(call => call.Name == "setWallpaper").Args[1]);
+
+        fx.Wallpaper.OpenReadRelease.TrySetResult();
+        await oldDisposal;
+
+        Assert.Equal(8, fx.JsModule.Calls.Last(call => call.Name == "setWallpaper").Args[1]);
+        Assert.Equal(newAsset, fx.Settings.Load().WallpaperAssetId);
+    }
+
+    [Fact]
+    public async Task AppearancePanel_OldOwnerClearCompletingAfterReopenCannotClearNewWallpaper()
+    {
+        const string newAsset = "fedcba9876543210fedcba9876543210";
+        await using var fx = new SettingsTestHarness();
+        fx.Wallpaper.Seed(newAsset, [4, 5, 6]);
+        SettingsPanel oldPanel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(oldPanel, "_appearanceLoaded"));
+        var clearStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clearRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.JsModule.BeforeCall = async identifier =>
+        {
+            if (!string.Equals(identifier, "clearWallpaper", StringComparison.Ordinal)) return;
+            clearStarted.TrySetResult();
+            await clearRelease.Task;
+        };
+        fx.JsModule.HonorAppearanceOwner = true;
+
+        Task oldDisposal = oldPanel.DisposeAsync().AsTask();
+        await clearStarted.Task.WaitAsync(
+            TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        fx.Settings.Update(current => current with { WallpaperAssetId = newAsset, AppearanceRevision = 8 });
+        SettingsPanel newPanel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(newPanel, "_appearanceLoaded"));
+        Assert.Equal(8, fx.JsModule.Calls.Last(call => call.Name == "setWallpaper").Args[1]);
+
+        clearRelease.TrySetResult();
+        await oldDisposal;
+
+        Assert.Equal(8, fx.JsModule.Calls.Last(call => call.Name == "setWallpaper").Args[1]);
+        Assert.NotEqual("clearWallpaper", fx.JsModule.Calls.Last(call =>
+            call.Name is "clearWallpaper" or "setWallpaper").Name);
+        Assert.Equal(newAsset, fx.Settings.Load().WallpaperAssetId);
+    }
+
+    [Fact]
     public async Task AppearanceShell_ReloadStreamsPersistedWallpaperWithoutWritingTheme()
     {
         const string asset = "0123456789abcdef0123456789abcdef";
@@ -1255,9 +1318,15 @@ public class UiSettingsContractTests
         public Dictionary<string, string?> SettingsAssetAtDeletion { get; } = new();
         public Func<AppSettings>? CurrentSettings { get; set; }
         public Func<Task>? OpenReadHook { get; set; }
+        public string? DeferredOpenAssetId { get; set; }
+        public TaskCompletionSource OpenReadStarted { get; } = NewCompletionSource();
+        public TaskCompletionSource OpenReadRelease { get; } = NewCompletionSource();
 
         public void Seed(string assetId, byte[] bytes) => _assets[assetId] = bytes;
         public bool HasAsset(string assetId) => _assets.ContainsKey(assetId);
+
+        private static TaskCompletionSource NewCompletionSource() =>
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public async Task<WallpaperAssetInfo> ImportAsync(
             Stream input, string fileName, CancellationToken cancellationToken)
@@ -1277,6 +1346,11 @@ public class UiSettingsContractTests
             if (!_assets.TryGetValue(assetId, out byte[]? bytes))
                 throw new FileNotFoundException("isolated wallpaper missing", assetId);
             OpenedAssets.Add((assetId, blur));
+            if (string.Equals(DeferredOpenAssetId, assetId, StringComparison.Ordinal))
+            {
+                OpenReadStarted.TrySetResult();
+                await OpenReadRelease.Task;
+            }
             if (OpenReadHook is not null) await OpenReadHook();
             return new MemoryStream(bytes, writable: false);
         }
@@ -1539,6 +1613,9 @@ public class UiSettingsContractTests
     private sealed class FakeJsModule : IJSObjectReference
     {
         public List<JsCall> Calls { get; } = [];
+        public Func<string, Task>? BeforeCall { get; set; }
+        public bool HonorAppearanceOwner { get; set; }
+        private long _currentAppearanceOwner = -1;
 
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
             Invoke<TValue>(identifier, args);
@@ -1549,11 +1626,17 @@ public class UiSettingsContractTests
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
-        private ValueTask<TValue> Invoke<TValue>(string identifier, object?[]? args)
+        private async ValueTask<TValue> Invoke<TValue>(string identifier, object?[]? args)
         {
+            if (BeforeCall is not null) await BeforeCall(identifier);
+            if (HonorAppearanceOwner && args is { Length: > 0 } && args[^1] is long owner)
+            {
+                if (owner < _currentAppearanceOwner) return default(TValue)!;
+                _currentAppearanceOwner = owner;
+            }
             Calls.Add(new JsCall(identifier, args ?? []));
             object? result = identifier == "getThemeSetting" ? "dark" : default(TValue);
-            return ValueTask.FromResult((TValue)result!);
+            return (TValue)result!;
         }
     }
 

@@ -145,11 +145,44 @@
       module.disposeAppearance();
     }
 
+    async function ownershipStreamRaceContract() {
+      const module = await import('/ReTran.UI/wwwroot/build/assets/main.js');
+      module.applyAppearance({ glass: 'off', strength: 60, fit: 'fill', opacity: 25, fade: true }, 101);
+      await module.setWallpaper(dotnetStream([4, 5, 6]), 9, 101);
+      const currentUrl = document.documentElement.style.getPropertyValue('--rt-wallpaper-image');
+      let releaseOld;
+      const oldPromise = module.setWallpaper({
+        arrayBuffer: () => new Promise(resolve => {
+          releaseOld = () => resolve(Uint8Array.from([1, 2, 3]).buffer);
+        }),
+      }, 4, 100);
+      releaseOld?.();
+      await oldPromise;
+      assert(document.documentElement.style.getPropertyValue('--rt-wallpaper-image') === currentUrl,
+        'an older owner stream replaced the newer owner wallpaper');
+      module.applyAppearance({ glass: 'frosted', strength: 90, fit: 'stretch', opacity: 90, fade: false }, 100);
+      assert(document.documentElement.dataset.glass === 'off',
+        'an older owner applied CSS over the newer owner');
+      module.disposeAppearance();
+    }
+
+    async function ownershipClearRaceContract() {
+      const module = await import('/ReTran.UI/wwwroot/build/assets/main.js');
+      await module.setWallpaper(dotnetStream([4, 5, 6]), 9, 101);
+      const currentUrl = document.documentElement.style.getPropertyValue('--rt-wallpaper-image');
+      module.clearWallpaper(100);
+      assert(document.documentElement.style.getPropertyValue('--rt-wallpaper-image') === currentUrl,
+        'an older owner cleared the newer owner wallpaper');
+      module.disposeAppearance();
+    }
+
     try {
       let completed = true;
       if (testCase.startsWith('theme-')) completed = await themeContract();
       else if (testCase === 'wallpaper') await wallpaperContract();
       else if (testCase === 'preview') await previewContract();
+      else if (testCase === 'ownership-stream-race') await ownershipStreamRaceContract();
+      else if (testCase === 'ownership-clear-race') await ownershipClearRaceContract();
       else throw new Error(`Unknown browser contract: ${testCase}`);
       if (completed) report('pass', `${testCase}: PASS`);
     } catch (error) {

@@ -219,26 +219,27 @@
     private async Task ReloadAppearanceAsync()
     {
         AppSettings current = AppearanceRules.SanitizeAppearance(SettingsStore.Load());
+        long owner = Js.ClaimAppearanceOwner();
         try
         {
-            await Js.ApplyAppearanceAsync(current);
+            await Js.ApplyOwnedAppearanceAsync(current, owner);
             if (current.WallpaperAssetId is string assetId)
             {
                 try
                 {
                     await using Stream stream = await WallpaperStore.OpenReadAsync(
                         assetId, current.WallpaperBlur, CancellationToken.None);
-                    await Js.SetWallpaperAsync(stream, current.AppearanceRevision);
+                    await Js.SetOwnedWallpaperAsync(stream, current.AppearanceRevision, owner);
                 }
                 catch (Exception)
                 {
-                    await Js.ClearWallpaperAsync();
+                    await Js.ClearOwnedWallpaperAsync(owner);
                     Toast.Show(L["settings.appearance.wallpaperUnavailable"], ToastSeverity.Error);
                 }
             }
             else
             {
-                await Js.ClearWallpaperAsync();
+                await Js.ClearOwnedWallpaperAsync(owner);
             }
         }
         catch (Exception)
