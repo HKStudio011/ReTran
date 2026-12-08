@@ -1,5 +1,6 @@
 @using System.Globalization
 @using System.Text.Json
+@using Microsoft.AspNetCore.Components.Forms
 @using System.Text.Json.Nodes
 @using ReTran_App.Core
 @using ReTran_App.Services
@@ -13,6 +14,7 @@
 @inject IUpdateUi UpdateUi
 @inject ToastService Toast
 @inject JsInteropService Js
+@inject IWallpaperStore WallpaperStore
 @implements IDisposable
 
 <section class="rt-sect" id="settings-panel-translation" role="tabpanel"
@@ -476,21 +478,16 @@
 <section class="rt-sect" id="settings-panel-appearance" role="tabpanel"
          aria-labelledby="settings-tab-appearance" hidden="@(ActiveSection != SettingsSection.Appearance)">
     <h3>@(L["deck.settings.section.look"])</h3>
-    <div class="rt-srow">
-        <span>@(L["deck.settings.theme"])</span>
-        <div class="rt-seg" role="group" aria-label="@(L["deck.settings.theme"])">
-            <button type="button" aria-pressed="@Pressed(_themeSetting == "light")" @onclick='() => SetThemeAsync("light")'>@(L["home.btn.theme.light"])</button>
-            <button type="button" aria-pressed="@Pressed(_themeSetting == "dark")" @onclick='() => SetThemeAsync("dark")'>@(L["home.btn.theme.dark"])</button>
-            <button type="button" aria-pressed="@Pressed(_themeSetting == "system")" @onclick='() => SetThemeAsync("system")'>@(L["home.btn.theme.system"])</button>
-        </div>
-    </div>
-    <div class="rt-srow">
-        <span>@(L["deck.settings.uiLang"])</span>
-        <div class="rt-seg" role="group" aria-label="@(L["deck.settings.uiLang"])">
-            <button type="button" aria-pressed="@Pressed(L.Lang == "vi")" @onclick='() => SetLangAsync("vi")'>Tiếng Việt</button>
-            <button type="button" aria-pressed="@Pressed(L.Lang == "en")" @onclick='() => SetLangAsync("en")'>English</button>
-        </div>
-    </div>
+    <AppearanceSection Value="_appearanceDraft"
+                       ThemeSetting="_themeSetting"
+                       Language="L.Lang"
+                       Busy="_appearanceBusy"
+                       ThemeChanged="SetThemeAsync"
+                       LanguageChanged="SetLangAsync"
+                       PreviewChanged="PreviewAppearanceAsync"
+                       CommitChanged="CommitAppearanceAsync"
+                       WallpaperSelected="OnWallpaperSelectedAsync"
+                       WallpaperRemoved="RemoveWallpaperAsync" />
 </section>
 
 @* Setup rerun hỏi lại từ bước 1, reuse artifact cùng version và repair artifact thiếu/hỏng/.partial;
@@ -554,8 +551,19 @@
     private string? _statusKind; // "saved" | "saveFailed" | null
     private string _appVersion = string.Empty;
     private bool _checking;
+    private const int AppearanceDebounceMilliseconds = 300;
+    private const long MaxWallpaperInputBytes = 10 * 1024 * 1024;
     private string _themeSetting = "system";
     private bool _appearanceLoaded;
+    private bool _appearanceBusy;
+    private AppSettings _appearanceDraft = AppSettings.Default;
+    private AppSettings _appearancePersisted = AppSettings.Default;
+    private AppSettings _previewAppearance = AppSettings.Default;
+    private readonly SemaphoreSlim _appearanceSaveGate = new(1, 1);
+    private CancellationTokenSource? _appearanceDebounce;
+    private Task _appearancePendingSave = Task.CompletedTask;
+    private int _appearanceChangeVersion;
+    private int _wallpaperPreviewVersion;
     private bool _overlayCornerTicks = true;
     private bool _overlayCornerTicksPersisted = true;
 
@@ -637,6 +645,8 @@
     protected override void OnInitialized()
     {
         AppSettings current = SettingsStore.Load();
+        _appearancePersisted = AppearanceRules.SanitizeAppearance(current);
+        _appearanceDraft = _appearancePersisted;
         _model.Provider = SettingsPanelSync.NormalizeProvider(current.Provider);
         _model.Src = current.Src;
         _model.Dst = current.Dst;
@@ -702,6 +712,7 @@
         {
             string? theme = await Js.GetThemeSettingAsync();
             if (theme is "light" or "dark" or "system") _themeSetting = theme;
+            await ApplyAppearancePreviewAsync(_appearanceDraft, forceWallpaperReload: true);
             _appearanceLoaded = true;
         }
         catch (Exception)
@@ -1689,6 +1700,7 @@
     public void Dispose()
     {
         _disposed = true; // chặn poll runtime gọi StateHasChanged sau khi sheet bị gỡ.
+        StopAppearanceLifecycle();
         L.Changed -= OnStateChanged;
         Js.OnWebViewReady -= OnStateChanged;
         Setup.Changed -= OnSetupChanged;

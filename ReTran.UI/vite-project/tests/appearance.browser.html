@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Appearance browser contract</title>
+  <link rel="stylesheet" href="/ReTran.UI/wwwroot/build/assets/styles.css">
+</head>
+<body>
+  <main id="appearance-app" class="rt-app">
+    <section id="appearance-surface" class="rt-appearance-preview">
+      <div id="appearance-result-preview" class="rt-result-preview">
+        <span id="appearance-result-text">Translated result text</span>
+      </div>
+    </section>
+  </main>
+  <pre id="results">RUNNING</pre>
+  <script type="module">
+    const results = document.getElementById('results');
+    const params = new URLSearchParams(location.search);
+    const testCase = params.get('case');
+
+    function assert(condition, message) {
+      if (!condition) throw new Error(message);
+    }
+
+    function report(status, message) {
+      document.documentElement.dataset.testStatus = status;
+      results.textContent = message;
+    }
+
+    function dotnetStream(bytes) {
+      return { arrayBuffer: async () => Uint8Array.from(bytes).buffer };
+    }
+
+    async function themeContract() {
+      const theme = testCase.slice('theme-'.length);
+      const reloadKey = `appearance-reloaded-${theme}`;
+      const reloaded = sessionStorage.getItem(reloadKey) === 'yes';
+      if (!reloaded) {
+        localStorage.removeItem('retran-theme');
+        if (theme !== 'absent') localStorage.setItem('retran-theme', theme);
+      }
+      const expectedPreference = theme === 'absent' ? 'system' : theme;
+      const expectedResolved = expectedPreference === 'system'
+        ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        : expectedPreference;
+      const module = await import('/ReTran.UI/wwwroot/build/assets/main.js');
+      assert(typeof module.applyAppearance === 'function', 'main.js must export applyAppearance');
+      assert(module.getThemeSetting() === expectedPreference,
+        `startup theme preference: ${module.getThemeSetting()} != ${expectedPreference}`);
+      assert(document.documentElement.dataset.theme === expectedResolved,
+        `startup resolved theme: ${document.documentElement.dataset.theme} != ${expectedResolved}`);
+      module.applyAppearance({ glass: 'frosted', strength: 60, fit: 'fill', opacity: 25, fade: true });
+      assert(document.documentElement.dataset.theme === expectedResolved,
+        'applyAppearance changed data-theme');
+      assert((localStorage.getItem('retran-theme') ?? 'system') === expectedPreference,
+        'applyAppearance changed retran-theme');
+
+      if (!reloaded) {
+        sessionStorage.setItem(reloadKey, 'yes');
+        location.reload();
+        return false;
+      }
+
+      module.initTheme();
+      module.applyAppearance({ glass: 'transparent', strength: 40, fit: 'fit', opacity: 50, fade: false });
+      module.disposeAppearance();
+      assert(module.getThemeSetting() === expectedPreference, 'reload changed the stored theme preference');
+      assert(document.documentElement.dataset.theme === expectedResolved, 'reload changed the resolved theme');
+      assert((localStorage.getItem('retran-theme') ?? 'system') === expectedPreference,
+        'Appearance disposal changed retran-theme');
+      return true;
+    }
+
+    async function wallpaperContract() {
+      localStorage.setItem('retran-theme', 'light');
+      const module = await import('/ReTran.UI/wwwroot/build/assets/main.js');
+      const created = [];
+      const revoked = [];
+      const create = URL.createObjectURL.bind(URL);
+      const revoke = URL.revokeObjectURL.bind(URL);
+      URL.createObjectURL = blob => {
+        const url = create(blob);
+        created.push(url);
+        return url;
+      };
+      URL.revokeObjectURL = url => {
+        revoked.push(url);
+        revoke(url);
+      };
+
+      await module.setWallpaper(dotnetStream([1, 2, 3]), 4);
+      assert(created.length === 1, 'the first stream must create one object URL');
+      assert(document.documentElement.style.getPropertyValue('--rt-wallpaper-image').includes(created[0]),
+        'the first object URL must be visible');
+      await module.setWallpaper(dotnetStream([4, 5, 6]), 5);
+      assert(created.length === 2, 'replacement must create a second object URL');
+      assert(revoked[0] === created[0], 'replacement must revoke the old object URL');
+      assert(document.documentElement.style.getPropertyValue('--rt-wallpaper-image').includes(created[1]),
+        'replacement must expose the new object URL');
+      let oldUrlReadable = true;
+      try { await fetch(created[0]); } catch { oldUrlReadable = false; }
+      assert(!oldUrlReadable, 'the revoked object URL must no longer be readable');
+
+      module.clearWallpaper();
+      assert(revoked.includes(created[1]), 'clearWallpaper must revoke the active URL');
+      assert(!document.documentElement.style.getPropertyValue('--rt-wallpaper-image'),
+        'clearWallpaper must remove the image token');
+      await module.setWallpaper(dotnetStream([7, 8, 9]), 6);
+      module.disposeAppearance();
+      assert(revoked.includes(created[2]), 'disposeAppearance must revoke the active URL');
+      module.disposeAppearance();
+      assert(revoked.filter(url => url === created[2]).length === 1,
+        'disposeAppearance must be idempotent');
+      assert(localStorage.getItem('retran-theme') === 'light', 'wallpaper lifecycle changed retran-theme');
+      assert(document.documentElement.dataset.theme === 'light', 'wallpaper lifecycle changed data-theme');
+    }
+
+    async function previewContract() {
+      const module = await import('/ReTran.UI/wwwroot/build/assets/main.js');
+      const result = document.getElementById('appearance-result-preview');
+      const surface = document.getElementById('appearance-surface');
+      const text = document.getElementById('appearance-result-text');
+      await module.setWallpaper(dotnetStream([1, 2, 3]), 1);
+      const expectedSizes = { fill: 'cover', fit: 'contain', stretch: '100% 100%' };
+      for (const [fit, expectedSize] of Object.entries(expectedSizes)) {
+        module.applyAppearance({ glass: 'off', strength: 60, fit, opacity: 25, fade: true });
+        const wallpaper = getComputedStyle(result, '::before');
+        assert(wallpaper.backgroundSize === expectedSize,
+          `${fit} background size: ${wallpaper.backgroundSize} != ${expectedSize}`);
+        assert(Number.parseFloat(wallpaper.opacity) === 0.25,
+          `${fit} opacity must remain independent of Glass`);
+        assert(wallpaper.maskImage !== 'none', 'fade must mask wallpaper edges');
+        assert(getComputedStyle(surface).backdropFilter === 'none',
+          'Off must disable glass backdrop blur');
+        assert(getComputedStyle(text).filter === 'none', 'result text must never be blurred');
+      }
+      module.applyAppearance({ glass: 'off', strength: 60, fit: 'fill', opacity: 25, fade: false });
+      assert(getComputedStyle(result, '::before').maskImage === 'none', 'fade=false must remove the mask');
+      module.applyAppearance({ glass: 'frosted', strength: 60, fit: 'fill', opacity: 25, fade: true });
+      assert(getComputedStyle(surface).backdropFilter.includes('blur'),
+        'Frosted must blur only the glass surface backdrop');
+      assert(getComputedStyle(text).filter === 'none', 'Frosted must not filter result text');
+      module.disposeAppearance();
+    }
+
+    try {
+      let completed = true;
+      if (testCase.startsWith('theme-')) completed = await themeContract();
+      else if (testCase === 'wallpaper') await wallpaperContract();
+      else if (testCase === 'preview') await previewContract();
+      else throw new Error(`Unknown browser contract: ${testCase}`);
+      if (completed) report('pass', `${testCase}: PASS`);
+    } catch (error) {
+      report('fail', error?.stack ?? String(error));
+    }
+  </script>
+</body>
+</html>

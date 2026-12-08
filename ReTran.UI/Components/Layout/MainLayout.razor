@@ -7,6 +7,8 @@
 @inject I18nService L
 @inject ReTran_App.Core.IPipelineUi Pipeline
 @inject JsInteropService Js
+@inject IAppSettingsStore SettingsStore
+@inject IWallpaperStore WallpaperStore
 @inject IJSRuntime JS
 @inject NavigationManager Navigation
 
@@ -172,6 +174,7 @@
             Js.Initialize(JS);
             Js.NotifyWebViewReady();
             _ = InitLangFromStorageAsync();
+            _ = ReloadAppearanceAsync();
         }
 
         if (_focusProfilesSheet)
@@ -208,6 +211,37 @@
         catch (Exception)
         {
             // JS/storage unavailable → keep the OS-culture default.
+        }
+    }
+
+    private async Task ReloadAppearanceAsync()
+    {
+        AppSettings current = AppearanceRules.SanitizeAppearance(SettingsStore.Load());
+        try
+        {
+            await Js.ApplyAppearanceAsync(current);
+            if (current.WallpaperAssetId is string assetId)
+            {
+                try
+                {
+                    await using Stream stream = await WallpaperStore.OpenReadAsync(
+                        assetId, current.WallpaperBlur, CancellationToken.None);
+                    await Js.SetWallpaperAsync(stream, current.AppearanceRevision);
+                }
+                catch (Exception)
+                {
+                    await Js.ClearWallpaperAsync();
+                    Toast.Show(L["settings.appearance.wallpaperUnavailable"], ToastSeverity.Error);
+                }
+            }
+            else
+            {
+                await Js.ClearWallpaperAsync();
+            }
+        }
+        catch (Exception)
+        {
+            // Appearance is best-effort during WebView startup; settings and theme remain untouched.
         }
     }
 

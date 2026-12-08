@@ -81,6 +81,14 @@ public static class AppearanceRules
         && left.WallpaperBlur == right.WallpaperBlur
         && left.WallpaperFade == right.WallpaperFade;
 
+    /// <summary>
+    /// Determines whether a preview must open a new prepared stream instead of reusing its current Blob.
+    /// Xác định preview có phải mở prepared stream mới thay vì tái sử dụng Blob hiện tại hay không.
+    /// </summary>
+    internal static bool NeedsWallpaperReload(AppSettings previous, AppSettings next) =>
+        !string.Equals(previous.WallpaperAssetId, next.WallpaperAssetId, StringComparison.Ordinal)
+        || previous.WallpaperBlur != next.WallpaperBlur;
+
     private static AppSettings WithAppearance(
         AppSettings settings,
         AppearancePreferenceUpdate update) =>

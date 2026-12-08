@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Text.Json;
 using Microsoft.AspNetCore.Components;
 using Microsoft.JSInterop;
 using ReTran_App.Services;
@@ -44,6 +45,66 @@ public class JsInteropServiceTests
         Assert.Equal("settings-owner", Assert.Single(module.Calls[1].Arguments!));
     }
 
+    [Fact]
+    public async Task AppearanceInterop_ForwardsOnlyCssStateAndNeverThemeOwnership()
+    {
+        var module = new RecordingJSObjectReference();
+        await using var service = new JsInteropService();
+        service.Initialize(new RecordingJSRuntime(module));
+        service.NotifyWebViewReady();
+        MethodInfo? apply = typeof(JsInteropService).GetMethod("ApplyAppearanceAsync");
+        Assert.NotNull(apply);
+        AppSettings settings = AppSettings.Default with
+        {
+            AppearanceGlass = "frosted",
+            AppearanceGlassStrength = 73,
+            WallpaperFit = "stretch",
+            WallpaperOpacity = 34,
+            WallpaperBlur = 16,
+            WallpaperFade = false,
+        };
+
+        await InvokeServiceAsync(apply!, service, settings);
+
+        var call = Assert.Single(module.Calls);
+        Assert.Equal("applyAppearance", call.Identifier);
+        JsonElement state = JsonSerializer.SerializeToElement(Assert.Single(call.Arguments!));
+        Assert.Equal("frosted", state.GetProperty("glass").GetString());
+        Assert.Equal(73, state.GetProperty("strength").GetInt32());
+        Assert.Equal("stretch", state.GetProperty("fit").GetString());
+        Assert.Equal(34, state.GetProperty("opacity").GetInt32());
+        Assert.False(state.GetProperty("fade").GetBoolean());
+        Assert.False(state.TryGetProperty("blur", out _));
+        Assert.False(state.TryGetProperty("theme", out _));
+        Assert.False(state.TryGetProperty("wallpaperAssetId", out _));
+    }
+
+    [Fact]
+    public async Task WallpaperInterop_StreamsClosesAndRevokesBeforeModuleDisposal()
+    {
+        var module = new RecordingJSObjectReference();
+        var service = new JsInteropService();
+        service.Initialize(new RecordingJSRuntime(module));
+        service.NotifyWebViewReady();
+        MethodInfo? set = typeof(JsInteropService).GetMethod("SetWallpaperAsync");
+        MethodInfo? clear = typeof(JsInteropService).GetMethod("ClearWallpaperAsync");
+        Assert.NotNull(set);
+        Assert.NotNull(clear);
+        var stream = new MemoryStream([1, 2, 3]);
+
+        await InvokeServiceAsync(set!, service, stream, 11);
+        await InvokeServiceAsync(clear!, service);
+        await service.DisposeAsync();
+
+        Assert.False(stream.CanRead);
+        Assert.Equal(["setWallpaper", "clearWallpaper", "disposeAppearance"],
+            module.Calls.Select(call => call.Identifier));
+        object?[] setArguments = module.Calls[0].Arguments!;
+        Assert.IsType<DotNetStreamReference>(setArguments[0]);
+        Assert.Equal(11, setArguments[1]);
+        Assert.Equal(1, module.DisposeCalls);
+    }
+
     private static async Task InvokeServiceAsync(
         MethodInfo method, JsInteropService service, params object?[] arguments)
     {
@@ -73,6 +134,7 @@ public class JsInteropServiceTests
     private sealed class RecordingJSObjectReference : IJSObjectReference
     {
         public List<(string Identifier, object?[]? Arguments)> Calls { get; } = [];
+        public int DisposeCalls { get; private set; }
 
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args)
         {
@@ -85,6 +147,10 @@ public class JsInteropServiceTests
             CancellationToken cancellationToken,
             object?[]? args) => InvokeAsync<TValue>(identifier, args);
 
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public ValueTask DisposeAsync()
+        {
+            DisposeCalls++;
+            return ValueTask.CompletedTask;
+        }
     }
 }

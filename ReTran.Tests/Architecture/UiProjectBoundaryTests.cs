@@ -170,6 +170,7 @@ public class UiProjectBoundaryTests
         [
             typeof(I18nService), typeof(IPipelineUi), typeof(IJSRuntime),
             typeof(IUpdateUi), typeof(JsInteropService), typeof(ToastService), typeof(NavigationManager),
+            typeof(IAppSettingsStore), typeof(IWallpaperStore),
         ];
 
         Assert.Equal(expected.Select(type => type.FullName).Order().ToArray(),

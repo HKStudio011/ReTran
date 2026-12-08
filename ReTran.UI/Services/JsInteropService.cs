@@ -102,6 +102,41 @@ public class JsInteropService : IAsyncDisposable
     /// <summary>Reads the persisted theme setting ("light", "dark" or "system"). Đọc theme đã lưu.</summary>
     public async ValueTask<string?> GetThemeSettingAsync() => await InvokeAsync<string?>("getThemeSetting");
 
+    /// <summary>
+    /// Applies sanitized Glass and wallpaper CSS state without changing theme ownership.
+    /// Áp trạng thái CSS Glass và wallpaper đã chuẩn hóa mà không thay quyền sở hữu theme.
+    /// </summary>
+    /// <param name="settings">Appearance settings to sanitize and map. Cài đặt appearance cần chuẩn hóa và ánh xạ.</param>
+    public async ValueTask ApplyAppearanceAsync(AppSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        AppSettings current = AppearanceRules.SanitizeAppearance(settings);
+        await InvokeVoidAsync("applyAppearance", new
+        {
+            glass = current.AppearanceGlass,
+            strength = current.AppearanceGlassStrength,
+            fit = current.WallpaperFit,
+            opacity = current.WallpaperOpacity,
+            fade = current.WallpaperFade,
+        });
+    }
+
+    /// <summary>
+    /// Streams one prepared wallpaper PNG to the WebView and closes the supplied stream after the transfer.
+    /// Truyền một PNG wallpaper đã chuẩn bị tới WebView và đóng stream được cung cấp sau khi truyền.
+    /// </summary>
+    /// <param name="stream">Readable prepared PNG stream owned by the caller. Stream PNG đã chuẩn bị, có thể đọc và do caller sở hữu.</param>
+    /// <param name="revision">Appearance revision associated with this preview. Revision appearance gắn với preview này.</param>
+    public async ValueTask SetWallpaperAsync(Stream stream, int revision)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        using var reference = new DotNetStreamReference(stream);
+        await InvokeVoidAsync("setWallpaper", reference, revision);
+    }
+
+    /// <summary>Clears the WebView wallpaper and revokes its object URL. Xóa wallpaper WebView và thu hồi object URL.</summary>
+    public async ValueTask ClearWallpaperAsync() => await InvokeVoidAsync("clearWallpaper");
+
     /// <summary>Copies text to the system clipboard. Sao chép văn bản vào clipboard hệ thống.</summary>
     public async ValueTask CopyTextAsync(string text) => await InvokeVoidAsync("copyText", text);
 
@@ -131,7 +166,14 @@ public class JsInteropService : IAsyncDisposable
         if (IsWebViewReady && moduleTask != null && moduleTask.IsValueCreated)
         {
             var module = await moduleTask.Value;
-            await module.DisposeAsync();
+            try
+            {
+                await module.InvokeVoidAsync("disposeAppearance");
+            }
+            finally
+            {
+                await module.DisposeAsync();
+            }
         }
     }
 }

@@ -1,0 +1,158 @@
+@using System.Globalization
+@using Microsoft.AspNetCore.Components.Forms
+@using ReTran_App.Services
+
+<div class="rt-appearance-layout">
+    <div class="rt-appearance-controls">
+        <div class="rt-srow">
+            <span>@(L["deck.settings.theme"])</span>
+            <div class="rt-seg" role="group" aria-label="@(L["deck.settings.theme"])">
+                <button id="appearance-theme-light" type="button" aria-pressed="@Pressed(ThemeSetting == "light")" @onclick='() => ThemeChanged.InvokeAsync("light")'>@(L["home.btn.theme.light"])</button>
+                <button id="appearance-theme-dark" type="button" aria-pressed="@Pressed(ThemeSetting == "dark")" @onclick='() => ThemeChanged.InvokeAsync("dark")'>@(L["home.btn.theme.dark"])</button>
+                <button id="appearance-theme-system" type="button" aria-pressed="@Pressed(ThemeSetting == "system")" @onclick='() => ThemeChanged.InvokeAsync("system")'>@(L["home.btn.theme.system"])</button>
+            </div>
+        </div>
+        <div class="rt-srow">
+            <span>@(L["deck.settings.uiLang"])</span>
+            <div class="rt-seg" role="group" aria-label="@(L["deck.settings.uiLang"])">
+                <button id="appearance-lang-vi" type="button" aria-pressed="@Pressed(Language == "vi")" @onclick='() => LanguageChanged.InvokeAsync("vi")'>Tiếng Việt</button>
+                <button id="appearance-lang-en" type="button" aria-pressed="@Pressed(Language == "en")" @onclick='() => LanguageChanged.InvokeAsync("en")'>English</button>
+            </div>
+        </div>
+        <div class="rt-srow">
+            <span>@(L["settings.appearance.glass"])</span>
+            <div class="rt-seg" role="group" aria-label="@(L["settings.appearance.glass"])">
+                <button id="appearance-glass-off" type="button" disabled="@Busy" aria-pressed="@Pressed(Value.AppearanceGlass == "off")" @onclick='() => Commit(Value with { AppearanceGlass = "off" })'>@(L["settings.appearance.off"])</button>
+                <button id="appearance-glass-transparent" type="button" disabled="@Busy" aria-pressed="@Pressed(Value.AppearanceGlass == "transparent")" @onclick='() => Commit(Value with { AppearanceGlass = "transparent" })'>@(L["settings.appearance.transparent"])</button>
+                <button id="appearance-glass-frosted" type="button" disabled="@Busy" aria-pressed="@Pressed(Value.AppearanceGlass == "frosted")" @onclick='() => Commit(Value with { AppearanceGlass = "frosted" })'>@(L["settings.appearance.frosted"])</button>
+            </div>
+        </div>
+        <div class="rt-srow">
+            <span>@(L["settings.appearance.strength"])</span>
+            <div class="rt-appearance-slider">
+                <input id="appearance-glass-strength" type="range" min="0" max="100" step="1"
+                       value="@Value.AppearanceGlassStrength" disabled="@Busy"
+                       aria-label="@(L["settings.appearance.strength"])"
+                       @oninput="e => Preview(Value with { AppearanceGlassStrength = IntValue(e) })" />
+                <span class="rt-appearance-value rt-mono">@Value.AppearanceGlassStrength%</span>
+            </div>
+        </div>
+        <div class="rt-srow">
+            <span>@(L["settings.appearance.wallpaper"])</span>
+            <div class="rt-appearance-file">
+                <InputFile id="appearance-wallpaper-input" class="rt-appearance-file-input"
+                           accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+                           disabled="@Busy" OnChange="WallpaperSelected"
+                           aria-label="@(L["settings.appearance.choose"])" />
+                <label class="rt-btn rt-mini rt-appearance-file-label" for="appearance-wallpaper-input">@(L["settings.appearance.choose"])</label>
+                <button id="appearance-wallpaper-remove" type="button" class="rt-btn rt-mini"
+                        disabled="@(Busy || Value.WallpaperAssetId is null)" @onclick="WallpaperRemoved">
+                    @(L["settings.appearance.remove"])
+                </button>
+            </div>
+        </div>
+        <div class="rt-srow">
+            <span>@(L["settings.appearance.fit"])</span>
+            <div class="rt-select">
+                <select id="appearance-wallpaper-fit" value="@Value.WallpaperFit" disabled="@Busy"
+                        aria-label="@(L["settings.appearance.fit"])"
+                        @onchange='e => Commit(Value with { WallpaperFit = e.Value?.ToString() ?? "fill" })'>
+                    <option value="fill">@(L["settings.appearance.fit.fill"])</option>
+                    <option value="fit">@(L["settings.appearance.fit.fit"])</option>
+                    <option value="stretch">@(L["settings.appearance.fit.stretch"])</option>
+                </select>
+                <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+            </div>
+        </div>
+        <div class="rt-srow">
+            <span>@(L["settings.appearance.opacity"])</span>
+            <div class="rt-appearance-slider">
+                <input id="appearance-wallpaper-opacity" type="range" min="0" max="100" step="1"
+                       value="@Value.WallpaperOpacity" disabled="@Busy"
+                       aria-label="@(L["settings.appearance.opacity"])"
+                       @oninput="e => Preview(Value with { WallpaperOpacity = IntValue(e) })" />
+                <span class="rt-appearance-value rt-mono">@Value.WallpaperOpacity%</span>
+            </div>
+        </div>
+        <div class="rt-srow">
+            <span>@(L["settings.appearance.blur"])</span>
+            <div class="rt-appearance-slider">
+                <input id="appearance-wallpaper-blur" type="range" min="0" max="24" step="1"
+                       value="@Value.WallpaperBlur" disabled="@Busy"
+                       aria-label="@(L["settings.appearance.blur"])"
+                       @oninput="e => Preview(Value with { WallpaperBlur = IntValue(e) })" />
+                <span class="rt-appearance-value rt-mono">@Value.WallpaperBlur px</span>
+            </div>
+        </div>
+        <div class="rt-srow">
+            <span>@(L["settings.appearance.fade"])</span>
+            <input id="appearance-wallpaper-fade" type="checkbox" checked="@Value.WallpaperFade"
+                   disabled="@Busy" aria-label="@(L["settings.appearance.fade"])"
+                   @onchange="e => Commit(Value with { WallpaperFade = e.Value is true })" />
+        </div>
+        <div class="rt-field-row">
+            <button id="appearance-preset" type="button" class="rt-btn rt-mini" disabled="@Busy"
+                    @onclick="ApplyPreset">@(L["settings.appearance.preset"])</button>
+        </div>
+    </div>
+    <div id="appearance-surface" class="rt-appearance-preview">
+        <div class="rt-appearance-preview-title">@(L["settings.appearance.preview"])</div>
+        <div id="appearance-result-preview" class="rt-result-preview">
+            <span>@(L["settings.appearance.previewText"])</span>
+        </div>
+        <p class="rt-appearance-preview-note">@(L["settings.appearance.hint"])</p>
+    </div>
+</div>
+
+@code {
+    /// <summary>Gets the localization service. Lấy service localization.</summary>
+    [Inject] private I18nService L { get; set; } = null!;
+
+    /// <summary>Gets or sets the current appearance draft owned by SettingsPanel. Lấy hoặc đặt draft appearance do SettingsPanel sở hữu.</summary>
+    [Parameter] public AppSettings Value { get; set; } = AppSettings.Default;
+
+    /// <summary>Gets or sets the stored WebView theme preference. Lấy hoặc đặt theme preference đã lưu của WebView.</summary>
+    [Parameter] public string ThemeSetting { get; set; } = "system";
+
+    /// <summary>Gets or sets the active UI language. Lấy hoặc đặt ngôn ngữ UI đang hoạt động.</summary>
+    [Parameter] public string Language { get; set; } = "vi";
+
+    /// <summary>Gets or sets whether asset operations temporarily disable appearance controls. Lấy hoặc đặt trạng thái thao tác asset tạm khóa controls appearance.</summary>
+    [Parameter] public bool Busy { get; set; }
+
+    /// <summary>Gets or sets the theme callback. Lấy hoặc đặt callback đổi theme.</summary>
+    [Parameter] public EventCallback<string> ThemeChanged { get; set; }
+
+    /// <summary>Gets or sets the language callback. Lấy hoặc đặt callback đổi ngôn ngữ.</summary>
+    [Parameter] public EventCallback<string> LanguageChanged { get; set; }
+
+    /// <summary>Gets or sets the immediate-preview, debounced-persistence callback. Lấy hoặc đặt callback preview tức thì và lưu debounce.</summary>
+    [Parameter] public EventCallback<AppSettings> PreviewChanged { get; set; }
+
+    /// <summary>Gets or sets the immediate-preview-and-persistence callback. Lấy hoặc đặt callback preview và lưu tức thì.</summary>
+    [Parameter] public EventCallback<AppSettings> CommitChanged { get; set; }
+
+    /// <summary>Gets or sets the wallpaper picker callback. Lấy hoặc đặt callback chọn wallpaper.</summary>
+    [Parameter] public EventCallback<InputFileChangeEventArgs> WallpaperSelected { get; set; }
+
+    /// <summary>Gets or sets the wallpaper removal callback. Lấy hoặc đặt callback xóa wallpaper.</summary>
+    [Parameter] public EventCallback WallpaperRemoved { get; set; }
+
+    private static string Pressed(bool value) => value ? "true" : "false";
+
+    private static int IntValue(ChangeEventArgs e) =>
+        int.TryParse(e.Value?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : 0;
+
+    private Task Preview(AppSettings next) => PreviewChanged.InvokeAsync(next);
+
+    private Task Commit(AppSettings next) => CommitChanged.InvokeAsync(next);
+
+    private Task ApplyPreset() => Commit(Value with
+    {
+        AppearanceGlass = "frosted",
+        AppearanceGlassStrength = 60,
+        WallpaperOpacity = 25,
+        WallpaperBlur = 8,
+        WallpaperFade = true,
+    });
+}

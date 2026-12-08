@@ -12,6 +12,14 @@ export {
 
 export { trapFocus, releaseFocus } from './modal-focus'
 
+export {
+  applyAppearance,
+  setWallpaper,
+  clearWallpaper,
+  disposeAppearance,
+} from './appearance-manager'
+export type { AppearanceCssState, DotNetStreamReference } from './appearance-manager'
+
 /** Copies text to the clipboard. Sao chép văn bản vào clipboard. */
 export async function copyText(text: string): Promise<void> {
   await navigator.clipboard.writeText(text);

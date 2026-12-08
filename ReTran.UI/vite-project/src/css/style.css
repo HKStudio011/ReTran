@@ -20,6 +20,7 @@
 @import "./fonts.css";
 @import "./utility.css";
 @import "./deck.css";
+@import "./appearance.css";
 
 @layer base {
   * {

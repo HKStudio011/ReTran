@@ -250,6 +250,41 @@ public class AppearanceRulesTests
     }
 
     [Fact]
+    public void NeedsWallpaperReload_OnlyAssetOrPreparedBlurChangesRequireANewStream()
+    {
+        var method = typeof(AppearanceRules).GetMethod(
+            "NeedsWallpaperReload",
+            System.Reflection.BindingFlags.Static |
+            System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(method);
+        var current = AppSettings.Default with
+        {
+            WallpaperAssetId = AssetId,
+            WallpaperFit = "fill",
+            WallpaperOpacity = 25,
+            WallpaperBlur = 8,
+            WallpaperFade = true,
+        };
+
+        bool NeedsReload(AppSettings left, AppSettings right) =>
+            (bool)method!.Invoke(null, [left, right])!;
+
+        Assert.False(NeedsReload(current, current with
+        {
+            AppearanceGlass = "frosted",
+            AppearanceGlassStrength = 90,
+            WallpaperFit = "stretch",
+            WallpaperOpacity = 70,
+            WallpaperFade = false,
+            AppearanceRevision = 99,
+        }));
+        Assert.True(NeedsReload(current, current with { WallpaperBlur = 9 }));
+        Assert.True(NeedsReload(current, current with { WallpaperAssetId = null }));
+        Assert.True(NeedsReload(current with { WallpaperAssetId = null }, current));
+    }
+
+    [Fact]
     public void ApplyAppearance_RevisionOverflow_ThrowsAndLeavesCurrentUntouched()
     {
         var current = AppSettings.Default with { AppearanceRevision = int.MaxValue };
