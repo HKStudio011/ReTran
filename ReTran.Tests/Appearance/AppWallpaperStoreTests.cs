@@ -1,0 +1,488 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
+using ReTran_App;
+using ReTran_App.Services;
+using ReTran.UI;
+using Color = System.Drawing.Color;
+using ImageFormat = System.Drawing.Imaging.ImageFormat;
+
+namespace ReTran.Tests.Appearance;
+
+public class AppWallpaperStoreTests
+{
+    private const int MaxInputBytes = 10 * 1024 * 1024;
+    private const long MaxPngBytes = 64L * 1024 * 1024;
+    private static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
+
+    [Fact]
+    public void WallpaperAssetInfo_Constructor_ExposesExactMetadata()
+    {
+        const string id = "0123456789abcdef0123456789abcdef";
+        var info = new WallpaperAssetInfo(id, 640, 480, 12345, "image/png");
+
+        Assert.True(typeof(WallpaperAssetInfo).IsSealed);
+        Assert.Equal(typeof(UiAssembly).Assembly, typeof(WallpaperAssetInfo).Assembly);
+        Assert.Equal(
+            new[] { "ContentType", "Height", "Id", "LengthBytes", "Width" },
+            typeof(WallpaperAssetInfo).GetProperties().Select(property => property.Name).Order().ToArray());
+        Assert.Equal(id, info.Id);
+        Assert.Equal(640, info.Width);
+        Assert.Equal(480, info.Height);
+        Assert.Equal(12345, info.LengthBytes);
+        Assert.Equal("image/png", info.ContentType);
+        Assert.Equal(info with { }, info);
+    }
+
+    [Fact]
+    public void WallpaperStoreContract_ExposesExactPortableStreamSurface()
+    {
+        Type contract = typeof(IWallpaperStore);
+        MethodInfo[] methods = contract.GetMethods();
+
+        Assert.Equal(typeof(UiAssembly).Assembly, contract.Assembly);
+        Assert.Equal(3, methods.Length);
+        AssertMethod(
+            methods.Single(method => method.Name == "ImportAsync"),
+            typeof(Task<WallpaperAssetInfo>),
+            typeof(Stream), typeof(string), typeof(CancellationToken));
+        AssertMethod(
+            methods.Single(method => method.Name == "OpenReadAsync"),
+            typeof(Task<Stream>),
+            typeof(string), typeof(int), typeof(CancellationToken));
+        AssertMethod(
+            methods.Single(method => method.Name == "DeleteAsync"),
+            typeof(Task),
+            typeof(string), typeof(CancellationToken));
+    }
+
+    [Theory(Skip = "US2 T007")]
+    [InlineData("png")]
+    [InlineData("jpeg")]
+    public async Task ImportAsync_ValidPngOrJpeg_NormalizesAndReturnsCallerOwnedReadOnlyPng(string format)
+    {
+        using var fx = new WallpaperStoreFixture();
+        byte[] input = CreateImage(7, 5, format);
+
+        WallpaperAssetInfo info = await fx.Store.ImportAsync(
+            new MemoryStream(input, writable: false), $"sample.{format}", CancellationToken.None);
+
+        Assert.Matches("^[0-9a-f]{32}$", info.Id);
+        Assert.Equal(7, info.Width);
+        Assert.Equal(5, info.Height);
+        Assert.Equal("image/png", info.ContentType);
+        Assert.InRange(info.LengthBytes, 1, MaxPngBytes);
+        string source = fx.FindSourcePath(info.Id);
+        byte[] sourceBytes = await File.ReadAllBytesAsync(source);
+        Assert.Equal(info.LengthBytes, sourceBytes.LongLength);
+        AssertPng(sourceBytes, 7, 5);
+        await using Stream opened = await fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None);
+        Assert.True(opened.CanRead);
+        Assert.False(opened.CanWrite);
+        AssertPng(await ReadAllBytesAsync(opened), 7, 5);
+    }
+
+    [Fact(Skip = "US2 T007")]
+    public async Task ImportAsync_WrongSignature_RejectsAndLeavesNoFiles()
+    {
+        using var fx = new WallpaperStoreFixture();
+        byte[] gifNamedPng = [71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 0, 0, 0];
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fx.Store.ImportAsync(
+            new MemoryStream(gifNamedPng, writable: false), "pretend.png", CancellationToken.None));
+
+        Assert.Empty(fx.AllFiles());
+    }
+
+    [Fact(Skip = "US2 T007")]
+    public async Task ImportAsync_InputAbove10MiB_RejectsBeforeCreatingAnAsset()
+    {
+        using var fx = new WallpaperStoreFixture();
+        byte[] validPng = CreateImage(1, 1, "png");
+        byte[] oversized = new byte[MaxInputBytes + 1];
+        validPng.CopyTo(oversized, 0);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fx.Store.ImportAsync(
+            new MemoryStream(oversized, writable: false), "oversized.png", CancellationToken.None));
+
+        Assert.Empty(fx.AllFiles());
+    }
+
+    [Theory(Skip = "US2 T007")]
+    [InlineData(4097, 1)]
+    [InlineData(1, 4097)]
+    public async Task ImportAsync_DecodedDimensionAbove4096_RejectsAndLeavesNoFiles(int width, int height)
+    {
+        using var fx = new WallpaperStoreFixture();
+        byte[] input = CreateImage(width, height, "png");
+        Assert.True(input.Length <= MaxInputBytes);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fx.Store.ImportAsync(
+            new MemoryStream(input, writable: false), "dimensions.png", CancellationToken.None));
+
+        Assert.Empty(fx.AllFiles());
+    }
+
+    [Fact(Skip = "US2 T007")]
+    public async Task PrepareAsync_NormalizedSourceAbove64MiB_RejectsWithoutEvictingValidVariant()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 3, 3);
+        PreparedAsset existing = await fx.PrepareAsync(info.Id, 0);
+        string source = fx.FindSourcePath(info.Id, existing.Path);
+        byte[] preparedBytes = await File.ReadAllBytesAsync(existing.Path);
+        MakeOversizedPng(source);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fx.PrepareAsync(info.Id, 1));
+
+        Assert.True(new FileInfo(source).Length > MaxPngBytes);
+        Assert.Equal(preparedBytes, await File.ReadAllBytesAsync(existing.Path));
+    }
+
+    [Fact(Skip = "US2 T007")]
+    public async Task OpenReadAsync_PreparedPngAbove64MiB_RejectsInsteadOfServingIt()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 4, 4);
+        PreparedAsset prepared = await fx.PrepareAsync(info.Id, 0);
+        MakeOversizedPng(prepared.Path);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
+    }
+
+    [Fact(Skip = "US2 T007")]
+    public async Task ImportAsync_InvalidReplacementCandidate_PreservesExistingSourceAndPreparedBytes()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo original = await ImportPngAsync(fx, 8, 6);
+        PreparedAsset prepared = await fx.PrepareAsync(original.Id, 0);
+        string source = fx.FindSourcePath(original.Id, prepared.Path);
+        Dictionary<string, byte[]> before = fx.SnapshotFiles();
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fx.Store.ImportAsync(
+            new MemoryStream([0, 1, 2, 3, 4], writable: false), "replacement.png", CancellationToken.None));
+
+        Dictionary<string, byte[]> after = fx.SnapshotFiles();
+        Assert.Equal(before.Keys.Order().ToArray(), after.Keys.Order().ToArray());
+        foreach (string path in before.Keys) Assert.Equal(before[path], after[path]);
+        Assert.True(File.Exists(source));
+        Assert.True(File.Exists(prepared.Path));
+        await using Stream opened = await fx.Store.OpenReadAsync(original.Id, 0, CancellationToken.None);
+        Assert.Equal(before[fx.RelativePath(prepared.Path)], await ReadAllBytesAsync(opened));
+    }
+
+    [Fact(Skip = "US2 T007")]
+    public async Task DeleteAsync_ReplacedSource_RemovesOnlyOldAssetAndKeepsNewAssetReadable()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo original = await ImportPngAsync(fx, 8, 6);
+        byte[] replacementInput = CreateImage(9, 7, "jpeg");
+        WallpaperAssetInfo replacement = await fx.Store.ImportAsync(
+            new MemoryStream(replacementInput, writable: false), "replacement.jpg", CancellationToken.None);
+        string oldSource = fx.FindSourcePath(original.Id);
+        string newSource = fx.FindSourcePath(replacement.Id);
+
+        Assert.NotEqual(original.Id, replacement.Id);
+        Assert.True(File.Exists(oldSource));
+        await fx.Store.DeleteAsync(original.Id, CancellationToken.None);
+
+        Assert.False(File.Exists(oldSource));
+        Assert.True(File.Exists(newSource));
+        await using Stream opened = await fx.Store.OpenReadAsync(replacement.Id, 0, CancellationToken.None);
+        AssertPng(await ReadAllBytesAsync(opened), 9, 7);
+    }
+
+    [Fact(Skip = "US2 T007")]
+    public async Task DeleteAsync_KnownSource_IsIdempotentAndRemovesSourceAndPreparedVariantsOnly()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 5, 5);
+        PreparedAsset first = await fx.PrepareAsync(info.Id, 0);
+        PreparedAsset second = await fx.PrepareAsync(info.Id, 1);
+        string source = fx.FindSourcePath(info.Id, first.Path, second.Path);
+        string unrelated = Path.Combine(fx.Root, "keep.txt");
+        await File.WriteAllTextAsync(unrelated, "do not delete");
+
+        await fx.Store.DeleteAsync(info.Id, CancellationToken.None);
+        await fx.Store.DeleteAsync(info.Id, CancellationToken.None);
+
+        Assert.False(File.Exists(source));
+        Assert.False(File.Exists(first.Path));
+        Assert.False(File.Exists(second.Path));
+        Assert.Equal("do not delete", await File.ReadAllTextAsync(unrelated));
+        await Assert.ThrowsAsync<FileNotFoundException>(() =>
+            fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
+    }
+
+    [Fact(Skip = "US2 T007")]
+    public async Task OpenReadAsync_MissingSource_ThrowsFileNotFound()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 2, 2);
+        string source = fx.FindSourcePath(info.Id);
+        File.Delete(source);
+
+        await Assert.ThrowsAsync<FileNotFoundException>(() =>
+            fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
+    }
+
+    [Fact(Skip = "US2 T007")]
+    public async Task OpenReadAsync_CorruptSource_ThrowsInvalidDataInsteadOfServingBytes()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 2, 2);
+        string source = fx.FindSourcePath(info.Id);
+        await File.WriteAllBytesAsync(source, [137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
+    }
+
+    [Theory(Skip = "US2 T007")]
+    [InlineData("../outside.png")]
+    [InlineData("..\\outside.png")]
+    [InlineData("01234567-89ab-cdef-0123-456789abcdef")]
+    [InlineData("not-a-guid")]
+    [InlineData("")]
+    public async Task OpenReadAndDelete_InvalidOrTraversalId_RejectWithoutTouchingOutsideFile(string assetId)
+    {
+        using var fx = new WallpaperStoreFixture();
+        string outside = Path.Combine(fx.OutsideRoot, "outside-sentinel.png");
+        byte[] sentinel = CreateImage(2, 2, "png");
+        await File.WriteAllBytesAsync(outside, sentinel);
+
+        await Assert.ThrowsAnyAsync<ArgumentException>(() =>
+            fx.Store.OpenReadAsync(assetId, 0, CancellationToken.None));
+        await Assert.ThrowsAnyAsync<ArgumentException>(() =>
+            fx.Store.DeleteAsync(assetId, CancellationToken.None));
+
+        Assert.Equal(sentinel, await File.ReadAllBytesAsync(outside));
+    }
+
+    [Theory(Skip = "US2 T007")]
+    [InlineData(-1)]
+    [InlineData(25)]
+    [InlineData(int.MaxValue)]
+    public async Task OpenReadAsync_InvalidBlur_ThrowsArgumentException(int blur)
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 2, 2);
+        string[] before = fx.AllFiles();
+
+        await Assert.ThrowsAnyAsync<ArgumentException>(() =>
+            fx.Store.OpenReadAsync(info.Id, blur, CancellationToken.None));
+
+        Assert.Equal(before, fx.AllFiles());
+    }
+
+    [Fact(Skip = "US2 T007")]
+    public async Task ImportAsync_FileNamePath_CannotChooseDestinationOrOverwriteCallerFile()
+    {
+        using var fx = new WallpaperStoreFixture();
+        byte[] input = CreateImage(6, 4, "png");
+        string callerPath = Path.Combine(fx.OutsideRoot, "caller-input.png");
+        await File.WriteAllBytesAsync(callerPath, input);
+        await using FileStream caller = new(callerPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+        WallpaperAssetInfo info = await fx.Store.ImportAsync(caller, callerPath, CancellationToken.None);
+
+        Assert.Equal(input, await File.ReadAllBytesAsync(callerPath));
+        Assert.DoesNotContain('.', info.Id);
+        Assert.DoesNotContain('/', info.Id);
+        Assert.DoesNotContain('\\', info.Id);
+        string source = fx.FindSourcePath(info.Id);
+        string fullSource = Path.GetFullPath(source);
+        Assert.StartsWith(fx.RootWithSeparator, fullSource, StringComparison.OrdinalIgnoreCase);
+        Assert.NotEqual(Path.GetFullPath(callerPath), fullSource);
+    }
+
+    [Fact(Skip = "US2 T007")]
+    public async Task PrepareAsync_ThirdVariant_EvictsLeastRecentlyUsedAndKeepsOnlyTwo()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 12, 9);
+        PreparedAsset zero = await fx.PrepareAsync(info.Id, 0);
+        PreparedAsset one = await fx.PrepareAsync(info.Id, 1);
+        await using (Stream touched = await fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None))
+        {
+            AssertPng(await ReadAllBytesAsync(touched), 12, 9);
+        }
+
+        PreparedAsset two = await fx.PrepareAsync(info.Id, 2);
+
+        Assert.False(File.Exists(one.Path));
+        Assert.True(File.Exists(zero.Path));
+        Assert.True(File.Exists(two.Path));
+        Assert.Equal(0, zero.Blur);
+        Assert.Equal(2, two.Blur);
+        Assert.Equal(info.Id, two.AssetId);
+        Assert.Equal(12, two.Width);
+        Assert.Equal(9, two.Height);
+        string source = fx.FindSourcePath(info.Id, zero.Path, one.Path, two.Path);
+        Assert.Equal(2, fx.PreparedPngFiles(info.Id, source).Length);
+    }
+
+    private static void AssertMethod(MethodInfo method, Type returnType, params Type[] parameterTypes)
+    {
+        Assert.Equal(returnType, method.ReturnType);
+        Assert.Equal(parameterTypes, method.GetParameters().Select(parameter => parameter.ParameterType).ToArray());
+    }
+
+    private static async Task<WallpaperAssetInfo> ImportPngAsync(
+        WallpaperStoreFixture fx, int width, int height)
+    {
+        byte[] input = CreateImage(width, height, "png");
+        return await fx.Store.ImportAsync(
+            new MemoryStream(input, writable: false), "source.png", CancellationToken.None);
+    }
+
+    private static byte[] CreateImage(int width, int height, string format)
+    {
+        using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using (Graphics graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.Clear(Color.Navy);
+            graphics.FillRectangle(Brushes.Orange, 0, 0, Math.Max(1, width / 2), Math.Max(1, height / 2));
+        }
+        using var output = new MemoryStream();
+        bitmap.Save(output, format == "jpeg" ? ImageFormat.Jpeg : ImageFormat.Png);
+        return output.ToArray();
+    }
+
+    private static void AssertPng(byte[] bytes, int width, int height)
+    {
+        Assert.InRange(bytes.LongLength, 1, MaxPngBytes);
+        Assert.Equal(PngSignature, bytes.Take(PngSignature.Length).ToArray());
+        using var input = new MemoryStream(bytes, writable: false);
+        using var bitmap = new Bitmap(input);
+        Assert.Equal(width, bitmap.Width);
+        Assert.Equal(height, bitmap.Height);
+    }
+
+    private static async Task<byte[]> ReadAllBytesAsync(Stream input)
+    {
+        using var output = new MemoryStream();
+        await input.CopyToAsync(output);
+        return output.ToArray();
+    }
+
+    private static void MakeOversizedPng(string path)
+    {
+        Assert.Equal(PngSignature, File.ReadAllBytes(path).Take(PngSignature.Length).ToArray());
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None);
+        stream.SetLength(MaxPngBytes + 1);
+    }
+
+    private sealed record PreparedAsset(
+        string AssetId, int Width, int Height, int Blur, string Path);
+
+    private sealed class WallpaperStoreFixture : IDisposable
+    {
+        private IWallpaperStore? _store;
+
+        public WallpaperStoreFixture()
+        {
+            string id = Guid.NewGuid().ToString("N");
+            Root = Path.Combine(Path.GetTempPath(), $"retran-wallpaper-{id}");
+            OutsideRoot = Path.Combine(Path.GetTempPath(), $"retran-wallpaper-outside-{id}");
+            Directory.CreateDirectory(Root);
+            Directory.CreateDirectory(OutsideRoot);
+        }
+
+        public string Root { get; }
+        public string OutsideRoot { get; }
+        public string RootWithSeparator => Path.EndsInDirectorySeparator(Root) ? Root : Root + Path.DirectorySeparatorChar;
+        public IWallpaperStore Store => _store ??= CreateStore(Root);
+
+        public async Task<PreparedAsset> PrepareAsync(string assetId, int blur)
+        {
+            MethodInfo method = Store.GetType().GetMethod(
+                "PrepareAsync",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                binder: null,
+                types: [typeof(string), typeof(int), typeof(CancellationToken)],
+                modifiers: null) ?? throw new MissingMethodException(Store.GetType().FullName, "PrepareAsync");
+            object taskObject;
+            try
+            {
+                taskObject = method.Invoke(Store, [assetId, blur, CancellationToken.None])
+                    ?? throw new InvalidOperationException("PrepareAsync returned null.");
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException is not null)
+            {
+                ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+                throw;
+            }
+            Task task = Assert.IsAssignableFrom<Task>(taskObject);
+            await task;
+            object result = taskObject.GetType().GetProperty("Result")?.GetValue(taskObject)
+                ?? throw new InvalidOperationException("PrepareAsync returned no asset.");
+            string path = (string)(result.GetType().GetProperty("Path")?.GetValue(result)
+                ?? throw new InvalidOperationException("Prepared asset has no path."));
+            Assert.StartsWith(RootWithSeparator, Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase);
+            return new PreparedAsset(
+                (string)(result.GetType().GetProperty("AssetId")?.GetValue(result)
+                    ?? throw new InvalidOperationException("Prepared asset has no id.")),
+                (int)(result.GetType().GetProperty("Width")?.GetValue(result)
+                    ?? throw new InvalidOperationException("Prepared asset has no width.")),
+                (int)(result.GetType().GetProperty("Height")?.GetValue(result)
+                    ?? throw new InvalidOperationException("Prepared asset has no height.")),
+                (int)(result.GetType().GetProperty("Blur")?.GetValue(result)
+                    ?? throw new InvalidOperationException("Prepared asset has no blur.")),
+                path);
+        }
+
+        public string FindSourcePath(string assetId, params string[] preparedPaths)
+        {
+            var excluded = new HashSet<string>(preparedPaths.Select(Path.GetFullPath), StringComparer.OrdinalIgnoreCase);
+            string[] candidates = Directory.EnumerateFiles(Root, "*.png", SearchOption.AllDirectories)
+                .Where(path => Path.GetFileName(path).Contains(assetId, StringComparison.OrdinalIgnoreCase))
+                .Where(path => !excluded.Contains(Path.GetFullPath(path)))
+                .ToArray();
+            return Assert.Single(candidates);
+        }
+
+        public string[] PreparedPngFiles(string assetId, string sourcePath) =>
+            Directory.EnumerateFiles(Root, "*.png", SearchOption.AllDirectories)
+                .Where(path => Path.GetFileName(path).Contains(assetId, StringComparison.OrdinalIgnoreCase))
+                .Where(path => !string.Equals(Path.GetFullPath(path), Path.GetFullPath(sourcePath), StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+
+        public string[] AllFiles() => Directory.Exists(Root)
+            ? Directory.EnumerateFiles(Root, "*", SearchOption.AllDirectories)
+                .Select(RelativePath).Order().ToArray()
+            : [];
+
+        public Dictionary<string, byte[]> SnapshotFiles() =>
+            Directory.EnumerateFiles(Root, "*", SearchOption.AllDirectories)
+                .ToDictionary(RelativePath, File.ReadAllBytes);
+
+        public string RelativePath(string path) => Path.GetRelativePath(Root, path);
+
+        public void Dispose()
+        {
+            if (_store is IDisposable disposable) disposable.Dispose();
+            else if (_store is IAsyncDisposable asyncDisposable)
+                asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            if (Directory.Exists(Root)) Directory.Delete(Root, recursive: true);
+            if (Directory.Exists(OutsideRoot)) Directory.Delete(OutsideRoot, recursive: true);
+        }
+
+        private static IWallpaperStore CreateStore(string root)
+        {
+            Type storeType = typeof(MauiProgram).Assembly.GetType(
+                "ReTran_App.Services.Appearance.AppWallpaperStore", throwOnError: false)
+                ?? throw new MissingMemberException(
+                    "ReTran_App.Services.Appearance.AppWallpaperStore is not implemented.");
+            ConstructorInfo constructor = storeType.GetConstructor(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                binder: null,
+                types: [typeof(string)],
+                modifiers: null)
+                ?? throw new MissingMethodException(storeType.FullName, ".ctor(string rootPath)");
+            return Assert.IsAssignableFrom<IWallpaperStore>(constructor.Invoke([root]));
+        }
+    }
+}
