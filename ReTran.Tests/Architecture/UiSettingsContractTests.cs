@@ -405,6 +405,23 @@ public class UiSettingsContractTests
     }
 
     [Fact]
+    public async Task AppearancePanel_ThemeAndLanguageCallbacks_RefreshSelectionParameters()
+    {
+        await using var fx = new SettingsTestHarness();
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.SetPanelSectionAsync(panel, SettingsSection.Appearance);
+        AppearanceSection appearance = Assert.Single(fx.Renderer.Components.OfType<AppearanceSection>());
+
+        await fx.InvokePanelAsync(panel, "SetThemeAsync", "light");
+        await fx.Renderer.Dispatcher.InvokeAsync(() => { });
+        Assert.Equal("light", appearance.ThemeSetting);
+
+        await fx.InvokePanelAsync(panel, "SetLangAsync", "vi");
+        await fx.Renderer.Dispatcher.InvokeAsync(() => { });
+        Assert.Equal("vi", appearance.Language);
+    }
+
+    [Fact]
     public async Task SettingsPanel_RuntimeSmoke_OcrModelsConfigAndDeferredSaves()
     {
         await using var fx = new SettingsTestHarness();
@@ -1167,6 +1184,7 @@ public class UiSettingsContractTests
 
             var services = new ServiceCollection();
             services.AddLogging();
+            services.AddSingleton<IComponentActivator>(ComponentActivator);
             services.AddSingleton(Localization);
             services.AddSingleton(Toast);
             services.AddSingleton(Js);
@@ -1181,9 +1199,10 @@ public class UiSettingsContractTests
             services.AddSingleton<IProfileStore>(new EmptyProfileStore());
             services.AddSingleton<IProfileFileAdapter>(new NullProfileFileAdapter());
             Provider = services.BuildServiceProvider();
-            Renderer = new SettingsTestRenderer(Provider, Provider.GetRequiredService<ILoggerFactory>());
+            Renderer = new SettingsTestRenderer(Provider, Provider.GetRequiredService<ILoggerFactory>(), ComponentActivator);
         }
 
+        public TrackingComponentActivator ComponentActivator { get; } = new();
         public ServiceProvider Provider { get; }
         public SettingsTestRenderer Renderer { get; private set; }
         public IsolatedSettingsStore Settings { get; }
@@ -1202,7 +1221,7 @@ public class UiSettingsContractTests
         public Task<Settings> RenderPageAsync() => Renderer.RenderAsync<Settings>();
 
         public void RecreateRenderer() => Renderer = new SettingsTestRenderer(
-            Provider, Provider.GetRequiredService<ILoggerFactory>());
+            Provider, Provider.GetRequiredService<ILoggerFactory>(), ComponentActivator);
 
         public async Task<string> RenderLayoutHtmlAsync()
         {
@@ -1708,9 +1727,24 @@ public class UiSettingsContractTests
         public void OpenExportFolder(string exportPath) { }
     }
 
-    private sealed class SettingsTestRenderer(IServiceProvider services, ILoggerFactory loggerFactory)
+    private sealed class TrackingComponentActivator : IComponentActivator
+    {
+        public List<IComponent> Components { get; } = [];
+
+        public IComponent CreateInstance(Type componentType)
+        {
+            IComponent component = (IComponent)Activator.CreateInstance(componentType)!;
+            Components.Add(component);
+            return component;
+        }
+    }
+
+    private sealed class SettingsTestRenderer(
+        IServiceProvider services, ILoggerFactory loggerFactory, TrackingComponentActivator activator)
         : Renderer(services, loggerFactory)
     {
+        public IReadOnlyList<IComponent> Components => activator.Components;
+
         public override Dispatcher Dispatcher { get; } = Dispatcher.CreateDefault();
 
         public Task<TComponent> RenderAsync<TComponent>() where TComponent : IComponent =>

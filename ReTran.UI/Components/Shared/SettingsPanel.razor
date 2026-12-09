@@ -479,8 +479,8 @@
          aria-labelledby="settings-tab-appearance" hidden="@(ActiveSection != SettingsSection.Appearance)">
     <h3>@(L["deck.settings.section.look"])</h3>
     <AppearanceSection Value="_appearanceDraft"
-                       ThemeSetting="_themeSetting"
-                       Language="L.Lang"
+                       ThemeSetting="@_themeSetting"
+                       Language="@L.Lang"
                        Busy="_appearanceBusy"
                        ThemeChanged="SetThemeAsync"
                        LanguageChanged="SetLangAsync"
@@ -1584,6 +1584,7 @@
         {
             await Js.SetThemeAsync(theme);
             _themeSetting = theme;
+            await RequestRenderAsync();
         }
         catch (Exception)
         {

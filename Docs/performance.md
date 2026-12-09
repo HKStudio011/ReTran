@@ -1276,3 +1276,80 @@ node "$evidence\obs-acceptance.cjs"
 2. Chromium chạy headless với SSE fake; OBS proper chạy desktop với SSE thật nhưng screenshot nền đen, chưa composite lên game. Không stream/record và không đo CPU/RAM/VRAM trong task này.
 3. Không chạy checklist OBS thủ công bằng thao tác UI, không kiểm chứng độ trễ tương tác trên stream/record. Những mục manual đó vẫn **chưa chạy**; evidence ở đây là Chromium tự động và **OBS proper tự động qua WebSocket + rendered screenshots**, không được mở rộng thành manual/game acceptance.
 4. OBS/Chrome test processes và SSE server đã được đóng sau khi lấy evidence; không cài package mới và không thay đổi user OBS configuration.
+
+## US2 Settings/Appearance — runtime smoke và focused perf (2026-12-09)
+
+### Phạm vi và môi trường
+
+- Code: BASE `1e9fd9f` + fix selection state của `SettingsPanel` được commit cùng evidence này. App chạy **MAUI Blazor Hybrid/WebView2 thật**, không phải Razor fixture hay browser-hosted copy.
+- Host: Windows 11 build 26300, i5-13400F (16 logical CPUs). Verification chạy trong **Windows Sandbox** Windows 11 Enterprise build 26100, cấu hình 8 GB, cùng CPU ảo hóa; .NET runtime 10.0.15, Node 24.22.1, WebView2 `Edg/158.0.4370.61`.
+- Binary/runtime/WebView2 được map **read-only**; chỉ thư mục evidence được map ghi. `settings.json`, `setup.json`, wallpaper assets, WebView profile và SQLite đều nằm trong profile `WDAGUtilityAccount` của sandbox. CDP loopback chỉ mở cho process này qua HKLM policy **trong sandbox** (WebView2 ≥150 bỏ env flag khi host elevated). Không đọc/ghi settings hay wallpaper của user thật.
+- Không chạy game, capture hay streaming; Core chỉ `serve` idle, không Start pipeline, không local LLM. Off/no-wallpaper được đo trong một sandbox mới (`perf-off1`); ba wallpaper modes được đo trong sandbox trước đó (`perf4`). Vì khác process/sandbox, **không suy ra A/B RSS hay CPU tuyệt đối giữa hai môi trường này**.
+- Runtime matrix trước đo đã kiểm chứng Off/Transparent/Frosted ± wallpaper, Light/Dark/System, mọi Appearance control, prepared blur, close→reopen/MainLayout reload, native expanded/chip clipping/hit-test/drag, save/import/delete rollback và process restart. Off strength 0↔100 được so với Main Window tạm ẩn để loại backdrop; hai native frame ổn định có cùng SHA-256.
+
+### WebView + process workload thật
+
+Mỗi mode có **6 giây workload**, toggle `WallpaperFade` qua Blazor `change` ở khoảng **16 commit/s** theo rAF thực đo. Sampler lấy App/Core/toàn bộ WebView children mỗi 250 ms; thời gian wall của sampler gồm setup/teardown là 8,761–11,387 s (23 samples/mode), dài hơn workload. CPU dưới đây là **% của một logical core**, không phải % toàn máy; `0,0000` là dưới độ phân giải của mẫu, không khẳng định CPU tuyệt đối bằng 0.
+
+| Mode | Revision trước→sau | rAF p50 / p95 / p99 (ms) | Long tasks | App CPU | Core CPU | WebView CPU | RSS cuối App+Core+WebView (MiB) | Prepared/temp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off, no wallpaper (`perf-off1`) | 0→96 | 31,3 / **31,8** / 32,3 | 0 | 0,3567% | 0,0000% | 0,1783% | 664,98 | 0/0 |
+| Off + wallpaper (`perf4`) | 611→708 | 31,3 / **31,8** / 32,2 | 0 | 1,0573% | 0,0000% | 0,0000% | 709,77 | 2/0 |
+| Transparent + wallpaper (`perf4`) | 709→806 | 31,2 / **31,7** / 32,1 | 0 | 0,5489% | 0,0000% | 0,0000% | 698,57 | 2/0 |
+| Frosted + wallpaper, blur 8 (`perf4`) | 807→903 | 31,3 / **31,8** / 32,1 | 0 | 1,4434% | 0,0000% | 0,0000% | 658,13 | 2/0 |
+
+CDP `Performance.getMetrics` lấy sau forced GC; `HeapProfiler` sampling interval 16 KiB. Sampled allocation không phải tổng allocation toàn process.
+
+| Mode | Sampled JS allocation (B) | Live JS heap delta sau GC (B) | Script (ms) | Recalc style (ms) | Layout (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off, no wallpaper | 16.408 | 59.008 | 170,49 | 319,84 | 0 |
+| Off + wallpaper | 17.304 | 21.236 | 189,54 | 373,90 | 0 |
+| Transparent + wallpaper | 17.304 | 3.720 | 189,54 | 380,68 | 0 |
+| Frosted + wallpaper | 16.536 | 564 | 177,35 | 361,04 | 0 |
+
+Cả bốn mẫu đều `FailedSamples=0`; không có uncaught `Runtime.exceptionThrown`. Các số này chỉ mô tả workload/commit burst trong sandbox, **không phải p95 gate 15 fps trên game và không phải memory-delta gate ≤64 MiB**.
+
+### Native cache/renderer fixture — allocation và cache behavior
+
+Harness tạm ngoài repo gọi production `WallpaperRenderCache` với in-memory prepared PNG 1920×1080 (19.556 B), `NullLogger`, Debug/.NET 10.0.15. Đây là **renderer fixture**, không phải native-window/game measurement. `DrawImage` dùng lại một frame surface; mỗi lease được dispose ngay sau draw.
+
+| Phép đo | N | OpenRead | p50 / p95 / avg (ms) | Allocation | Ghi chú |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Panel 320×494 ready-hit + draw | 1.000 | **0** | 0,9761 / **1,6062** / 1,0697 | 989,2 KiB total (~1.013 B/iter) | Không reopen/decode/blur mỗi frame; RSS +5,08 MiB do GC/process noise |
+| Off/no wallpaper | 1.000 | **0** | 0,0003 / **0,0014** / 0,0015 | 894,5 KiB total (~916 B/iter) | Không asset/cache open; RSS +0,01 MiB |
+| Panel replacements theo revision | 24 | 24 | 55,804 / **63,445** / 56,668 | 14,63 MiB total | Max 63,528 ms; revision/size mới mới prepare |
+| 1920×1080 ready-hit + draw | 100 | **0** | 17,2083 / **34,7582** / 19,8290 | 102,6 KiB total | Không reopen/prepare trong 100 draws |
+| 1920×1080 replacements | 8 | 8 | 473,385 / **716,074** / 505,892 | 63,334 MiB total | Max 716,074 ms; không phải final 1080p acceptance |
+
+Tổng fixture có 37 `OpenRead`; Off và Transparent đều request blur **0**. Sau forced GC: managed 176,5 KiB, RSS 39,83 MiB. Prepared files trong real app được giữ tối đa **2/asset**, `tmp=0` sau mọi mẫu hợp lệ. Không có per-frame full-image blur trong ready-hit loop; replacements vẫn trả chi phí decode/spatial prepare rõ ràng như bảng trên.
+
+### Lệnh đo chính (session-scoped)
+
+```powershell
+# Real MAUI/WebView/native trong disposable Windows Sandbox.
+WindowsSandbox.exe "$env:LOCALAPPDATA\Temp\opencode\retran-task10-runtime3\Task10.wsb"
+# bootstrap trong sandbox: ReTran.App.exe + HKLM CDP policy chỉ cho ReTran.App.exe
+# request.json = {"id":"perf4","action":"perf"}
+C:\node\node.exe C:\Task10\runner.mjs
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Task10\sample-processes.ps1 `
+  -Label perf4-frosted-wall -DurationMs 6500
+
+# Off/no-wallpaper trong sandbox mới.
+WindowsSandbox.exe "$env:LOCALAPPDATA\Temp\opencode\retran-task10-runtime4\Task10.wsb"
+# request.json = {"id":"perf-off1","action":"perf-off"}
+C:\node\node.exe C:\Task10\runner.mjs
+
+# Native cache fixture; project tạm ngoài repo, dependency closure từ App Debug output.
+dotnet "$env:LOCALAPPDATA\Temp\opencode\retran-task10-nativebench\bin\Debug\net10.0-windows10.0.19041.0\NativeBench.dll" `
+  "$env:LOCALAPPDATA\Temp\opencode\retran-task10-runtime\Task10\wallpaper-1920.png" `
+  "$env:LOCALAPPDATA\Temp\opencode\retran-task10-nativebench\nativebench.json"
+```
+
+Raw evidence: `%LOCALAPPDATA%\Temp\opencode\retran-task10-runtime{2,3,4}\Evidence\` (runtime matrix, `perf-mode-*.json`, `perf-sample-*.json`, native screenshots) và `%LOCALAPPDATA%\Temp\opencode\retran-task10-nativebench\nativebench.json`.
+
+### Failed samples và giới hạn
+
+1. `perf1` là pilot hợp lệ ở ~8 commit/s nhưng summary của sampler bỏ nhóm một phần tử do scalar `.Count`; raw per-process rows vẫn đầy đủ. Script đã sửa và các mẫu chính ở trên dùng summary mới ở ~16 commit/s.
+2. `perf2` và `perf3`: Off/no-wallpaper hoàn tất, nhưng Off+wallpaper **không tạo được sample** vì picker giữ cùng file và không phát `change` khi upload lặp. `perf4` sau khi reset input value đã đo được cả ba wallpaper modes. Riêng `perf4-off-nowall` có **sampler timeout**; không được tính là pass. `perf-off1` trong sandbox mới là mẫu Off/no-wallpaper hợp lệ duy nhất dùng ở bảng chính.
+3. Native fixture có hai failed setup attempts trước số đo: thiếu reference GDI+/.NET 10 và thiếu `Microsoft.WindowsAppRuntime.dll`; không có số đo nào được lấy từ hai lần đó. Kết quả trên là lần chạy sau khi copy đủ dependency closure. Các sandbox đầu không mở được CDP vì elevated-host policy và các phiên hết hạn khoảng một giờ cũng được giữ trong task report, không tính là app performance failures.
+4. Không có game + streaming, không capture/OCR workload, không OBS/session parity và không quiet-window admission. Blur **8 vẫn là candidate**; số liệu focused này không kết luận final blur acceptance, ngưỡng T016, tổng RAM <500 MB hay ngân sách toàn hệ thống.
