@@ -1019,6 +1019,35 @@ public class UiSettingsContractTests
     }
 
     [Fact]
+    public async Task AppearanceShell_ReloadKeepsActivePanelOwnershipForLaterPreviewAndImport()
+    {
+        const string oldAsset = "0123456789abcdef0123456789abcdef";
+        await using var fx = new SettingsTestHarness();
+        fx.Wallpaper.Seed(oldAsset, [1, 2, 3]);
+        fx.Settings.Update(current => current with { WallpaperAssetId = oldAsset, AppearanceRevision = 7 });
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+        MainLayout layout = CreateLayout(fx);
+        OpenSettingsSection(layout, "Appearance");
+        typeof(MainLayout).GetField("_settingsPanel", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(layout, panel);
+
+        await SettingsModalContract.InvokeMethodAsync(layout, "ReloadAppearanceAsync");
+        AppSettings draft = await fx.GetFieldAsync<AppSettings>(panel, "_appearanceDraft");
+        await fx.InvokePanelAsync(panel, "PreviewAppearanceAsync", draft with { AppearanceGlassStrength = 88 });
+        await fx.WaitUntilAsync(() => fx.Settings.Load().AppearanceGlassStrength == 88);
+        Assert.Equal(88, ReadAppearanceState(fx.JsModule.Calls.Last(call => call.Name == "applyAppearance"))
+            .GetProperty("strength").GetInt32());
+
+        await fx.InvokePanelAsync(panel, "ImportWallpaperAsync", new FakeBrowserFile("replacement.png"));
+        string newAsset = Assert.IsType<string>(fx.Wallpaper.LastImportedId);
+        Assert.Equal(newAsset, fx.Settings.Load().WallpaperAssetId);
+        Assert.Equal(9, fx.Settings.Load().AppearanceRevision);
+        Assert.Equal(9, fx.JsModule.Calls.Last(call => call.Name == "setWallpaper").Args[1]);
+        Assert.Equal(newAsset, fx.Wallpaper.OpenedAssets.Last().AssetId);
+    }
+
+    [Fact]
     public async Task AppearanceShell_ReloadStreamsPersistedWallpaperWithoutWritingTheme()
     {
         const string asset = "0123456789abcdef0123456789abcdef";

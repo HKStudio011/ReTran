@@ -23,8 +23,10 @@ const appearanceTokens = [
 let wallpaperUrl: string | null = null;
 let wallpaperGeneration = 0;
 let currentAppearanceOwner = -1;
+let appearanceDisposed = false;
 
 function claimAppearanceOwner(owner?: number): boolean {
+  if (appearanceDisposed) return false;
   if (owner === undefined) return true;
   if (!Number.isSafeInteger(owner) || owner < currentAppearanceOwner) return false;
   if (owner > currentAppearanceOwner) {
@@ -35,7 +37,7 @@ function claimAppearanceOwner(owner?: number): boolean {
 }
 
 function isAppearanceOwnerCurrent(owner?: number): boolean {
-  return owner === undefined || owner === currentAppearanceOwner;
+  return !appearanceDisposed && (owner === undefined || owner === currentAppearanceOwner);
 }
 
 function clamp(value: number, fallback: number, minimum: number, maximum: number): number {
@@ -118,5 +120,5 @@ export function disposeAppearance(): void {
   root.removeAttribute('data-wallpaper-fit');
   root.removeAttribute('data-wallpaper-fade');
   for (const token of appearanceTokens) root.style.removeProperty(token);
-  currentAppearanceOwner = -1;
+  appearanceDisposed = true;
 }

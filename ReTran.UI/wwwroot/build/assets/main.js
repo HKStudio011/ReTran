@@ -76,59 +76,59 @@ var g = [
 	"--rt-wallpaper-opacity",
 	"--rt-wallpaper-size",
 	"--rt-wallpaper-mask"
-], _ = null, v = 0, y = -1;
-function b(e) {
-	return e === void 0 ? !0 : !Number.isSafeInteger(e) || e < y ? !1 : (e > y && (y = e, v++), !0);
-}
+], _ = null, v = 0, y = -1, b = !1;
 function x(e) {
-	return e === void 0 || e === y;
+	return b ? !1 : e === void 0 ? !0 : !Number.isSafeInteger(e) || e < y ? !1 : (e > y && (y = e, v++), !0);
 }
-function S(e, t, n, r) {
+function S(e) {
+	return !b && (e === void 0 || e === y);
+}
+function C(e, t, n, r) {
 	return Number.isFinite(e) ? Math.min(r, Math.max(n, e)) : t;
 }
-function C(e, t) {
-	if (!b(t)) return;
-	let n = document.documentElement, r = e.glass === "transparent" || e.glass === "frosted" ? e.glass : "off", i = e.fit === "fit" || e.fit === "stretch" ? e.fit : "fill", a = S(e.strength, 60, 0, 100) / 100, o = S(e.opacity, 25, 0, 100) / 100;
+function w(e, t) {
+	if (!x(t)) return;
+	let n = document.documentElement, r = e.glass === "transparent" || e.glass === "frosted" ? e.glass : "off", i = e.fit === "fit" || e.fit === "stretch" ? e.fit : "fill", a = C(e.strength, 60, 0, 100) / 100, o = C(e.opacity, 25, 0, 100) / 100;
 	n.setAttribute("data-glass", r), n.setAttribute("data-wallpaper-fit", i), n.setAttribute("data-wallpaper-fade", e.fade ? "true" : "false"), n.style.setProperty("--rt-glass-base-alpha", String(1 - a * .5)), n.style.setProperty("--rt-glass-backdrop-blur", `${a * 12}px`), n.style.setProperty("--rt-wallpaper-opacity", String(o)), n.style.setProperty("--rt-wallpaper-size", i === "fit" ? "contain" : i === "stretch" ? "100% 100%" : "cover"), n.style.setProperty("--rt-wallpaper-mask", e.fade ? "linear-gradient(to right, transparent 0%, #000 12%, #000 88%, transparent 100%)" : "none");
 }
-function w(e, t) {
+function T(e, t) {
 	let n = _;
 	_ = e;
 	let r = document.documentElement;
 	r.style.setProperty("--rt-wallpaper-image", `url("${e}")`), r.setAttribute("data-wallpaper", "true"), r.setAttribute("data-wallpaper-revision", String(t)), n !== null && URL.revokeObjectURL(n);
 }
-async function T(e, t, n) {
-	if (!b(n)) return;
+async function E(e, t, n) {
+	if (!x(n)) return;
 	let r = ++v, i = await e.arrayBuffer(), a = URL.createObjectURL(new Blob([i], { type: "image/png" }));
-	if (r !== v || !x(n)) {
+	if (r !== v || !S(n)) {
 		URL.revokeObjectURL(a);
 		return;
 	}
-	w(a, t);
+	T(a, t);
 }
-function E(e) {
-	if (!b(e)) return;
+function D(e) {
+	if (!x(e)) return;
 	v++, _ !== null && (URL.revokeObjectURL(_), _ = null);
 	let t = document.documentElement;
 	t.style.removeProperty("--rt-wallpaper-image"), t.removeAttribute("data-wallpaper"), t.removeAttribute("data-wallpaper-revision");
 }
-function D() {
-	E();
+function O() {
+	D();
 	let e = document.documentElement;
 	e.removeAttribute("data-glass"), e.removeAttribute("data-wallpaper-fit"), e.removeAttribute("data-wallpaper-fade");
 	for (let t of g) e.style.removeProperty(t);
-	y = -1;
+	b = !0;
 }
 //#endregion
 //#region src/ts/main.ts
-async function O(e) {
+async function k(e) {
 	await navigator.clipboard.writeText(e);
 }
-function k() {
+function A() {
 	return localStorage.getItem("retran.lang");
 }
-function A(e) {
+function j(e) {
 	localStorage.setItem("retran.lang", e);
 }
 //#endregion
-export { C as applyAppearance, i as applyColor, r as applyTheme, E as clearWallpaper, O as copyText, D as disposeAppearance, k as getLang, s as getThemeSetting, l as initTheme, h as releaseFocus, o as setColor, A as setLang, a as setTheme, T as setWallpaper, c as toggleTheme, m as trapFocus };
+export { w as applyAppearance, i as applyColor, r as applyTheme, D as clearWallpaper, k as copyText, O as disposeAppearance, A as getLang, s as getThemeSetting, l as initTheme, h as releaseFocus, o as setColor, j as setLang, a as setTheme, E as setWallpaper, c as toggleTheme, m as trapFocus };

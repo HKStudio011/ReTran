@@ -145,6 +145,31 @@
       module.disposeAppearance();
     }
 
+    async function disposalTerminalContract() {
+      const module = await import('/ReTran.UI/wwwroot/build/assets/main.js');
+      let created = 0;
+      const create = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = blob => { created++; return create(blob); };
+      module.applyAppearance({ glass: 'off', strength: 60, fit: 'fill', opacity: 25, fade: true }, 1);
+      await module.setWallpaper(dotnetStream([1, 2, 3]), 1, 1);
+      assert(created === 1, 'valid ownership before disposal must work');
+      localStorage.setItem('retran-theme', 'dark');
+      module.disposeAppearance();
+
+      module.applyAppearance({ glass: 'frosted', strength: 90, fit: 'stretch', opacity: 90, fade: false }, 1);
+      await module.setWallpaper(dotnetStream([4, 5, 6]), 2, 1);
+      module.clearWallpaper(1);
+      module.applyAppearance({ glass: 'frosted', strength: 90, fit: 'stretch', opacity: 90, fade: false }, 2);
+      assert(created === 1, 'a stale or future owned stream created a Blob URL after disposal');
+      assert(!document.documentElement.dataset.glass, 'an owned apply revived CSS after disposal');
+      assert(!document.documentElement.style.getPropertyValue('--rt-wallpaper-image'),
+        'an owned operation revived wallpaper after disposal');
+      assert(!document.documentElement.dataset.wallpaper, 'an owned operation revived wallpaper state');
+      assert(localStorage.getItem('retran-theme') === 'dark', 'disposal changed theme ownership');
+      module.disposeAppearance();
+      assert(created === 1, 'repeated disposal must remain terminal and idempotent');
+    }
+
     async function ownershipStreamRaceContract() {
       const module = await import('/ReTran.UI/wwwroot/build/assets/main.js');
       module.applyAppearance({ glass: 'off', strength: 60, fit: 'fill', opacity: 25, fade: true }, 101);
@@ -181,6 +206,7 @@
       if (testCase.startsWith('theme-')) completed = await themeContract();
       else if (testCase === 'wallpaper') await wallpaperContract();
       else if (testCase === 'preview') await previewContract();
+      else if (testCase === 'disposal-terminal') await disposalTerminalContract();
       else if (testCase === 'ownership-stream-race') await ownershipStreamRaceContract();
       else if (testCase === 'ownership-clear-race') await ownershipClearRaceContract();
       else throw new Error(`Unknown browser contract: ${testCase}`);

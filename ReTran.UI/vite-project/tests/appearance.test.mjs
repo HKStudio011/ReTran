@@ -124,6 +124,10 @@ test('Appearance result preview applies spatial Fill/Fit/Stretch, opacity, blur 
     await runBrowserContract('preview');
 });
 
+test('Appearance disposal is terminal for stale owned apply, stream and clear in Chromium', async () => {
+    await runBrowserContract('disposal-terminal');
+});
+
 test('Appearance ownership rejects an older owner stream and CSS after reopen in Chromium', async () => {
     await runBrowserContract('ownership-stream-race');
 });

@@ -8,6 +8,9 @@ public partial class SettingsPanel
     private string? _importedAssetInFlight;
     private long _appearanceOwnerId;
 
+    /// <summary>Gets this panel's claimed appearance owner ID. Lấy owner ID appearance đã claim của panel này.</summary>
+    internal long AppearanceOwnerId => _appearanceOwnerId;
+
     private Task PreviewAppearanceAsync(AppSettings next) =>
         ChangeAppearanceAsync(next, debounce: true);
 

@@ -219,7 +219,9 @@
     private async Task ReloadAppearanceAsync()
     {
         AppSettings current = AppearanceRules.SanitizeAppearance(SettingsStore.Load());
-        long owner = Js.ClaimAppearanceOwner();
+        long owner = _settingsOpen && _settingsPanel is { AppearanceOwnerId: > 0 }
+            ? _settingsPanel.AppearanceOwnerId
+            : Js.ClaimAppearanceOwner();
         try
         {
             await Js.ApplyOwnedAppearanceAsync(current, owner);
