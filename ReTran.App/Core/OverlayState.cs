@@ -1,3 +1,5 @@
+using ReTran_App.Services.Appearance;
+
 namespace ReTran_App.Core;
 
 /// <summary>
@@ -22,7 +24,14 @@ public sealed record OverlayBox(double X, double Y, double W, double H, string T
 /// <param name="TimestampUtc">Capture time in UTC. / Thời điểm chụp theo giờ UTC.</param>
 /// <param name="Boxes">Text boxes spotted on this frame. / Các hộp văn bản phát hiện trên khung hình này.</param>
 /// <param name="CornerTicks">Whether this frame requests four corner ticks around its text boxes. / Khung hình này có yêu cầu bốn tick góc quanh các hộp văn bản hay không.</param>
-public sealed record OverlayFrame(int FrameWidth, int FrameHeight, DateTime TimestampUtc, IReadOnlyList<OverlayBox> Boxes, bool CornerTicks = true);
+/// <param name="Appearance">Optional immutable session appearance; <see langword="null"/> means Off for old frames. / Appearance session bất biến tùy chọn; <see langword="null"/> nghĩa là Off cho frame cũ.</param>
+public sealed record OverlayFrame(
+    int FrameWidth,
+    int FrameHeight,
+    DateTime TimestampUtc,
+    IReadOnlyList<OverlayBox> Boxes,
+    bool CornerTicks = true,
+    OverlayAppearanceSnapshot? Appearance = null);
 
 /// <summary>
 /// Single source of truth every UI surface reads for the latest overlay frame.
@@ -31,7 +40,28 @@ public sealed record OverlayFrame(int FrameWidth, int FrameHeight, DateTime Time
 public sealed class OverlayState
 {
     private readonly object _gate = new();
+    private readonly AppWallpaperStore? _wallpaperStore;
     private OverlayFrame? _latest;
+    private IDisposable? _sceneWallpaperLease;
+
+    /// <summary>
+    /// Creates an empty overlay state without a session-copy resolver.
+    /// Tạo overlay state rỗng không có session-copy resolver.
+    /// </summary>
+    public OverlayState()
+    {
+    }
+
+    /// <summary>
+    /// Creates an empty overlay state that retains the latest frame's wallpaper until replacement or <see cref="Clear"/>.
+    /// Tạo overlay state rỗng giữ wallpaper của frame mới nhất tới khi bị thay thế hoặc <see cref="Clear"/>.
+    /// </summary>
+    /// <param name="wallpaperStore">The same App-owned store used by the pipeline controller. Store do App sở hữu, dùng chung với pipeline controller.</param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="wallpaperStore"/> is null. Ném khi <paramref name="wallpaperStore"/> là null.</exception>
+    public OverlayState(AppWallpaperStore wallpaperStore)
+    {
+        _wallpaperStore = wallpaperStore ?? throw new ArgumentNullException(nameof(wallpaperStore));
+    }
 
     /// <summary>
     /// The latest published frame, or <see langword="null"/> when nothing was published yet or the
@@ -58,15 +88,31 @@ public sealed class OverlayState
     public void Publish(OverlayFrame frame)
     {
         ArgumentNullException.ThrowIfNull(frame);
-        if (!Monitor.TryEnter(_gate)) return;
+        IDisposable? newSceneLease = null;
+        if (_wallpaperStore is not null && frame.Appearance is { HasWallpaper: true } appearance)
+        {
+            newSceneLease = _wallpaperStore.AcquireSessionReference(appearance.Revision);
+            if (newSceneLease is null)
+                frame = frame with { Appearance = appearance with { HasWallpaper = false } };
+        }
+
+        if (!Monitor.TryEnter(_gate))
+        {
+            newSceneLease?.Dispose();
+            return;
+        }
+        IDisposable? oldSceneLease;
         try
         {
+            oldSceneLease = _sceneWallpaperLease;
+            _sceneWallpaperLease = newSceneLease;
             _latest = frame;
         }
         finally
         {
             Monitor.Exit(_gate);
         }
+        oldSceneLease?.Dispose();
         Changed?.Invoke();
     }
 
@@ -89,11 +135,15 @@ public sealed class OverlayState
     /// </summary>
     public void Clear()
     {
+        IDisposable? oldSceneLease;
         lock (_gate)
         {
             if (_latest is null) return;
             _latest = null;
+            oldSceneLease = _sceneWallpaperLease;
+            _sceneWallpaperLease = null;
         }
+        oldSceneLease?.Dispose();
         Changed?.Invoke();
     }
 }

@@ -10,7 +10,7 @@ namespace ReTran_App.Services.Appearance;
 /// Mọi destination path đều được tạo từ ID GUID <c>N</c> đã kiểm tra. Xóa source và evict cache chỉ
 /// chạm vào namespace source/prepared, không bao giờ chạm vào immutable capture-session copies.
 /// </remarks>
-public sealed class AppWallpaperStore : IWallpaperStore
+public sealed partial class AppWallpaperStore : IWallpaperStore
 {
     private const int MaxBlur = 24;
     private const int MaxPreparedVariants = 2;
@@ -44,9 +44,11 @@ public sealed class AppWallpaperStore : IWallpaperStore
         _sourceRoot = Path.Combine(root, "sources");
         _preparedRoot = Path.Combine(root, "prepared");
         _temporaryRoot = Path.Combine(root, "tmp");
+        _sessionRoot = Path.Combine(root, "sessions");
         Directory.CreateDirectory(_sourceRoot);
         Directory.CreateDirectory(_preparedRoot);
         Directory.CreateDirectory(_temporaryRoot);
+        Directory.CreateDirectory(_sessionRoot);
     }
 
     /// <inheritdoc/>

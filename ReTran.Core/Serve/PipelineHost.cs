@@ -202,6 +202,9 @@ public sealed class PipelineHost : IAsyncDisposable
         if (spec.DetModel is string det && spec.RecModel is string rec)
             await EnsureOcrPairInstalledAsync(rpc, det, rec, ct);
 
+        OverlayAppearance appearance = (spec.Appearance ?? OverlayAppearance.Off)
+            .ValidateWallpaper(spec.WallpaperPath, _stderr);
+
         lock (_sync)
         {
             // Re-check: another core.start could have claimed the slot while the pair
@@ -232,7 +235,7 @@ public sealed class PipelineHost : IAsyncDisposable
             var pipeline = new OcrPipeline(rpc, new OcrDiff(), spec.MergeLines, spec.Merge);
             var snapshot = new AnnotationSnapshot();
             var sink = new TranslateCycleSink(context, spec.Src, spec.Dst, spec.Translator,
-                new JsonRpcCacheChannel(_server), _server, _stderr, snapshot, spec.CornerTicks);
+                new JsonRpcCacheChannel(_server), _server, _stderr, snapshot, spec.CornerTicks, appearance);
 
             var session = new Session(source, snapshot, trackAnnotatedFrames: _annotator is not null);
             _session = session;
@@ -743,11 +746,13 @@ public sealed class PipelineHost : IAsyncDisposable
                     $"unknown translate.provider \"{provider}\".");
 
         bool cornerTicks = true;
+        OverlayAppearanceRequest appearanceRequest = new(OverlayAppearance.Off, null);
         if (p.TryGetPropertyValue("overlay", out JsonNode? overlayNode))
         {
             if (overlayNode is not JsonObject overlay)
                 throw new RpcMethodException(RpcErrorCodes.InvalidParams,
-                    "'overlay' must be an object ({cornerTicks?}).");
+                    "'overlay' must be an object ({cornerTicks?, appearance?}).");
+            appearanceRequest = OverlayAppearance.Parse(overlay["appearance"]);
             if (overlay.TryGetPropertyValue("cornerTicks", out JsonNode? cornerNode))
             {
                 if (cornerNode is not JsonValue cornerValue
@@ -843,7 +848,8 @@ public sealed class PipelineHost : IAsyncDisposable
         }
 
         return new StartSpec(useWindow, monitor, hwnd, provider, src, dst, translator, ocrFps,
-            captureFps, detModel, recModel, ocrParams, mergeLines, merge, cornerTicks);
+            captureFps, detModel, recModel, ocrParams, mergeLines, merge, cornerTicks,
+            appearanceRequest.Appearance, appearanceRequest.WallpaperPath);
     }
 
     /// <summary>
@@ -1259,6 +1265,8 @@ public sealed class PipelineHost : IAsyncDisposable
     /// Whether this session requests four corner ticks around translated text boxes.
     /// Phiên này có yêu cầu bốn tick góc quanh các hộp văn bản đã dịch hay không.
     /// </param>
+    /// <param name="Appearance">Parsed immutable appearance metadata, or <see langword="null"/> for compatibility defaults. Metadata appearance bất biến đã parse, hoặc <see langword="null"/> cho default tương thích.</param>
+    /// <param name="WallpaperPath">Read-only App session-copy input used only for pre-loop decode validation. Input session-copy read-only của App, chỉ dùng để validate decode trước loop.</param>
     private sealed record StartSpec(
         bool UseWindow,
         int Monitor,
@@ -1274,7 +1282,9 @@ public sealed class PipelineHost : IAsyncDisposable
         JsonObject? OcrParams,
         bool MergeLines,
         MergeThresholds Merge,
-        bool CornerTicks = true)
+        bool CornerTicks = true,
+        OverlayAppearance? Appearance = null,
+        string? WallpaperPath = null)
     {
         /// <summary>
         /// Builds the loop options; <see cref="StartSpec.CaptureFps"/> only cadences the capture

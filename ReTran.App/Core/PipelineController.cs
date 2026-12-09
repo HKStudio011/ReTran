@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using ReTran_App.Services;
+using ReTran_App.Services.Appearance;
 using ReTran_App.Services.Preview;
 
 namespace ReTran_App.Core;
@@ -31,6 +32,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     private readonly PreviewState? _preview;
     private readonly ILogger<PipelineController> _log;
     private readonly string _previewMapName;
+    private readonly AppWallpaperStore? _wallpaperStore;
+    private OverlayAppearanceSnapshot? _sessionAppearance;
+    private SessionWallpaperCopy? _sessionWallpaper;
+    private bool _appearanceMismatchLogged;
     private readonly SemaphoreSlim _cacheGate = new(1, 1);
     private readonly object _startupGate = new();
     private CancellationTokenSource? _startupCts;
@@ -73,7 +78,8 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     /// isolated. Tên shared memory của channel preview mà Core ghi; test truyền tên riêng để không
     /// đụng nhau.
     /// </param>
-    /// <exception cref="ArgumentNullException">Thrown when any reference parameter is null. Ném khi tham số tham chiếu nào đó là null.</exception>
+    /// <param name="wallpaperStore">Optional App-owned immutable session-copy store; <see langword="null"/> disables wallpaper for legacy tests. Store session copy bất biến do App sở hữu; <see langword="null"/> tắt wallpaper cho test cũ.</param>
+    /// <exception cref="ArgumentNullException">Thrown when any required reference parameter is null. Ném khi tham số tham chiếu bắt buộc nào đó là null.</exception>
     public PipelineController(
         ICorePeer peer,
         AppSettingsService settings,
@@ -81,7 +87,8 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         OverlayState overlay,
         ILogger<PipelineController> log,
         PreviewState? preview = null,
-        string previewMapName = PreviewProtocol.MapName)
+        string previewMapName = PreviewProtocol.MapName,
+        AppWallpaperStore? wallpaperStore = null)
     {
         _peer = peer ?? throw new ArgumentNullException(nameof(peer));
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
@@ -90,6 +97,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _preview = preview;
         _previewMapName = string.IsNullOrWhiteSpace(previewMapName) ? PreviewProtocol.MapName : previewMapName;
+        _wallpaperStore = wallpaperStore;
     }
 
     /// <summary>
@@ -292,6 +300,9 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         bool coreStartSent = false;
         long attempt = 0;
         string model = settings.LlmActiveModel ?? string.Empty;
+        AppSettings appearanceSettings = AppearanceRules.SanitizeAppearance(settings);
+        OverlayAppearanceSnapshot sessionAppearance = OverlayAppearanceSnapshot.FromSettings(appearanceSettings);
+        SessionWallpaperCopy? preparedWallpaper = null;
         try
         {
             await EnsureCoreStartedAsync(ct).ConfigureAwait(false);
@@ -329,6 +340,31 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                 translate["llm"] = llm;
             }
 
+            if (_wallpaperStore is not null && appearanceSettings.WallpaperAssetId is string assetId)
+            {
+                try
+                {
+                    preparedWallpaper = await _wallpaperStore.PrepareSessionCopyAsync(
+                        assetId, sessionAppearance.Blur, sessionAppearance.Revision, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (IsWallpaperPreparationFailure(ex))
+                {
+                    _log.LogWarning(ex,
+                        "Wallpaper preparation failed for appearance revision {Revision}; capture continues without wallpaper.",
+                        sessionAppearance.Revision);
+                }
+            }
+            var appearance = new JsonObject
+            {
+                ["revision"] = sessionAppearance.Revision,
+                ["glass"] = sessionAppearance.Glass,
+                ["strength"] = sessionAppearance.Strength,
+                ["fit"] = sessionAppearance.Fit,
+                ["opacity"] = sessionAppearance.Opacity,
+                ["blur"] = sessionAppearance.Blur,
+                ["fade"] = sessionAppearance.Fade,
+                ["wallpaperPath"] = preparedWallpaper?.Path,
+            };
             var @params = new JsonObject
             {
                 ["source"] = source.UseWindow
@@ -336,7 +372,11 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                     : new JsonObject { ["kind"] = "screen", ["monitor"] = source.Monitor },
                 ["translate"] = translate,
                 ["ocr"] = ocr,
-                ["overlay"] = new JsonObject { ["cornerTicks"] = settings.OverlayCornerTicks },
+                ["overlay"] = new JsonObject
+                {
+                    ["cornerTicks"] = settings.OverlayCornerTicks,
+                    ["appearance"] = appearance,
+                },
                 ["ocrFps"] = settings.OcrFps,
                 ["captureFps"] = settings.CaptureFps,
             };
@@ -407,6 +447,14 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             ActiveSource = source;
             StateChanged?.Invoke();
             if (localLlm) PublishLlmStartup(generation, null);
+            // Commit last: any earlier Start failure leaves retention untouched and disposes the
+            // unowned copy. Commit cuối: mọi lỗi Start trước đó giữ nguyên retention và dọn copy unowned.
+            preparedWallpaper?.CompleteStart();
+            _sessionWallpaper = preparedWallpaper;
+            _sessionAppearance = sessionAppearance;
+            _appearanceMismatchLogged = false;
+            // The immutable session now owns the copy lease. Phiên bất biến giờ sở hữu copy lease.
+            preparedWallpaper = null;
         }
         catch (OperationCanceledException)
         {
@@ -439,6 +487,12 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             }
             if (localLlm) PublishLlmStartupError(generation, attempt, model, ex.Message);
             throw;
+        }
+        finally
+        {
+            // Only an untransferred copy is cleaned here; committed copies are released by Stop/exit.
+            // Chỉ copy chưa chuyển ownership được dọn ở đây; copy đã commit do Stop/exit giải phóng.
+            preparedWallpaper?.Dispose();
         }
     }
 
@@ -491,6 +545,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
 
     private static bool IsPipelineAlreadyRunning(Exception ex) =>
         ex is RpcException && ex.Message.StartsWith("pipeline already running", StringComparison.Ordinal);
+
+    private static bool IsWallpaperPreparationFailure(Exception ex) =>
+        ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException
+            or InvalidOperationException or System.Runtime.InteropServices.ExternalException;
 
     private void PublishLlmStartup(long generation, LlmStartupInfo? info)
     {
@@ -1091,7 +1149,14 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     // feed overlay: OBS Browser Source kết nối muộn phải thấy snapshot rỗng, không dựng lại chữ
     // của phiên đã tắt. Clear idempotent nên các đường dừng chồng nhau (exit ngay sau Stop) chỉ nổ
     // một payload rỗng. Không gọi khi Start — preview/overlay của phiên mới bắt đầu bằng khung mới.
-    private void ClearOverlayFrames() => _overlay.Clear();
+    private void ClearOverlayFrames()
+    {
+        _sessionWallpaper?.Dispose();
+        _sessionWallpaper = null;
+        _sessionAppearance = null;
+        _appearanceMismatchLogged = false;
+        _overlay.Clear();
+    }
 
     private async Task<JsonNode?> HandleRequestAsync(string method, JsonNode? @params)
     {
@@ -1275,7 +1340,44 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             ReadInt(p, "h"),
             DateTime.UtcNow,
             boxes,
-            ReadBool(p, "cornerTicks", fallback: true)));
+            ReadBool(p, "cornerTicks", fallback: true),
+            ReadEffectiveAppearance(p)));
+    }
+
+    private OverlayAppearanceSnapshot ReadEffectiveAppearance(JsonObject payload)
+    {
+        if (_sessionAppearance is not { } expected
+            || payload["appearance"] is not JsonObject wire)
+        {
+            return OverlayAppearanceSnapshot.Off;
+        }
+
+        int revision = ReadInt(wire, "revision", fallback: -1);
+        if (revision != expected.Revision)
+        {
+            if (!_appearanceMismatchLogged)
+            {
+                _appearanceMismatchLogged = true;
+                _log.LogWarning(
+                    "Ignoring Core appearance revision {ActualRevision}; expected session revision {ExpectedRevision}.",
+                    revision, expected.Revision);
+            }
+            return OverlayAppearanceSnapshot.Off;
+        }
+
+        // App is the only join between Core's effective flag and the App-owned copy lease.
+        // App là nơi duy nhất ghép cờ effective của Core với copy lease do App sở hữu.
+        bool hasWallpaper = ReadBool(wire, "hasWallpaper")
+            && _sessionWallpaper is { IsValid: true };
+        return OverlayAppearanceSnapshot.Sanitize(
+            ReadString(wire, "glass", "off"),
+            ReadInt(wire, "strength", 60),
+            ReadString(wire, "fit", "fill"),
+            ReadInt(wire, "opacity", 25),
+            ReadInt(wire, "blur", 8),
+            ReadBool(wire, "fade", fallback: true),
+            revision,
+            hasWallpaper);
     }
 
     private void HandlePipelineState(JsonNode? @params)

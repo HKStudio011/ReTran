@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
@@ -11,6 +13,8 @@ using ReTran.Core.Serve;
 using ReTran.Core.Translate;
 using Xunit;
 using AppPreview = ReTran_App.Services.Preview;
+using Color = System.Drawing.Color;
+using ImageFormat = System.Drawing.Imaging.ImageFormat;
 using Frame = ReTran.Core.Capture.Frame;
 
 namespace RetranCore.Tests;
@@ -196,6 +200,16 @@ public class PipelineHostTests
     private static string UniquePreviewMapName(string stem) => $@"Local\ReTran.Preview.Test.{stem}.{Guid.NewGuid():N}";
 
     private static Frame TinyFrame() => Frame.FromBgra(2, 2, new byte[16]);
+
+    private static string CreatePngFile(string root)
+    {
+        Directory.CreateDirectory(root);
+        string path = Path.Combine(root, "session.png");
+        using var bitmap = new Bitmap(3, 2);
+        using (Graphics graphics = Graphics.FromImage(bitmap)) graphics.Clear(Color.DarkOrange);
+        bitmap.Save(path, ImageFormat.Png);
+        return path;
+    }
 
     private static JsonObject SpotResult(params string[] texts)
     {
@@ -458,6 +472,188 @@ public class PipelineHostTests
 
         Assert.Equal(RpcErrorCodes.InvalidParams, ex.Code);
         Assert.Contains("overlay.cornerTicks", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Start_Appearance_SanitizesValidatesAndHandsOffEffectiveSnapshotWithoutPath()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"retran-core-appearance-{Guid.NewGuid():N}");
+        string wallpaperPath = CreatePngFile(root);
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        var annotator = new FakeAnnotator();
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() },
+            RegistryWith(new CountingTranslator()), peer.Server, sources,
+            annotator: annotator, previewMapName: UniquePreviewMapName("appearance"));
+        JsonObject parameters = StartParams();
+        parameters["overlay"] = new JsonObject
+        {
+            ["cornerTicks"] = false,
+            ["appearance"] = new JsonObject
+            {
+                ["revision"] = 7,
+                ["glass"] = "frosted",
+                ["strength"] = 160,
+                ["fit"] = "cover",
+                ["opacity"] = -8,
+                ["blur"] = 99,
+                ["fade"] = false,
+                ["wallpaperPath"] = wallpaperPath,
+                ["assetId"] = "must-not-be-relayed",
+            },
+        };
+
+        JsonNode? started = await host.StartAsync(parameters, CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        File.Delete(wallpaperPath); // A retained GDI+/file lock would make this fail on Windows.
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+        JsonNode? frame = await WaitForNotificationAsync(peer, "frame.translated");
+        sources[^1].Raise(TinyFrame());
+        await WaitUntilAsync(() => !annotator.Snapshots.IsEmpty, "appearance annotation snapshot");
+
+        JsonObject? appearance = frame?["appearance"]?.AsObject();
+        Assert.NotNull(appearance);
+        Assert.Equal(7, appearance["revision"]!.GetValue<int>());
+        Assert.Equal("frosted", appearance["glass"]!.GetValue<string>());
+        Assert.Equal(100, appearance["strength"]!.GetValue<int>());
+        Assert.Equal("fill", appearance["fit"]!.GetValue<string>());
+        Assert.Equal(0, appearance["opacity"]!.GetValue<int>());
+        Assert.Equal(24, appearance["blur"]!.GetValue<int>());
+        Assert.False(appearance["fade"]!.GetValue<bool>());
+        Assert.True(appearance["hasWallpaper"]!.GetValue<bool>());
+        Assert.DoesNotContain("wallpaperPath", frame!.ToJsonString(), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("assetId", frame.ToJsonString(), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(wallpaperPath, frame.ToJsonString(), StringComparison.OrdinalIgnoreCase);
+        OverlayAppearance? snapshot = annotator.Snapshots.Last().Appearance;
+        Assert.NotNull(snapshot);
+        Assert.Equal(appearance["revision"]!.GetValue<int>(), snapshot.Revision);
+        Assert.True(snapshot.HasWallpaper);
+        Assert.False(annotator.Snapshots.Last().CornerTicks);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("corrupt")]
+    public async Task Start_MissingOrCorruptWallpaper_FallsBackWithoutFailingStart(string kind)
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"retran-core-appearance-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        string wallpaperPath = Path.Combine(root, "broken.png");
+        if (kind == "corrupt") await File.WriteAllBytesAsync(wallpaperPath, [1, 2, 3, 4]);
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        var stderr = new StringWriter();
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() },
+            RegistryWith(new CountingTranslator()), peer.Server, sources, stderr);
+        JsonObject parameters = StartParams();
+        parameters["overlay"] = new JsonObject
+        {
+            ["appearance"] = new JsonObject
+            {
+                ["revision"] = 3,
+                ["glass"] = "transparent",
+                ["strength"] = 45,
+                ["fit"] = "stretch",
+                ["opacity"] = 20,
+                ["blur"] = 2,
+                ["fade"] = true,
+                ["wallpaperPath"] = wallpaperPath,
+            },
+        };
+
+        JsonNode? started = await host.StartAsync(parameters, CancellationToken.None);
+
+        Assert.True(started!["running"]!.GetValue<bool>());
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+        JsonNode? frame = await WaitForNotificationAsync(peer, "frame.translated");
+        Assert.Equal(3, frame!["appearance"]!["revision"]!.GetValue<int>());
+        Assert.Equal("transparent", frame["appearance"]!["glass"]!.GetValue<string>());
+        Assert.False(frame["appearance"]!["hasWallpaper"]!.GetValue<bool>());
+        Assert.DoesNotContain("wallpaperPath", frame.ToJsonString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("wallpaper", stderr.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Start_MissingAppearance_EmitsOffDefaults()
+    {
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() },
+            RegistryWith(new CountingTranslator()), peer.Server, sources);
+        JsonObject parameters = StartParams();
+        parameters["overlay"] = new JsonObject { ["cornerTicks"] = false };
+
+        await host.StartAsync(parameters, CancellationToken.None);
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+        JsonNode? frame = await WaitForNotificationAsync(peer, "frame.translated");
+
+        JsonObject? appearance = frame?["appearance"]?.AsObject();
+        Assert.NotNull(appearance);
+        Assert.Equal("off", appearance["glass"]!.GetValue<string>());
+        Assert.Equal(60, appearance["strength"]!.GetValue<int>());
+        Assert.Equal("fill", appearance["fit"]!.GetValue<string>());
+        Assert.Equal(25, appearance["opacity"]!.GetValue<int>());
+        Assert.Equal(8, appearance["blur"]!.GetValue<int>());
+        Assert.True(appearance["fade"]!.GetValue<bool>());
+        Assert.Equal(0, appearance["revision"]!.GetValue<int>());
+        Assert.False(appearance["hasWallpaper"]!.GetValue<bool>());
+        Assert.False(frame!["cornerTicks"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task Start_AppearanceInputMutation_AppliesOnlyToNextSession()
+    {
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() },
+            RegistryWith(new CountingTranslator()), peer.Server, sources);
+        JsonObject parameters = StartParams();
+        var requested = new JsonObject
+        {
+            ["revision"] = 1,
+            ["glass"] = "off",
+            ["strength"] = 60,
+            ["fit"] = "fill",
+            ["opacity"] = 25,
+            ["blur"] = 8,
+            ["fade"] = true,
+            ["hasWallpaper"] = true,
+        };
+        parameters["overlay"] = new JsonObject { ["appearance"] = requested };
+        await host.StartAsync(parameters, CancellationToken.None);
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+        await WaitForNotificationAsync(peer, "frame.translated");
+
+        requested["revision"] = 2;
+        requested["glass"] = "frosted";
+        requested["strength"] = 90;
+        int beforeCurrent = NotificationsOf(peer, "frame.translated").Count;
+        sources[^1].Raise(TinyFrame());
+        await WaitUntilAsync(() => NotificationsOf(peer, "frame.translated").Count > beforeCurrent,
+            "current-session appearance after input mutation");
+        JsonNode? current = NotificationsOf(peer, "frame.translated")[beforeCurrent];
+        Assert.Equal(1, current!["appearance"]!["revision"]!.GetValue<int>());
+        Assert.Equal("off", current["appearance"]!["glass"]!.GetValue<string>());
+
+        await host.StopAsync(null, CancellationToken.None);
+        int beforeNext = NotificationsOf(peer, "frame.translated").Count;
+        await host.StartAsync(parameters, CancellationToken.None);
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+        await WaitUntilAsync(() => NotificationsOf(peer, "frame.translated").Count > beforeNext,
+            "next-session appearance after input mutation");
+        JsonNode? next = NotificationsOf(peer, "frame.translated")[beforeNext];
+        Assert.Equal(2, next!["appearance"]!["revision"]!.GetValue<int>());
+        Assert.Equal("frosted", next["appearance"]!["glass"]!.GetValue<string>());
+        Assert.Equal(90, next["appearance"]!["strength"]!.GetValue<int>());
     }
 
     [Fact]
