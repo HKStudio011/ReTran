@@ -1,8 +1,12 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using ReTran_App.Services;
+using ReTran_App.Services.Appearance;
 using ReTran_App.Services.FloatingMenu;
 using Color = System.Drawing.Color;
+using ImageFormat = System.Drawing.Imaging.ImageFormat;
 
 public class FloatingMenuRendererTests
 {
@@ -13,7 +17,8 @@ public class FloatingMenuRendererTests
         MergeLines: true, StatsOpen: statsOpen, SourceListOpen: false,
         Sources: Array.Empty<SourceItem>(), ErrorLine: errorLine);
 
-    private static Bitmap Render(MenuState s, I18nService? l = null)
+    private static Bitmap Render(MenuState s, I18nService? l = null,
+        AppSettings? appearance = null, Bitmap? wallpaper = null)
     {
         var (w, h) = FloatingMenuLayout.WindowSize(s);
         var bitmap = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
@@ -25,7 +30,7 @@ public class FloatingMenuRendererTests
         // đánh lừa các bộ dò màu).
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
         g.Clear(Color.Transparent);
-        FloatingMenuRenderer.DrawMenu(g, s, w, h, l);
+        FloatingMenuRenderer.DrawMenu(g, s, w, h, l, appearance, wallpaper);
         return bitmap;
     }
 
@@ -263,5 +268,494 @@ public class FloatingMenuRendererTests
         var (inkCount, _, _) = Ink(bitmap, statsTop, statsTop + FloatingMenuLayout.StatsBlockHeight,
             px, px + pw, c => c.A > 0 && !IsDark(c));
         Assert.True(inkCount > 150, $"stats block should hold five lines of text, got {inkCount} inked pixels");
+    }
+
+    [Fact]
+    public async Task OffWithoutWallpaper_SkipsStoreAndPreservesLegacyPixels()
+    {
+        var store = new TestWallpaperStore(_ => SolidPng(Color.Red));
+        using var cache = new WallpaperRenderCache(store, NullLogger<WallpaperRenderCache>.Instance);
+        AppSettings appearance = AppSettings.Default with
+        {
+            AppearanceGlassStrength = 100,
+            WallpaperBlur = 24,
+            AppearanceRevision = 9,
+        };
+
+        Bitmap? surface = await cache.GetOrCreateAsync(appearance, 320, 494,
+            TestContext.Current.CancellationToken);
+
+        Assert.Null(surface);
+        Assert.Equal(0, store.OpenCalls);
+        using Bitmap legacy = Render(State(collapsed: true));
+        using Bitmap actual = Render(State(collapsed: true), appearance: appearance);
+        AssertBitmapEqual(legacy, actual);
+    }
+
+    [Fact]
+    public async Task OffWithWallpaper_StrengthDoesNotChangeSolidBaseBlend()
+    {
+        using var fx = await WallpaperFixture.CreateAsync();
+        using var cache = fx.CreateCache();
+        MenuState state = State(collapsed: true);
+        var (px, py, _, _) = FloatingMenuLayout.PanelRect(state);
+        AppSettings weak = fx.Settings(strength: 0, opacity: 50, revision: 1);
+        AppSettings strong = fx.Settings(strength: 100, opacity: 50, revision: 2);
+
+        Bitmap weakSurface = Required(await cache.GetOrCreateAsync(weak, 44, 44,
+            TestContext.Current.CancellationToken));
+        using Bitmap weakFrame = Render(state, appearance: weak, wallpaper: weakSurface);
+        Bitmap strongSurface = Required(await cache.GetOrCreateAsync(strong, 44, 44,
+            TestContext.Current.CancellationToken));
+        using Bitmap strongFrame = Render(state, appearance: strong, wallpaper: strongSurface);
+        Color weakPixel = weakFrame.GetPixel(px + 5, py + 22);
+        Color strongPixel = strongFrame.GetPixel(px + 5, py + 22);
+
+        // A 50% red layer over rgba(5,12,14,.86) must be visibly red; Off must ignore strength.
+        Assert.True(weakPixel.R > 100 && weakPixel.G < 30 && weakPixel.B < 30,
+            $"unexpected Off+wallpaper blend: {weakPixel}");
+        Assert.Equal(weakPixel, strongPixel);
+    }
+
+    [Theory]
+    [InlineData("transparent")]
+    [InlineData("frosted")]
+    public void GlassWithoutWallpaper_StrengthAdjustsOnlySurfaceAlpha(string glass)
+    {
+        AppSettings appearance = AppSettings.Default with
+        {
+            AppearanceGlass = glass,
+            AppearanceGlassStrength = 100,
+            AppearanceRevision = 3,
+        };
+        MenuState state = State(collapsed: true);
+        var (px, py, _, _) = FloatingMenuLayout.PanelRect(state);
+        using Bitmap legacy = Render(state);
+        using Bitmap actual = Render(state, appearance: appearance);
+        Color before = legacy.GetPixel(px + 2, py + 22);
+        Color after = actual.GetPixel(px + 2, py + 22);
+
+        Assert.Equal(222, before.A);
+        AssertChannel(111, after.A, 2);
+        AssertChannel(before.R, after.R, 2);
+        AssertChannel(before.G, after.G, 2);
+        AssertChannel(before.B, after.B, 2);
+    }
+
+    [Theory]
+    [InlineData("off", 0)]
+    [InlineData("transparent", 0)]
+    [InlineData("frosted", 8)]
+    public async Task PreparedBlur_OnlyFrostedRequestsConfiguredVariant(string glass, int expectedBlur)
+    {
+        var store = new TestWallpaperStore(_ => SolidPng(Color.Red));
+        using var cache = new WallpaperRenderCache(store, NullLogger<WallpaperRenderCache>.Instance);
+        AppSettings appearance = AppSettings.Default with
+        {
+            AppearanceGlass = glass,
+            WallpaperAssetId = Guid.NewGuid().ToString("N"),
+            WallpaperBlur = 8,
+            WallpaperFit = "stretch",
+            WallpaperOpacity = 100,
+            WallpaperFade = false,
+            AppearanceRevision = 4,
+        };
+
+        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, 20, 20,
+            TestContext.Current.CancellationToken));
+
+        Assert.Equal(1, store.OpenCalls);
+        Assert.Equal(expectedBlur, store.RequestedBlurs.Single());
+    }
+
+    [Theory]
+    [InlineData("fill", 0, 255, 0, 0, 0, 255)]
+    [InlineData("fit", 255, 0, 0, 255, 255, 0)]
+    [InlineData("stretch", 255, 0, 0, 255, 255, 0)]
+    public async Task WallpaperFit_MapsCoverContainAndStretchOnChip(
+        string fit, int leftR, int leftG, int leftB, int rightR, int rightG, int rightB)
+    {
+        using var fx = await WallpaperFixture.CreateAsync();
+        using var cache = fx.CreateCache();
+        MenuState state = State(collapsed: true);
+        var (px, py, _, _) = FloatingMenuLayout.PanelRect(state);
+        AppSettings appearance = fx.Settings(fit: fit);
+
+        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, 44, 44,
+            TestContext.Current.CancellationToken));
+        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface);
+
+        // Fixture columns are red/lime/blue/yellow at 40:20. Cover on a square scales to 88×44,
+        // centre-crops to columns lime/blue; contain is 44×22 with base above/below; stretch is 44×44.
+        AssertColor(Color.FromArgb(255, leftR, leftG, leftB), frame.GetPixel(px + 5, py + 22));
+        AssertColor(Color.FromArgb(255, rightR, rightG, rightB), frame.GetPixel(px + 38, py + 22));
+        if (fit == "fit")
+        {
+            using Bitmap legacy = Render(state);
+            AssertColor(legacy.GetPixel(px + 22, py + 2), frame.GetPixel(px + 22, py + 2));
+        }
+        if (fit == "stretch")
+            AssertColor(Color.FromArgb(255, 255, 0, 0), frame.GetPixel(px + 5, py + 5));
+    }
+
+    [Fact]
+    public async Task ExpandedFill_UsesPanelContentCropRatherThanWindowBitmap()
+    {
+        using var fx = await WallpaperFixture.CreateAsync();
+        using var cache = fx.CreateCache();
+        MenuState state = State();
+        var (px, py, pw, ph) = FloatingMenuLayout.PanelRect(state);
+        AppSettings appearance = fx.Settings(fit: "fill");
+
+        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, pw, ph,
+            TestContext.Current.CancellationToken));
+        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface);
+
+        // The 320×494 panel covers by height: 988×494 at x=-334, exposing lime then blue.
+        AssertColor(Color.FromArgb(255, 0, 255, 0), frame.GetPixel(px + 100, py + 20));
+        AssertColor(Color.FromArgb(255, 0, 0, 255), frame.GetPixel(px + 220, py + 20));
+    }
+
+    [Fact]
+    public async Task WallpaperOpacityAndFade_AreBakedIntoPreparedSurface()
+    {
+        using var fx = await WallpaperFixture.CreateAsync();
+        using var cache = fx.CreateCache();
+        AppSettings appearance = fx.Settings(fit: "stretch", opacity: 50, fade: true);
+
+        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, 100, 20,
+            TestContext.Current.CancellationToken));
+
+        // At 100 px, the horizontal fade reaches full opacity at 12% and starts falling at 88%.
+        // Pixel centres give fade=.5/12 at x=0/99 and 11.5/12 at x=11/88.
+        Assert.Equal(5, surface.GetPixel(0, 10).A);
+        Assert.Equal(122, surface.GetPixel(11, 10).A);
+        Assert.Equal(128, surface.GetPixel(12, 10).A);
+        Assert.Equal(128, surface.GetPixel(50, 10).A);
+        Assert.Equal(128, surface.GetPixel(87, 10).A);
+        Assert.Equal(122, surface.GetPixel(88, 10).A);
+        Assert.Equal(5, surface.GetPixel(99, 10).A);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Wallpaper_NeverEscapesRoundedPanelOrChip(bool collapsed)
+    {
+        using var fx = await WallpaperFixture.CreateAsync();
+        using var cache = fx.CreateCache();
+        MenuState state = State(collapsed: collapsed);
+        var (px, py, pw, ph) = FloatingMenuLayout.PanelRect(state);
+        AppSettings appearance = fx.Settings(fit: "stretch");
+        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, pw, ph,
+            TestContext.Current.CancellationToken));
+        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface);
+
+        Assert.Equal(0, frame.GetPixel(0, 0).A);
+        Assert.Equal(0, frame.GetPixel(px, py).A); // rounded top-left arc, outside the clip
+        Assert.Equal(0, frame.GetPixel(0, py + ph / 2).A); // shadow/window margin
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BrightWallpaper_KeepsNativeDarkPaletteAndLightControls(bool collapsed)
+    {
+        using var fx = await WallpaperFixture.CreateAsync();
+        using var cache = fx.CreateCache();
+        MenuState state = State(collapsed: collapsed);
+        var (_, _, pw, ph) = FloatingMenuLayout.PanelRect(state);
+        AppSettings appearance = fx.Settings(fit: "stretch", opacity: 25);
+        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, pw, ph,
+            TestContext.Current.CancellationToken));
+        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface);
+
+        // WebView Light/Dark/System is deliberately absent from AppSettings/native input. A bright
+        // wallpaper must not recolour the native ivory result/menu text or amber/ivory brand mark.
+        int ivory = 0;
+        foreach (Color pixel in Pixels(frame))
+            if (IsIvory(pixel)) ivory++;
+        Assert.True(ivory > 20, $"native high-contrast ivory controls disappeared: {ivory}");
+    }
+
+    [Fact]
+    public async Task MissingWallpaper_FallsBackToLegacyAndLogsOncePerRevision()
+    {
+        using var fx = await WallpaperFixture.CreateAsync(importFixture: false);
+        var log = new RecordingLogger<WallpaperRenderCache>();
+        using var cache = new WallpaperRenderCache(fx.Store, log);
+        AppSettings appearance = fx.Settings(revision: 7);
+
+        Bitmap? first = await cache.GetOrCreateAsync(appearance, 44, 44,
+            TestContext.Current.CancellationToken);
+        Bitmap? second = await cache.GetOrCreateAsync(appearance, 320, 494,
+            TestContext.Current.CancellationToken);
+
+        Assert.Null(first);
+        Assert.Null(second);
+        Assert.Single(log.Warnings);
+        using Bitmap legacy = Render(State(collapsed: true));
+        using Bitmap fallback = Render(State(collapsed: true), appearance: appearance);
+        AssertBitmapEqual(legacy, fallback);
+    }
+
+    [Fact]
+    public async Task CorruptWallpaper_FallsBackDisposesStreamAndLogsOnce()
+    {
+        var stream = new TrackedMemoryStream([1, 2, 3, 4]);
+        var store = new TestWallpaperStore(_ => stream);
+        var log = new RecordingLogger<WallpaperRenderCache>();
+        using var cache = new WallpaperRenderCache(store, log);
+        AppSettings appearance = AppSettings.Default with
+        {
+            WallpaperAssetId = Guid.NewGuid().ToString("N"),
+            WallpaperFit = "stretch",
+            WallpaperOpacity = 100,
+            WallpaperFade = false,
+            AppearanceRevision = 8,
+        };
+
+        Assert.Null(await cache.GetOrCreateAsync(appearance, 44, 44,
+            TestContext.Current.CancellationToken));
+        Assert.Null(await cache.GetOrCreateAsync(appearance, 44, 44,
+            TestContext.Current.CancellationToken));
+        Assert.True(stream.Disposed);
+        Assert.Equal(1, store.OpenCalls);
+        Assert.Single(log.Warnings);
+    }
+
+    [Fact]
+    public async Task Cache_RevisionResizeFailureAndDispose_ReleaseOwnedSurfacesAndStreams()
+    {
+        var store = new TestWallpaperStore(_ => SolidPng(Color.Red));
+        using var cache = new WallpaperRenderCache(store, NullLogger<WallpaperRenderCache>.Instance);
+        AppSettings first = AppSettings.Default with
+        {
+            WallpaperAssetId = Guid.NewGuid().ToString("N"),
+            WallpaperFit = "stretch",
+            WallpaperOpacity = 100,
+            WallpaperFade = false,
+            AppearanceRevision = 1,
+        };
+
+        Bitmap one = Required(await cache.GetOrCreateAsync(first, 44, 44,
+            TestContext.Current.CancellationToken));
+        Assert.Same(one, await cache.GetOrCreateAsync(first, 44, 44,
+            TestContext.Current.CancellationToken));
+        Assert.Equal(1, store.OpenCalls);
+
+        Bitmap two = Required(await cache.GetOrCreateAsync(first with { AppearanceRevision = 2 }, 44, 44,
+            TestContext.Current.CancellationToken));
+        AssertDisposed(one);
+        Assert.Equal(2, store.OpenCalls);
+
+        Bitmap three = Required(await cache.GetOrCreateAsync(first with { AppearanceRevision = 2 }, 320, 100,
+            TestContext.Current.CancellationToken));
+        AssertDisposed(two);
+        Assert.Equal(3, store.OpenCalls);
+
+        store.Failure = new FileNotFoundException("missing");
+        Assert.Null(await cache.GetOrCreateAsync(first with { AppearanceRevision = 3 }, 320, 100,
+            TestContext.Current.CancellationToken));
+        AssertDisposed(three);
+
+        store.Failure = null;
+        Bitmap four = Required(await cache.GetOrCreateAsync(first with { AppearanceRevision = 4 }, 20, 20,
+            TestContext.Current.CancellationToken));
+        cache.Dispose();
+        AssertDisposed(four);
+        cache.Dispose(); // idempotent
+        Assert.All(store.Streams, stream => Assert.True(stream.Disposed));
+    }
+
+    [Fact]
+    public void AppearanceMaterial_PreservesLayoutAndHitTestGeometry()
+    {
+        MenuState state = State();
+        AppSettings appearance = AppSettings.Default with
+        {
+            AppearanceGlass = "transparent",
+            AppearanceGlassStrength = 60,
+            AppearanceRevision = 11,
+        };
+        var expectedSize = FloatingMenuLayout.WindowSize(state);
+        var expectedRect = FloatingMenuLayout.PanelRect(state);
+        var expectedHit = FloatingMenuLayout.HitTest(168, 66, state);
+
+        using Bitmap frame = Render(state, appearance: appearance);
+
+        Assert.Equal(expectedSize, (frame.Width, frame.Height));
+        Assert.Equal(expectedRect, FloatingMenuLayout.PanelRect(state));
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowStartStop, MenuZone.Whole), expectedHit);
+        Assert.Equal(expectedHit, FloatingMenuLayout.HitTest(168, 66, state));
+        Assert.Null(FloatingMenuLayout.HitTest(0, 0, state));
+    }
+
+    private static Bitmap Required(Bitmap? surface) =>
+        surface ?? throw new InvalidOperationException("Expected a decoded native wallpaper surface.");
+
+    private static void AssertColor(Color expected, Color actual, int tolerance = 3)
+    {
+        Assert.True(Math.Abs(expected.A - actual.A) <= tolerance, $"alpha: expected {expected}, got {actual}");
+        Assert.True(Math.Abs(expected.R - actual.R) <= tolerance, $"red: expected {expected}, got {actual}");
+        Assert.True(Math.Abs(expected.G - actual.G) <= tolerance, $"green: expected {expected}, got {actual}");
+        Assert.True(Math.Abs(expected.B - actual.B) <= tolerance, $"blue: expected {expected}, got {actual}");
+    }
+
+    private static void AssertChannel(int expected, int actual, int tolerance) =>
+        Assert.True(Math.Abs(expected - actual) <= tolerance,
+            $"expected channel {expected} ±{tolerance}, got {actual}");
+
+    private static void AssertBitmapEqual(Bitmap expected, Bitmap actual)
+    {
+        Assert.Equal(expected.Width, actual.Width);
+        Assert.Equal(expected.Height, actual.Height);
+        for (int y = 0; y < expected.Height; y++)
+            for (int x = 0; x < expected.Width; x++)
+                Assert.Equal(expected.GetPixel(x, y), actual.GetPixel(x, y));
+    }
+
+    private static void AssertDisposed(Bitmap bitmap)
+    {
+        Exception? error = Record.Exception(() => bitmap.GetPixel(0, 0));
+        Assert.True(error is ObjectDisposedException or ArgumentException,
+            $"expected an inaccessible disposed GDI+ bitmap, got {error}");
+    }
+
+    private static IEnumerable<Color> Pixels(Bitmap bitmap)
+    {
+        for (int y = 0; y < bitmap.Height; y++)
+            for (int x = 0; x < bitmap.Width; x++)
+                yield return bitmap.GetPixel(x, y);
+    }
+
+    private static TrackedMemoryStream SolidPng(Color color)
+    {
+        using var bitmap = new Bitmap(8, 4, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(bitmap)) g.Clear(color);
+        var stream = new TrackedMemoryStream();
+        bitmap.Save(stream, ImageFormat.Png);
+        stream.Position = 0;
+        return stream;
+    }
+
+    private sealed class TestWallpaperStore : IWallpaperStore
+    {
+        private readonly Func<int, Stream> _open;
+
+        public TestWallpaperStore(Func<int, Stream> open) => _open = open;
+
+        public Exception? Failure { get; set; }
+        public int OpenCalls { get; private set; }
+        public List<int> RequestedBlurs { get; } = [];
+        public List<TrackedMemoryStream> Streams { get; } = [];
+
+        public Task<Stream> OpenReadAsync(string assetId, int blur, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            OpenCalls++;
+            RequestedBlurs.Add(blur);
+            if (Failure is not null) throw Failure;
+            Stream stream = _open(blur);
+            if (stream is TrackedMemoryStream tracked) Streams.Add(tracked);
+            return Task.FromResult(stream);
+        }
+
+        public Task<WallpaperAssetInfo> ImportAsync(Stream input, string fileName,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task DeleteAsync(string assetId, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class TrackedMemoryStream : MemoryStream
+    {
+        public TrackedMemoryStream() { }
+        public TrackedMemoryStream(byte[] bytes) : base(bytes) { }
+        public bool Disposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class RecordingLogger<T> : ILogger<T>
+    {
+        public List<string> Warnings { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel >= LogLevel.Warning) Warnings.Add(formatter(state, exception));
+        }
+    }
+
+    private sealed class WallpaperFixture : IDisposable
+    {
+        private readonly string _dir;
+
+        private WallpaperFixture(string dir, AppWallpaperStore store, string assetId)
+        {
+            _dir = dir;
+            Store = store;
+            AssetId = assetId;
+        }
+
+        public AppWallpaperStore Store { get; }
+        public string AssetId { get; }
+
+        public static async Task<WallpaperFixture> CreateAsync(bool importFixture = true)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "retran-native-menu-material",
+                Guid.NewGuid().ToString("N"));
+            var store = new AppWallpaperStore(dir);
+            string assetId = Guid.NewGuid().ToString("N");
+            if (importFixture)
+            {
+                using var bitmap = new Bitmap(40, 20, PixelFormat.Format32bppArgb);
+                Color[] columns =
+                [
+                    Color.FromArgb(255, 255, 0, 0),
+                    Color.FromArgb(255, 0, 255, 0),
+                    Color.FromArgb(255, 0, 0, 255),
+                    Color.FromArgb(255, 255, 255, 0),
+                ];
+                for (int y = 0; y < 20; y++)
+                    for (int x = 0; x < 40; x++) bitmap.SetPixel(x, y, columns[x / 10]);
+                using var png = new MemoryStream();
+                bitmap.Save(png, ImageFormat.Png);
+                png.Position = 0;
+                WallpaperAssetInfo asset = await store.ImportAsync(png, "columns.png",
+                    TestContext.Current.CancellationToken);
+                assetId = asset.Id;
+            }
+            return new WallpaperFixture(dir, store, assetId);
+        }
+
+        public WallpaperRenderCache CreateCache() =>
+            new(Store, NullLogger<WallpaperRenderCache>.Instance);
+
+        public AppSettings Settings(string glass = "off", int strength = 60,
+            string fit = "stretch", int opacity = 100, int blur = 0,
+            bool fade = false, int revision = 1) => AppSettings.Default with
+        {
+            AppearanceGlass = glass,
+            AppearanceGlassStrength = strength,
+            WallpaperAssetId = AssetId,
+            WallpaperFit = fit,
+            WallpaperOpacity = opacity,
+            WallpaperBlur = blur,
+            WallpaperFade = fade,
+            AppearanceRevision = revision,
+        };
+
+        public void Dispose()
+        {
+            try { Directory.Delete(_dir, recursive: true); } catch { /* best-effort temp cleanup */ }
+        }
     }
 }

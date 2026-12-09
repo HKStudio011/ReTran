@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using ReTran_App.Core;
 using ReTran_App.Services;
+using ReTran_App.Services.Appearance;
 using ReTran_App.Services.OverlayWindow;
 using ReTran_App.Services.Tray;
 using SD = System.Drawing;
@@ -80,6 +81,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     private readonly I18nService _L;
     private readonly ILogger<FloatingMenuService> _log;
     private readonly TimeSpan _redrawInterval;
+    private readonly WallpaperRenderCache? _wallpaperCache;
     private readonly object _gate = new();
 
     private int _posX, _posY;
@@ -91,6 +93,10 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     private string? _errorLine;
     private IReadOnlyList<SourceItem> _sources = Array.Empty<SourceItem>();
     private readonly Dictionary<(int W, int H), SD.Bitmap> _surfaces = new();
+    private AppSettings? _lastDrawnAppearance;
+    private (int W, int H) _lastDrawnContentSize;
+    private bool _wallpaperDrawn;
+    private (int Revision, int Width, int Height, string Glass, int Blur)? _wallpaperLoadKey;
     private bool _disposed;
 
     /// <summary>
@@ -109,9 +115,12 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     /// <param name="L">Localized string table. Bảng chuỗi đã dịch.</param>
     /// <param name="log">Logger. Bộ ghi log.</param>
     /// <param name="redrawInterval">Minimum gap between two draws (leading edge); null selects 66 ms. Khoảng tối thiểu giữa hai lần vẽ (leading-edge); null chọn 66 ms.</param>
+    /// <param name="wallpaperStore">Optional prepared wallpaper store used by the native material cache; null keeps base-only tests and hosts. Store wallpaper đã chuẩn bị cho cache vật liệu native; null giữ host/test chỉ vẽ nền.</param>
+    /// <param name="wallpaperLog">Logger for the owned wallpaper cache. Logger cho wallpaper cache thuộc sở hữu service.</param>
     public FloatingMenuService(AppSettingsService settings, IOverlayToggle overlay, IPipelineControl pipeline,
         IMenuWindowHost host, AppNotifier notifier, RunStats stats, I18nService L,
-        ILogger<FloatingMenuService> log, TimeSpan? redrawInterval = null)
+        ILogger<FloatingMenuService> log, TimeSpan? redrawInterval = null,
+        IWallpaperStore? wallpaperStore = null, ILogger<WallpaperRenderCache>? wallpaperLog = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(overlay);
@@ -131,6 +140,11 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         _L = L;
         _log = log;
         _redrawInterval = redrawInterval ?? DefaultRedrawInterval;
+        if (wallpaperStore is not null)
+        {
+            _wallpaperCache = new WallpaperRenderCache(wallpaperStore,
+                wallpaperLog ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<WallpaperRenderCache>.Instance);
+        }
 
         _pipeline.StateChanged += OnRunStateChanged;
         _pipeline.PipelineStateChanged += OnPipelineLoopChanged;
@@ -672,6 +686,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
             _host.DragFinished -= OnDragFinished;
             foreach (SD.Bitmap surface in _surfaces.Values) surface.Dispose();
             _surfaces.Clear();
+            _wallpaperCache?.Dispose();
         }
     }
 
@@ -723,7 +738,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         if (_visible) return;
         AppSettings s = _settings.Load();
 
-        MenuState state = BuildState();
+        MenuState state = BuildState(s);
         var (w, h) = FloatingMenuLayout.WindowSize(state);
         var (x, y) = s.FloatingMenuX is int px && s.FloatingMenuY is int py
             ? FloatingMenuLayout.ClampPosition(px, py, w, h, _workAreas)
@@ -735,7 +750,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         _windowW = w; // ShowMenu below already sized the window — DrawLocked must not re-issue it
         _windowH = h;
         _host.ShowMenu(x, y, w, h);
-        DrawLocked(state); // a just-shown window must not be blank — bypasses the throttle
+        DrawLocked(state, s); // a just-shown window must not be blank — bypasses the throttle
     }
 
     /// <summary>Hides the menu window without destroying it. Ẩn cửa sổ menu mà không hủy nó.</summary>
@@ -765,9 +780,19 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
             if (_disposed || !_visible) return;
             DateTime now = DrawClock();
             if (now - _lastDrawUtc < _redrawInterval) return;
-            MenuState state = BuildState();
-            if (state == LastDrawnState) return; // no real change — skip the render, keep the anchor
-            DrawLocked(state);
+            AppSettings appearance = AppearanceRules.SanitizeAppearance(_settings.Load());
+            MenuState state = BuildState(appearance);
+            var (_, _, contentW, contentH) = FloatingMenuLayout.PanelRect(state);
+            bool materialChanged = _lastDrawnAppearance is null
+                || _lastDrawnAppearance.AppearanceRevision != appearance.AppearanceRevision
+                || !AppearanceRules.IsAppearanceEqual(_lastDrawnAppearance, appearance)
+                || _lastDrawnContentSize != (contentW, contentH);
+            bool needsWallpaper = WallpaperRenderCache.RequiresWallpaper(appearance);
+            bool wallpaperReady = !needsWallpaper || _wallpaperCache is null
+                || _wallpaperCache.IsReady(appearance, contentW, contentH);
+            bool readinessChanged = needsWallpaper && wallpaperReady && !_wallpaperDrawn;
+            if (state == LastDrawnState && !materialChanged && !readinessChanged) return;
+            DrawLocked(state, appearance);
         }
     }
 
@@ -777,9 +802,10 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     /// Vẽ state vào bề mặt cache theo cỡ và đẩy cho host, đổi cỡ window tại chỗ khi cỡ của state thay
     /// đổi (mở/đóng vùng thống kê, dòng lỗi xuất hiện).
     /// </summary>
-    private void DrawLocked(MenuState state) // caller holds _gate
+    private void DrawLocked(MenuState state, AppSettings settings) // caller holds _gate
     {
         _lastDrawUtc = DrawClock(); // a real draw — anchor the throttle window here (initial paint included)
+        AppSettings appearance = AppearanceRules.SanitizeAppearance(settings);
         var (w, h) = FloatingMenuLayout.WindowSize(state);
         if (w != _windowW || h != _windowH)
         {
@@ -788,17 +814,77 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
             _host.ShowMenu(_posX, _posY, w, h);
         }
 
+        var (_, _, contentW, contentH) = FloatingMenuLayout.PanelRect(state);
+        bool needsWallpaper = WallpaperRenderCache.RequiresWallpaper(appearance);
+        if (!needsWallpaper && _lastDrawnAppearance?.WallpaperAssetId is not null)
+            _wallpaperCache?.Clear();
+        SD.Bitmap? wallpaper = needsWallpaper && _wallpaperCache is not null
+            ? _wallpaperCache.GetCached(appearance, contentW, contentH)
+            : null;
+        bool wallpaperReady = !needsWallpaper || _wallpaperCache is null
+            || _wallpaperCache.IsReady(appearance, contentW, contentH);
+        if (needsWallpaper && !wallpaperReady) BeginWallpaperLoad(appearance, contentW, contentH);
+
         SD.Bitmap surface = GetSurface(w, h);
         using (SD.Graphics g = SD.Graphics.FromImage(surface))
         {
             g.SmoothingMode = SDD.SmoothingMode.AntiAlias;
             g.TextRenderingHint = SDT.TextRenderingHint.AntiAlias;
             g.Clear(SD.Color.Transparent);
-            FloatingMenuRenderer.DrawMenu(g, state, w, h, _L);
+            FloatingMenuRenderer.DrawMenu(g, state, w, h, _L, appearance, wallpaper);
         }
 
         _host.DrawMenu(surface);
         LastDrawnState = state;
+        _lastDrawnAppearance = appearance;
+        _lastDrawnContentSize = (contentW, contentH);
+        _wallpaperDrawn = needsWallpaper && wallpaperReady;
+    }
+
+    // De-duplicates only the exact cache key. A newer key gets its own queued request so the cache can
+    // invalidate the older generation; the semaphore still permits only one decode/replacement surface.
+    // The cache yields before store/decode work and completion re-enters the existing throttle.
+    // Chỉ loại trùng đúng cache key. Request có key mới được queue để cache vô hiệu hóa generation cũ;
+    // semaphore vẫn chỉ cho một decode/replacement surface. Cache yield trước store/decode và completion
+    // quay lại throttle hiện có.
+    private void BeginWallpaperLoad(AppSettings appearance, int contentW, int contentH)
+    {
+        if (_wallpaperCache is null) return;
+        var key = (appearance.AppearanceRevision, contentW, contentH, appearance.AppearanceGlass,
+            appearance.AppearanceGlass == "frosted" ? appearance.WallpaperBlur : 0);
+        if (_wallpaperLoadKey == key) return;
+        _wallpaperLoadKey = key;
+        _ = PrepareWallpaperAsync(appearance, contentW, contentH, key);
+    }
+
+    private async Task PrepareWallpaperAsync(AppSettings appearance, int contentW, int contentH,
+        (int Revision, int Width, int Height, string Glass, int Blur) key)
+    {
+        try
+        {
+            await _wallpaperCache!.GetOrCreateAsync(appearance, contentW, contentH,
+                CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException) when (_disposed)
+        {
+        }
+        catch (OperationCanceledException) when (_disposed)
+        {
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex,
+                "Native floating-menu wallpaper preparation failed for revision {Revision}.",
+                appearance.AppearanceRevision);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (_wallpaperLoadKey == key) _wallpaperLoadKey = null;
+                if (!_disposed) SafeRequestRedraw("wallpaper preparation");
+            }
+        }
     }
 
     /// <summary>
@@ -826,9 +912,10 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     /// Snapshot mới từ cài đặt đã lưu (kể cả công tắc lớp phủ — service overlay persist OverlayOnGame ở
     /// mỗi lần bật/tắt) cùng trạng thái pipeline đang chạy và RunStats.
     /// </summary>
-    private MenuState BuildState() // caller holds _gate
+    private MenuState BuildState() => BuildState(_settings.Load());
+
+    private MenuState BuildState(AppSettings s) // caller holds _gate
     {
-        AppSettings s = _settings.Load();
         return new MenuState(
             Collapsed: s.FloatingMenuCollapsed,
             Running: _pipeline.IsRunning,

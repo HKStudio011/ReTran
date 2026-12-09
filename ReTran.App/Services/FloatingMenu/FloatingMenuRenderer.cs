@@ -92,11 +92,14 @@ public static class FloatingMenuRenderer
     /// Bảng chuỗi đã dịch tuỳ chọn cho nhãn row/thống kê/hint; null giữ nguyên giá trị hardcode gốc để
     /// các caller cũ vẽ y như trước.
     /// </param>
-    internal static void DrawMenu(SD.Graphics g, MenuState s, int windowW, int windowH, I18nService? l = null)
+    /// <param name="appearance">Current native appearance snapshot, or null for the legacy Off path. Snapshot appearance native hiện tại, hoặc null để dùng đường Off cũ.</param>
+    /// <param name="wallpaper">Cache-owned content-sized prepared wallpaper, or null for base-only rendering. Wallpaper content-sized đã chuẩn bị do cache sở hữu, hoặc null để chỉ vẽ nền.</param>
+    internal static void DrawMenu(SD.Graphics g, MenuState s, int windowW, int windowH,
+        I18nService? l = null, AppSettings? appearance = null, SD.Bitmap? wallpaper = null)
     {
         MenuStrings t = Resolve(l);
         using var format = BoxAnnotationStyle.CreateTextFormat();
-        using var panelBrush = new SD.SolidBrush(BoxAnnotationStyle.PillFill);
+        using var panelBrush = new SD.SolidBrush(PanelFill(appearance));
         using var borderPen = new SD.Pen(BoxAnnotationStyle.PillBorder, 1f);
         using var textBrush = new SD.SolidBrush(BoxAnnotationStyle.TextColor);
         using var dimBrush = new SD.SolidBrush(DimColor);
@@ -107,7 +110,7 @@ public static class FloatingMenuRenderer
 
         if (s.Collapsed)
         {
-            DrawChip(g, s, panelBrush, borderPen, path);
+            DrawChip(g, s, panelBrush, borderPen, path, wallpaper);
             return;
         }
 
@@ -120,6 +123,7 @@ public static class FloatingMenuRenderer
 
         BoxAnnotationStyle.BuildRoundedRect(path, new SD.RectangleF(px, py, pw, ph), FloatingMenuLayout.CornerRadius);
         g.FillPath(panelBrush, path);
+        DrawWallpaper(g, path, wallpaper, px, py, pw, ph);
         g.DrawPath(borderPen, path);
 
         DrawHeader(g, px, py, pw, borderPen, textBrush, dimBrush, path);
@@ -211,14 +215,15 @@ public static class FloatingMenuRenderer
             StatFps: l["menu.stats.fps"], StatBoxes: l["menu.stats.boxes"], StatLines: l["menu.stats.lines"]);
     }
 
-    /// <summary>Collapsed chip: rounded background plus the folded-A brand mark inside a seven-pixel inset. Chip thu gọn: nền bo góc kèm monogram A dải gấp trong bounds cách mép bảy pixel.</summary>
+    /// <summary>Collapsed chip: rounded material plus the folded-A brand mark inside a seven-pixel inset. Chip thu gọn: vật liệu bo góc kèm monogram A dải gấp trong bounds cách mép bảy pixel.</summary>
     private static void DrawChip(SD.Graphics g, MenuState s, SD.Brush panelBrush,
-        SD.Pen borderPen, SD.Drawing2D.GraphicsPath path)
+        SD.Pen borderPen, SD.Drawing2D.GraphicsPath path, SD.Bitmap? wallpaper)
     {
         var (px, py, pw, ph) = FloatingMenuLayout.PanelRect(s);
 
         BoxAnnotationStyle.BuildRoundedRect(path, new SD.RectangleF(px, py, pw, ph), FloatingMenuLayout.CornerRadius);
         g.FillPath(panelBrush, path);
+        DrawWallpaper(g, path, wallpaper, px, py, pw, ph);
         g.DrawPath(borderPen, path);
 
         BrandMarkRenderer.Draw(g, new SD.RectangleF(px + 7, py + 7, pw - 14, ph - 14));
@@ -510,6 +515,39 @@ public static class FloatingMenuRenderer
     /// <summary>Measured width of a string at an integer size. Chiều rộng đo của chuỗi ở cỡ nguyên.</summary>
     private static float MeasureWidth(SD.Graphics g, string text, int size, SD.StringFormat format) =>
         g.MeasureString(text, BoxAnnotationStyle.GetFont(size), new SD.PointF(0f, 0f), format).Width;
+
+    /// <summary>
+    /// Keeps Off on the legacy base fill; Transparent/Frosted only reduce base opacity by strength.
+    /// Off giữ base fill cũ; Transparent/Frosted chỉ giảm opacity nền theo strength.
+    /// </summary>
+    private static SD.Color PanelFill(AppSettings? appearance)
+    {
+        if (appearance?.AppearanceGlass is not ("transparent" or "frosted"))
+            return BoxAnnotationStyle.PillFill;
+        float factor = 1f - Math.Clamp(appearance.AppearanceGlassStrength, 0, 100) * 0.005f;
+        return Alpha(BoxAnnotationStyle.PillFill, factor);
+    }
+
+    // The cache has already performed decode, blur selection, fit, opacity and fade. Redraw only clips
+    // and composites that content-sized layer; text/icons are drawn afterwards and stay unfiltered.
+    // Cache đã decode, chọn blur, fit, opacity và fade. Redraw chỉ clip và composite layer content-sized;
+    // text/icon được vẽ sau và không bị filter.
+    private static void DrawWallpaper(SD.Graphics g, SD.Drawing2D.GraphicsPath path,
+        SD.Bitmap? wallpaper, int px, int py, int pw, int ph)
+    {
+        if (wallpaper is null) return;
+        SD.Drawing2D.GraphicsState state = g.Save();
+        try
+        {
+            g.SetClip(path, SD.Drawing2D.CombineMode.Replace);
+            g.CompositingMode = SD.Drawing2D.CompositingMode.SourceOver;
+            g.DrawImageUnscaled(wallpaper, px, py);
+        }
+        finally
+        {
+            g.Restore(state);
+        }
+    }
 
     /// <summary>Scales a color's alpha by a factor (colors here are opaque, so this dims them). Giảm alpha của màu theo hệ số (màu ở đây không trong suốt, nên đây là làm mờ).</summary>
     private static SD.Color Alpha(SD.Color c, float factor) => SD.Color.FromArgb((byte)(c.A * factor), c.R, c.G, c.B);
