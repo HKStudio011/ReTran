@@ -162,6 +162,36 @@ public sealed class AppWallpaperSessionStoreTests
         retry.Dispose();
     }
 
+    [Fact]
+    public async Task ReopenedStore_DenyDeleteLock_RetainsStaleCleanupUntilRetryReplacesBytes()
+    {
+        using var fx = new SessionStoreFixture();
+        WallpaperAssetInfo original = await fx.ImportPngAsync(Color.DarkRed);
+        WallpaperAssetInfo replacement = await fx.ImportPngAsync(Color.DarkBlue);
+        SessionWallpaperCopy abandoned = await fx.Store.PrepareSessionCopyAsync(
+            original.Id, 0, 41, CancellationToken.None);
+        byte[] staleBytes = await File.ReadAllBytesAsync(abandoned.Path);
+        PreparedWallpaperAsset preparedReplacement = await fx.Store.PrepareAsync(replacement.Id, 0, CancellationToken.None);
+        byte[] expectedBytes = await File.ReadAllBytesAsync(preparedReplacement.Path);
+        Assert.NotEqual(staleBytes, expectedBytes);
+        using var denyDelete = new FileStream(
+            abandoned.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+        var reopened = new AppWallpaperStore(fx.Root);
+        await Assert.ThrowsAsync<IOException>(() => reopened.PrepareSessionCopyAsync(
+            replacement.Id, 0, 41, CancellationToken.None));
+
+        denyDelete.Dispose();
+        SessionWallpaperCopy retry = await reopened.PrepareSessionCopyAsync(
+            replacement.Id, 0, 41, CancellationToken.None);
+
+        Assert.Equal(expectedBytes, await File.ReadAllBytesAsync(retry.Path));
+        retry.CompleteStart();
+        await using Stream opened = await reopened.OpenSessionReadAsync(41, CancellationToken.None);
+        Assert.Equal(expectedBytes, await ReadAllBytesAsync(opened));
+        retry.Dispose();
+    }
+
     private static async Task<byte[]> ReadAllBytesAsync(Stream stream)
     {
         using var output = new MemoryStream();

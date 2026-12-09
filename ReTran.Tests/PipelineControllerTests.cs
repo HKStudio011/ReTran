@@ -82,10 +82,11 @@ public class PipelineControllerTests : IDisposable
         return new AppWallpaperStore(root);
     }
 
-    private static async Task<WallpaperAssetInfo> ImportWallpaperAsync(AppWallpaperStore store)
+    private static async Task<WallpaperAssetInfo> ImportWallpaperAsync(
+        AppWallpaperStore store, Color? color = null)
     {
         using var bitmap = new Bitmap(3, 2);
-        using (Graphics graphics = Graphics.FromImage(bitmap)) graphics.Clear(Color.DarkCyan);
+        using (Graphics graphics = Graphics.FromImage(bitmap)) graphics.Clear(color ?? Color.DarkCyan);
         using var input = new MemoryStream();
         bitmap.Save(input, ImageFormat.Png);
         input.Position = 0;
@@ -2303,6 +2304,76 @@ public class PipelineControllerTests : IDisposable
         Assert.True(File.Exists(currentPath));
         await using Stream retried = await store.OpenSessionReadAsync(2, CancellationToken.None);
         Assert.True(retried.CanRead);
+    }
+
+    [Fact]
+    public async Task StartFailure_DenyDeleteLock_RetainsStaleEntryUntilSameRevisionRetryReplacesBytes()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        AppWallpaperStore store = CreateWallpaperStore();
+        WallpaperAssetInfo original = await ImportWallpaperAsync(store, Color.DarkRed);
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with
+        {
+            WallpaperAssetId = original.Id,
+            WallpaperBlur = 0,
+            AppearanceRevision = 7,
+        });
+        PipelineController controller = CreateController(peer, new OverlayState(store), wallpaperStore: store);
+        var source = new SourceSelection(false, 0, null);
+        FileStream? denyDelete = null;
+        try
+        {
+            peer.AsyncReply = (method, parameters, cancellationToken) =>
+            {
+                if (method != "core.start")
+                    return Task.FromResult<JsonNode?>(new JsonObject { ["running"] = false });
+                string path = parameters!["overlay"]!["appearance"]!["wallpaperPath"]!.GetValue<string>();
+                denyDelete = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                return Task.FromException<JsonNode?>(new InvalidOperationException("core.start failed"));
+            };
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                controller.StartAsync(source, CancellationToken.None));
+
+            string failedPath = peer.Calls.Last(call => call.Method == "core.start")
+                .Params!["overlay"]!["appearance"]!["wallpaperPath"]!.GetValue<string>();
+            Assert.NotNull(denyDelete);
+            Assert.True(File.Exists(failedPath));
+            byte[] staleBytes = await File.ReadAllBytesAsync(failedPath);
+            await Assert.ThrowsAsync<FileNotFoundException>(() =>
+                store.OpenSessionReadAsync(7, CancellationToken.None));
+
+            peer.AsyncReply = null;
+            await controller.StartAsync(source, CancellationToken.None);
+            Assert.Null(peer.Calls.Last(call => call.Method == "core.start")
+                .Params!["overlay"]!["appearance"]!["wallpaperPath"]);
+            await controller.StopAsync(CancellationToken.None);
+
+            WallpaperAssetInfo replacement = await ImportWallpaperAsync(store, Color.DarkBlue);
+            PreparedWallpaperAsset prepared = await store.PrepareAsync(replacement.Id, 0, CancellationToken.None);
+            byte[] expectedBytes = await File.ReadAllBytesAsync(prepared.Path);
+            Assert.NotEqual(staleBytes, expectedBytes);
+            settings.Save(settings.Load() with { WallpaperAssetId = replacement.Id });
+
+            denyDelete.Dispose();
+            await controller.StartAsync(source, CancellationToken.None);
+
+            JsonNode? retryPathNode = peer.Calls.Last(call => call.Method == "core.start")
+                .Params!["overlay"]!["appearance"]!["wallpaperPath"];
+            Assert.NotNull(retryPathNode);
+            string retryPath = retryPathNode!.GetValue<string>();
+            Assert.Equal(failedPath, retryPath);
+            Assert.Equal(expectedBytes, await File.ReadAllBytesAsync(retryPath));
+            await using Stream opened = await store.OpenSessionReadAsync(7, CancellationToken.None);
+            using var bytes = new MemoryStream();
+            await opened.CopyToAsync(bytes);
+            Assert.Equal(expectedBytes, bytes.ToArray());
+        }
+        finally
+        {
+            denyDelete?.Dispose();
+        }
     }
 
     private static JsonObject AppearancePayload(AppSettings settings, bool hasWallpaper) => new()

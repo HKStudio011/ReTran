@@ -51,13 +51,13 @@ public sealed partial class AppWallpaperStore : IWallpaperStore
         Directory.CreateDirectory(_sessionRoot);
 
         // A new store instance owns no scene/session/OBS leases. Remove stale process-owned session
-        // files without indexing them; normal Prepare never performs this cleanup on a live store.
+        // files without making them readable; normal Prepare never performs this cleanup on a live store.
         // Store instance mới không sở hữu lease scene/session/OBS nào. Chỉ dọn session file cũ của
-        // process, không index chúng; Prepare thường không chạy cleanup này trên live store.
+        // process, không cho phép đọc chúng; Prepare thường không chạy cleanup này trên live store.
         foreach (string staleSession in Directory.EnumerateFiles(
             _sessionRoot, "*.png", SearchOption.TopDirectoryOnly))
         {
-            TryDelete(staleSession);
+            if (!TryDelete(staleSession)) TrackStaleSession(staleSession);
         }
     }
 
@@ -318,11 +318,12 @@ public sealed partial class AppWallpaperStore : IWallpaperStore
         _preparedAccess.Remove(oldest.Key);
     }
 
-    private static void TryDelete(string path)
+    private static bool TryDelete(string path)
     {
         try
         {
             File.Delete(path);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -330,6 +331,7 @@ public sealed partial class AppWallpaperStore : IWallpaperStore
             // unique temporary path and never treats temporary bytes as an owned source asset.
             // Giữ lỗi validation/persistence ban đầu; thao tác sau dùng path tạm duy nhất mới và
             // không bao giờ xem bytes tạm là source asset do App sở hữu.
+            return false;
         }
     }
 }

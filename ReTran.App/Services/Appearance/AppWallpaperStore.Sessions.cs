@@ -42,15 +42,29 @@ public sealed partial class AppWallpaperStore
             {
                 if (_sessionEntries.TryGetValue(revision, out SessionWallpaperEntry? existing))
                 {
-                    if (existing.Retired || existing.Deleted || (!existing.Eligible && existing.References == 0))
+                    if (existing.Retired || existing.Deleted)
                     {
                         throw new InvalidOperationException(
                             $"Appearance revision {revision} is no longer eligible for a new session.");
                     }
-                    if (!File.Exists(existing.Path))
-                        throw new FileNotFoundException("The immutable session wallpaper copy was not found.", existing.Path);
-                    existing.References++;
-                    return new SessionWallpaperCopy(this, existing);
+                    if (!existing.Eligible && existing.References == 0)
+                    {
+                        // Only a proven stale/uncommitted marker may be cleaned and replaced. Eligible
+                        // and retired entries never enter this branch and are never overwritten.
+                        // Chỉ marker stale/chưa-commit đã xác định mới được dọn và thay. Entry eligible
+                        // và retired không vào nhánh này và không bao giờ bị ghi đè.
+                        if (!TryDelete(existing.Path))
+                            throw new IOException($"The stale uncommitted session wallpaper for revision {revision} could not be deleted.");
+                        existing.Deleted = true;
+                        _sessionEntries.Remove(revision);
+                    }
+                    else
+                    {
+                        if (!File.Exists(existing.Path))
+                            throw new FileNotFoundException("The immutable session wallpaper copy was not found.", existing.Path);
+                        existing.References++;
+                        return new SessionWallpaperCopy(this, existing);
+                    }
                 }
             }
 
@@ -167,6 +181,22 @@ public sealed partial class AppWallpaperStore
 
     private string SessionPath(int revision) => Path.Combine(_sessionRoot, $"{revision}.png");
 
+    private void TrackStaleSession(string path)
+    {
+        if (!int.TryParse(Path.GetFileNameWithoutExtension(path), out int revision)
+            || revision < 0
+            || !string.Equals(Path.GetFileName(path), $"{revision}.png", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        // Startup deletion failures remain non-readable stale markers so a later Prepare can retry
+        // cleanup without treating the old bytes as a committed session or tombstone.
+        // File xóa hỏng lúc startup vẫn là marker stale không đọc được để Prepare sau retry cleanup,
+        // không xem bytes cũ là session đã commit hoặc tombstone.
+        _sessionEntries[revision] = new SessionWallpaperEntry(revision, 0, path);
+    }
+
     internal void CompleteSessionStart(SessionWallpaperEntry entry)
     {
         lock (_sessionSync)
@@ -212,12 +242,14 @@ public sealed partial class AppWallpaperStore
         {
             if (entry.References <= 0) return;
             entry.References--;
-            if (entry.References == 0 && !entry.Eligible && !entry.Retired)
+            if (entry.References == 0 && !entry.Eligible && !entry.Retired
+                && TryDelete(entry.Path))
             {
-                // Never-committed copies are retryable failures, not pending-delete tombstones.
-                // Copy chưa từng commit là lỗi có thể retry, không phải tombstone pending-delete.
+                // Remove the index only after physical deletion succeeds; a denied delete leaves a
+                // non-readable stale marker that Prepare can retry without rediscovering its bytes.
+                // Chỉ xóa index sau khi xóa vật lý thành công; delete bị chặn giữ marker stale không
+                // đọc được để Prepare retry mà không rediscover bytes cũ.
                 _sessionEntries.Remove(entry.Revision);
-                TryDelete(entry.Path);
                 entry.Deleted = true;
             }
             CleanupSessionDeletesLocked();
@@ -228,8 +260,11 @@ public sealed partial class AppWallpaperStore
     {
         foreach (SessionWallpaperEntry entry in _sessionEntries.Values)
         {
-            if (entry.Eligible || entry.Retired && entry.References > 0
-                || !entry.Eligible && entry.References > 0 || entry.Deleted)
+            // Only evicted committed entries use pending-delete cleanup. Stale/uncommitted markers
+            // are removed exclusively by their successful release/prepare deletion path.
+            // Chỉ entry committed bị evicted dùng pending-delete cleanup. Marker stale/chưa-commit
+            // chỉ bị xóa bởi đường release/prepare khi delete thật sự thành công.
+            if (entry.Eligible || !entry.Retired || entry.References > 0 || entry.Deleted)
             {
                 continue;
             }
