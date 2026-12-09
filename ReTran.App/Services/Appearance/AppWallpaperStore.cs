@@ -49,6 +49,16 @@ public sealed partial class AppWallpaperStore : IWallpaperStore
         Directory.CreateDirectory(_preparedRoot);
         Directory.CreateDirectory(_temporaryRoot);
         Directory.CreateDirectory(_sessionRoot);
+
+        // A new store instance owns no scene/session/OBS leases. Remove stale process-owned session
+        // files without indexing them; normal Prepare never performs this cleanup on a live store.
+        // Store instance mới không sở hữu lease scene/session/OBS nào. Chỉ dọn session file cũ của
+        // process, không index chúng; Prepare thường không chạy cleanup này trên live store.
+        foreach (string staleSession in Directory.EnumerateFiles(
+            _sessionRoot, "*.png", SearchOption.TopDirectoryOnly))
+        {
+            TryDelete(staleSession);
+        }
     }
 
     /// <inheritdoc/>

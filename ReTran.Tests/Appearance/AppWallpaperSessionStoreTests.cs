@@ -121,6 +121,47 @@ public sealed class AppWallpaperSessionStoreTests
         current.Dispose();
     }
 
+    [Fact]
+    public async Task ReopenedStore_CleansStaleSessionsWithoutRediscovery_AndLivePrepareKeepsActiveCopy()
+    {
+        using var fx = new SessionStoreFixture();
+        WallpaperAssetInfo asset = await fx.ImportPngAsync(Color.Teal);
+        SessionWallpaperCopy stale = await fx.Store.PrepareSessionCopyAsync(
+            asset.Id, 0, 31, CancellationToken.None);
+        stale.CompleteStart();
+        string stalePath = stale.Path;
+        byte[] expectedBytes = await File.ReadAllBytesAsync(stalePath);
+        string sourcePath = Path.Combine(fx.Root, "sources", $"{asset.Id}.png");
+        string preparedPath = Path.Combine(fx.Root, "prepared", $"{asset.Id}.0.png");
+        byte[] sourceBytes = await File.ReadAllBytesAsync(sourcePath);
+        byte[] preparedBytes = await File.ReadAllBytesAsync(preparedPath);
+        string crashLeftPath = Path.Combine(fx.Root, "sessions", "999.png");
+        File.Copy(stalePath, crashLeftPath);
+        stale.Dispose(); // Normal Stop leaves no live lease; crash-left 999.png never had an index.
+
+        var reopened = new AppWallpaperStore(fx.Root);
+
+        Assert.False(File.Exists(stalePath));
+        Assert.False(File.Exists(crashLeftPath));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(sourcePath));
+        Assert.Equal(preparedBytes, await File.ReadAllBytesAsync(preparedPath));
+        await Assert.ThrowsAsync<FileNotFoundException>(() =>
+            reopened.OpenSessionReadAsync(31, CancellationToken.None));
+
+        SessionWallpaperCopy retry = await reopened.PrepareSessionCopyAsync(
+            asset.Id, 0, 31, CancellationToken.None);
+        retry.CompleteStart();
+        Assert.Equal(expectedBytes, await File.ReadAllBytesAsync(retry.Path));
+
+        SessionWallpaperCopy next = await reopened.PrepareSessionCopyAsync(
+            asset.Id, 0, 32, CancellationToken.None);
+        Assert.True(File.Exists(retry.Path));
+        Assert.Equal(expectedBytes, await File.ReadAllBytesAsync(retry.Path));
+
+        next.Dispose();
+        retry.Dispose();
+    }
+
     private static async Task<byte[]> ReadAllBytesAsync(Stream stream)
     {
         using var output = new MemoryStream();

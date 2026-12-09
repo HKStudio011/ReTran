@@ -212,6 +212,14 @@ public sealed partial class AppWallpaperStore
         {
             if (entry.References <= 0) return;
             entry.References--;
+            if (entry.References == 0 && !entry.Eligible && !entry.Retired)
+            {
+                // Never-committed copies are retryable failures, not pending-delete tombstones.
+                // Copy chưa từng commit là lỗi có thể retry, không phải tombstone pending-delete.
+                _sessionEntries.Remove(entry.Revision);
+                TryDelete(entry.Path);
+                entry.Deleted = true;
+            }
             CleanupSessionDeletesLocked();
         }
     }

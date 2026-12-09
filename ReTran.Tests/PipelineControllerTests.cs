@@ -2245,6 +2245,19 @@ public class PipelineControllerTests : IDisposable
         Assert.True(current.CanRead);
         await Assert.ThrowsAsync<FileNotFoundException>(() =>
             store.OpenSessionReadAsync(2, CancellationToken.None));
+
+        peer.Reply = null;
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonNode? retryPathNode = peer.Calls.Last(call => call.Method == "core.start")
+            .Params!["overlay"]!["appearance"]!["wallpaperPath"];
+        Assert.NotNull(retryPathNode);
+        string retryPath = retryPathNode!.GetValue<string>();
+        Assert.Equal(failedPath, retryPath);
+        Assert.True(File.Exists(retryPath));
+        Assert.True(File.Exists(currentPath));
+        await using Stream retried = await store.OpenSessionReadAsync(2, CancellationToken.None);
+        Assert.True(retried.CanRead);
     }
 
     [Fact]
@@ -2261,9 +2274,10 @@ public class PipelineControllerTests : IDisposable
         string currentPath = peer.Calls.Single().Params!["overlay"]!["appearance"]!["wallpaperPath"]!.GetValue<string>();
         await controller.StopAsync(CancellationToken.None);
         settings.Save(settings.Load() with { AppearanceRevision = 2 });
+        bool failOnStart = true;
         controller.StateChanged += () =>
         {
-            if (controller.IsRunning) throw new InvalidOperationException("App state subscriber failed");
+            if (failOnStart && controller.IsRunning) throw new InvalidOperationException("App state subscriber failed");
         };
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => controller.StartAsync(source, CancellationToken.None));
@@ -2276,6 +2290,19 @@ public class PipelineControllerTests : IDisposable
         Assert.True(current.CanRead);
         await Assert.ThrowsAsync<FileNotFoundException>(() =>
             store.OpenSessionReadAsync(2, CancellationToken.None));
+
+        failOnStart = false;
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonNode? retryPathNode = peer.Calls.Last(call => call.Method == "core.start")
+            .Params!["overlay"]!["appearance"]!["wallpaperPath"];
+        Assert.NotNull(retryPathNode);
+        string retryPath = retryPathNode!.GetValue<string>();
+        Assert.Equal(failedPath, retryPath);
+        Assert.True(File.Exists(retryPath));
+        Assert.True(File.Exists(currentPath));
+        await using Stream retried = await store.OpenSessionReadAsync(2, CancellationToken.None);
+        Assert.True(retried.CanRead);
     }
 
     private static JsonObject AppearancePayload(AppSettings settings, bool hasWallpaper) => new()
