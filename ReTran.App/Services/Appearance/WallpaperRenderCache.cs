@@ -37,6 +37,7 @@ public sealed class WallpaperRenderCache : IDisposable
     private int? _failedRevision;
     private int? _loggedFailureRevision;
     private int _requestGeneration;
+    private SurfaceKey? _intentKey;
     private int _retiredCount;
     private TaskCompletionSource? _retiredReleased;
     private bool _disposed;
@@ -91,9 +92,9 @@ public sealed class WallpaperRenderCache : IDisposable
         lock (_sync)
         {
             ThrowIfDisposed();
-            // Every intent invalidates older work, including ready hits.
-            // Mọi intent đều vô hiệu hóa công việc cũ, kể cả ready hit.
-            generation = ++_requestGeneration;
+            // Only a different intent key invalidates older work; same-key hits join the active load.
+            // Chỉ intent key khác vô hiệu hóa công việc cũ; hit cùng key tham gia load đang chạy.
+            generation = BeginIntentLocked(key);
             if (_readyKey == key) return LeaseCurrentLocked();
             if (_failedRevision == key.Revision)
             {
@@ -201,6 +202,7 @@ public sealed class WallpaperRenderCache : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            _intentKey = null;
             _requestGeneration++;
             previous = _surface;
             _surface = null;
@@ -229,9 +231,9 @@ public sealed class WallpaperRenderCache : IDisposable
         lock (_sync)
         {
             if (_disposed) return null;
-            // A render intent also supersedes older in-flight sizes/revisions.
-            // Intent render cũng thay thế các size/revision đang chạy cũ.
-            _requestGeneration++;
+            // A different render key supersedes older work; repeated same-key misses do not self-cancel.
+            // Render key khác thay thế công việc cũ; miss lặp cùng key không tự hủy load.
+            BeginIntentLocked(key);
             return _readyKey == key ? LeaseCurrentLocked() : null;
         }
     }
@@ -242,6 +244,7 @@ public sealed class WallpaperRenderCache : IDisposable
         lock (_sync)
         {
             if (_disposed) return;
+            _intentKey = null;
             _requestGeneration++;
             previous = _surface;
             _surface = null;
@@ -249,6 +252,13 @@ public sealed class WallpaperRenderCache : IDisposable
             _failedRevision = null;
         }
         RetireSurface(previous);
+    }
+
+    private int BeginIntentLocked(SurfaceKey key)
+    {
+        if (_intentKey == key) return _requestGeneration;
+        _intentKey = key;
+        return ++_requestGeneration;
     }
 
     private WallpaperRenderLease? LeaseCurrentLocked() =>

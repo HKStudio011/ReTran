@@ -22,6 +22,7 @@ public class FloatingMenuServiceTests
         public List<(int X, int Y, int W, int H)> ShowCalls { get; } = new();
         public int HideCalls { get; private set; }
         public List<Bitmap> DrawnBitmaps { get; } = new();
+        public Action<Bitmap>? OnDrawMenu { get; set; }
 
         public bool MenuCreated => CreateMenuCalls > 0 && !MenuCreationFails;
         public nint MenuHwnd => 0;
@@ -32,7 +33,11 @@ public class FloatingMenuServiceTests
         public void CreateMenu() => CreateMenuCalls++;
         public void ShowMenu(int x, int y, int width, int height) => ShowCalls.Add((x, y, width, height));
         public void HideMenu() => HideCalls++;
-        public void DrawMenu(Bitmap bitmap) => DrawnBitmaps.Add(bitmap);
+        public void DrawMenu(Bitmap bitmap)
+        {
+            DrawnBitmaps.Add(bitmap);
+            OnDrawMenu?.Invoke(bitmap);
+        }
 
         // Real accessors so the service's two host-event subscriptions are actually exercised: the
         // add/remove counts back the subscribe-at-ctor / unsubscribe-at-Dispose assertions, and the
@@ -870,6 +875,54 @@ public class FloatingMenuServiceTests
             FloatingMenuLayout.ShadowMargin + 5, FloatingMenuLayout.ShadowMargin + 22);
         Assert.True(ready.B > 100 && ready.R < 30 && ready.G < 30,
             $"stale revision-1 red surface won over revision-2 blue: {ready}");
+    }
+
+    [Fact]
+    public async Task SameKeyRedraws_DoNotStarveInflightWallpaperPreparation()
+    {
+        var store = new DeferredWallpaperStore();
+        using var fx = Fixture.Create(wallpaperStore: store);
+        var wallpaperFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Host.OnDrawMenu = bitmap =>
+        {
+            Color pixel = bitmap.GetPixel(FloatingMenuLayout.ShadowMargin + 5,
+                FloatingMenuLayout.ShadowMargin + 22);
+            if (pixel.R > 100 && pixel.G < 30 && pixel.B < 30) wallpaperFrame.TrySetResult();
+        };
+        fx.Save(AppSettings.Default with
+        {
+            FloatingMenuCollapsed = true,
+            WallpaperAssetId = Guid.NewGuid().ToString("N"),
+            WallpaperFit = "stretch",
+            WallpaperOpacity = 100,
+            WallpaperFade = false,
+            AppearanceRevision = 1,
+        });
+        fx.Service.Start();
+        await store.FirstOpened.WaitAsync(TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken);
+
+        // Ordinary state redraws keep B's revision/size key unchanged while its first stream is blocked.
+        for (int i = 0; i < 3; i++)
+        {
+            fx.Pipeline.IsRunning = i % 2 == 0;
+            fx.Advance();
+            fx.Pipeline.RaiseStateChanged();
+        }
+        Assert.True(fx.Host.DrawnBitmaps.Count >= 3);
+        Assert.Equal(1, store.OpenCalls);
+
+        store.ReleaseFirst();
+        fx.Advance();
+        fx.Pipeline.RaiseStateChanged(); // opens the existing throttle; does not change state or force a reload
+        await wallpaperFrame.Task.WaitAsync(TimeSpan.FromSeconds(2),
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, store.OpenCalls); // one publication, not a forced reload after starvation
+        Color ready = fx.Host.DrawnBitmaps[^1].GetPixel(
+            FloatingMenuLayout.ShadowMargin + 5, FloatingMenuLayout.ShadowMargin + 22);
+        Assert.True(ready.R > 100 && ready.G < 30 && ready.B < 30,
+            $"same-key load never produced wallpaper: {ready}");
     }
 
     private sealed class DeferredWallpaperStore : IWallpaperStore
