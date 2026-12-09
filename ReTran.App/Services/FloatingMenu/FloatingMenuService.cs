@@ -818,8 +818,8 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         bool needsWallpaper = WallpaperRenderCache.RequiresWallpaper(appearance);
         if (!needsWallpaper && _lastDrawnAppearance?.WallpaperAssetId is not null)
             _wallpaperCache?.Clear();
-        SD.Bitmap? wallpaper = needsWallpaper && _wallpaperCache is not null
-            ? _wallpaperCache.GetCached(appearance, contentW, contentH)
+        using WallpaperRenderLease? wallpaper = needsWallpaper && _wallpaperCache is not null
+            ? _wallpaperCache.Acquire(appearance, contentW, contentH)
             : null;
         bool wallpaperReady = !needsWallpaper || _wallpaperCache is null
             || _wallpaperCache.IsReady(appearance, contentW, contentH);
@@ -831,7 +831,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
             g.SmoothingMode = SDD.SmoothingMode.AntiAlias;
             g.TextRenderingHint = SDT.TextRenderingHint.AntiAlias;
             g.Clear(SD.Color.Transparent);
-            FloatingMenuRenderer.DrawMenu(g, state, w, h, _L, appearance, wallpaper);
+            FloatingMenuRenderer.DrawMenu(g, state, w, h, _L, appearance, wallpaper?.Bitmap);
         }
 
         _host.DrawMenu(surface);
@@ -862,8 +862,11 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     {
         try
         {
-            await _wallpaperCache!.GetOrCreateAsync(appearance, contentW, contentH,
-                CancellationToken.None).ConfigureAwait(false);
+            WallpaperRenderLease? prepared = await _wallpaperCache!.GetOrCreateAsync(
+                appearance, contentW, contentH, CancellationToken.None).ConfigureAwait(false);
+            // Readiness is signalled below; no background lease may block the next replacement.
+            // Readiness được báo bên dưới; không có lease nền nào được chặn replacement kế tiếp.
+            prepared?.Dispose();
         }
         catch (ObjectDisposedException) when (_disposed)
         {

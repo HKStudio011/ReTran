@@ -282,7 +282,7 @@ public class FloatingMenuRendererTests
             AppearanceRevision = 9,
         };
 
-        Bitmap? surface = await cache.GetOrCreateAsync(appearance, 320, 494,
+        WallpaperRenderLease? surface = await cache.GetOrCreateAsync(appearance, 320, 494,
             TestContext.Current.CancellationToken);
 
         Assert.Null(surface);
@@ -302,12 +302,12 @@ public class FloatingMenuRendererTests
         AppSettings weak = fx.Settings(strength: 0, opacity: 50, revision: 1);
         AppSettings strong = fx.Settings(strength: 100, opacity: 50, revision: 2);
 
-        Bitmap weakSurface = Required(await cache.GetOrCreateAsync(weak, 44, 44,
+        using WallpaperRenderLease weakSurface = Required(await cache.GetOrCreateAsync(weak, 44, 44,
             TestContext.Current.CancellationToken));
-        using Bitmap weakFrame = Render(state, appearance: weak, wallpaper: weakSurface);
-        Bitmap strongSurface = Required(await cache.GetOrCreateAsync(strong, 44, 44,
+        using Bitmap weakFrame = Render(state, appearance: weak, wallpaper: weakSurface.Bitmap);
+        using WallpaperRenderLease strongSurface = Required(await cache.GetOrCreateAsync(strong, 44, 44,
             TestContext.Current.CancellationToken));
-        using Bitmap strongFrame = Render(state, appearance: strong, wallpaper: strongSurface);
+        using Bitmap strongFrame = Render(state, appearance: strong, wallpaper: strongSurface.Bitmap);
         Color weakPixel = weakFrame.GetPixel(px + 5, py + 22);
         Color strongPixel = strongFrame.GetPixel(px + 5, py + 22);
 
@@ -361,7 +361,7 @@ public class FloatingMenuRendererTests
             AppearanceRevision = 4,
         };
 
-        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, 20, 20,
+        using WallpaperRenderLease surface = Required(await cache.GetOrCreateAsync(appearance, 20, 20,
             TestContext.Current.CancellationToken));
 
         Assert.Equal(1, store.OpenCalls);
@@ -381,9 +381,9 @@ public class FloatingMenuRendererTests
         var (px, py, _, _) = FloatingMenuLayout.PanelRect(state);
         AppSettings appearance = fx.Settings(fit: fit);
 
-        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, 44, 44,
+        using WallpaperRenderLease surface = Required(await cache.GetOrCreateAsync(appearance, 44, 44,
             TestContext.Current.CancellationToken));
-        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface);
+        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface.Bitmap);
 
         // Fixture columns are red/lime/blue/yellow at 40:20. Cover on a square scales to 88×44,
         // centre-crops to columns lime/blue; contain is 44×22 with base above/below; stretch is 44×44.
@@ -407,9 +407,9 @@ public class FloatingMenuRendererTests
         var (px, py, pw, ph) = FloatingMenuLayout.PanelRect(state);
         AppSettings appearance = fx.Settings(fit: "fill");
 
-        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, pw, ph,
+        using WallpaperRenderLease surface = Required(await cache.GetOrCreateAsync(appearance, pw, ph,
             TestContext.Current.CancellationToken));
-        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface);
+        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface.Bitmap);
 
         // The 320×494 panel covers by height: 988×494 at x=-334, exposing lime then blue.
         AssertColor(Color.FromArgb(255, 0, 255, 0), frame.GetPixel(px + 100, py + 20));
@@ -423,18 +423,18 @@ public class FloatingMenuRendererTests
         using var cache = fx.CreateCache();
         AppSettings appearance = fx.Settings(fit: "stretch", opacity: 50, fade: true);
 
-        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, 100, 20,
+        using WallpaperRenderLease surface = Required(await cache.GetOrCreateAsync(appearance, 100, 20,
             TestContext.Current.CancellationToken));
 
         // At 100 px, the horizontal fade reaches full opacity at 12% and starts falling at 88%.
         // Pixel centres give fade=.5/12 at x=0/99 and 11.5/12 at x=11/88.
-        Assert.Equal(5, surface.GetPixel(0, 10).A);
-        Assert.Equal(122, surface.GetPixel(11, 10).A);
-        Assert.Equal(128, surface.GetPixel(12, 10).A);
-        Assert.Equal(128, surface.GetPixel(50, 10).A);
-        Assert.Equal(128, surface.GetPixel(87, 10).A);
-        Assert.Equal(122, surface.GetPixel(88, 10).A);
-        Assert.Equal(5, surface.GetPixel(99, 10).A);
+        Assert.Equal(5, surface.Bitmap.GetPixel(0, 10).A);
+        Assert.Equal(122, surface.Bitmap.GetPixel(11, 10).A);
+        Assert.Equal(128, surface.Bitmap.GetPixel(12, 10).A);
+        Assert.Equal(128, surface.Bitmap.GetPixel(50, 10).A);
+        Assert.Equal(128, surface.Bitmap.GetPixel(87, 10).A);
+        Assert.Equal(122, surface.Bitmap.GetPixel(88, 10).A);
+        Assert.Equal(5, surface.Bitmap.GetPixel(99, 10).A);
     }
 
     [Theory]
@@ -447,9 +447,9 @@ public class FloatingMenuRendererTests
         MenuState state = State(collapsed: collapsed);
         var (px, py, pw, ph) = FloatingMenuLayout.PanelRect(state);
         AppSettings appearance = fx.Settings(fit: "stretch");
-        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, pw, ph,
+        using WallpaperRenderLease surface = Required(await cache.GetOrCreateAsync(appearance, pw, ph,
             TestContext.Current.CancellationToken));
-        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface);
+        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface.Bitmap);
 
         Assert.Equal(0, frame.GetPixel(0, 0).A);
         Assert.Equal(0, frame.GetPixel(px, py).A); // rounded top-left arc, outside the clip
@@ -466,9 +466,9 @@ public class FloatingMenuRendererTests
         MenuState state = State(collapsed: collapsed);
         var (_, _, pw, ph) = FloatingMenuLayout.PanelRect(state);
         AppSettings appearance = fx.Settings(fit: "stretch", opacity: 25);
-        Bitmap surface = Required(await cache.GetOrCreateAsync(appearance, pw, ph,
+        using WallpaperRenderLease surface = Required(await cache.GetOrCreateAsync(appearance, pw, ph,
             TestContext.Current.CancellationToken));
-        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface);
+        using Bitmap frame = Render(state, appearance: appearance, wallpaper: surface.Bitmap);
 
         // WebView Light/Dark/System is deliberately absent from AppSettings/native input. A bright
         // wallpaper must not recolour the native ivory result/menu text or amber/ivory brand mark.
@@ -486,9 +486,9 @@ public class FloatingMenuRendererTests
         using var cache = new WallpaperRenderCache(fx.Store, log);
         AppSettings appearance = fx.Settings(revision: 7);
 
-        Bitmap? first = await cache.GetOrCreateAsync(appearance, 44, 44,
+        WallpaperRenderLease? first = await cache.GetOrCreateAsync(appearance, 44, 44,
             TestContext.Current.CancellationToken);
-        Bitmap? second = await cache.GetOrCreateAsync(appearance, 320, 494,
+        WallpaperRenderLease? second = await cache.GetOrCreateAsync(appearance, 320, 494,
             TestContext.Current.CancellationToken);
 
         Assert.Null(first);
@@ -538,34 +538,116 @@ public class FloatingMenuRendererTests
             AppearanceRevision = 1,
         };
 
-        Bitmap one = Required(await cache.GetOrCreateAsync(first, 44, 44,
+        WallpaperRenderLease one = Required(await cache.GetOrCreateAsync(first, 44, 44,
             TestContext.Current.CancellationToken));
-        Assert.Same(one, await cache.GetOrCreateAsync(first, 44, 44,
-            TestContext.Current.CancellationToken));
+        Bitmap oneImage = one.Bitmap;
+        using (WallpaperRenderLease? same = await cache.GetOrCreateAsync(first, 44, 44,
+            TestContext.Current.CancellationToken))
+        {
+            Assert.Same(oneImage, same!.Bitmap);
+        }
         Assert.Equal(1, store.OpenCalls);
 
-        Bitmap two = Required(await cache.GetOrCreateAsync(first with { AppearanceRevision = 2 }, 44, 44,
+        WallpaperRenderLease two = Required(await cache.GetOrCreateAsync(first with { AppearanceRevision = 2 }, 44, 44,
             TestContext.Current.CancellationToken));
-        AssertDisposed(one);
+        Bitmap twoImage = two.Bitmap;
+        Assert.Equal(255, oneImage.GetPixel(0, 0).A); // retired, but the draw lease is still open
         Assert.Equal(2, store.OpenCalls);
+        one.Dispose();
+        AssertDisposed(oneImage);
 
-        Bitmap three = Required(await cache.GetOrCreateAsync(first with { AppearanceRevision = 2 }, 320, 100,
+        WallpaperRenderLease three = Required(await cache.GetOrCreateAsync(first with { AppearanceRevision = 2 }, 320, 100,
             TestContext.Current.CancellationToken));
-        AssertDisposed(two);
+        Bitmap threeImage = three.Bitmap;
+        Assert.Equal(255, twoImage.GetPixel(0, 0).A);
         Assert.Equal(3, store.OpenCalls);
+        two.Dispose();
+        AssertDisposed(twoImage);
 
         store.Failure = new FileNotFoundException("missing");
         Assert.Null(await cache.GetOrCreateAsync(first with { AppearanceRevision = 3 }, 320, 100,
             TestContext.Current.CancellationToken));
-        AssertDisposed(three);
+        Assert.Equal(255, threeImage.GetPixel(0, 0).A);
+        three.Dispose();
+        AssertDisposed(threeImage);
 
         store.Failure = null;
-        Bitmap four = Required(await cache.GetOrCreateAsync(first with { AppearanceRevision = 4 }, 20, 20,
+        WallpaperRenderLease four = Required(await cache.GetOrCreateAsync(first with { AppearanceRevision = 4 }, 20, 20,
             TestContext.Current.CancellationToken));
+        Bitmap fourImage = four.Bitmap;
         cache.Dispose();
-        AssertDisposed(four);
+        Assert.Equal(255, fourImage.GetPixel(0, 0).A);
+        four.Dispose();
+        AssertDisposed(fourImage);
         cache.Dispose(); // idempotent
         Assert.All(store.Streams, stream => Assert.True(stream.Disposed));
+    }
+
+    [Fact]
+    public async Task ReadyHitDuringSizeReplacement_InvalidatesOlderInflightWork()
+    {
+        var store = new SizeSequenceWallpaperStore();
+        using var cache = new WallpaperRenderCache(store, NullLogger<WallpaperRenderCache>.Instance);
+        AppSettings appearance = AppSettings.Default with
+        {
+            WallpaperAssetId = Guid.NewGuid().ToString("N"),
+            WallpaperFit = "stretch",
+            WallpaperOpacity = 100,
+            WallpaperFade = false,
+            AppearanceRevision = 1,
+        };
+
+        using WallpaperRenderLease firstA = Required(await cache.GetOrCreateAsync(appearance, 20, 20,
+            TestContext.Current.CancellationToken));
+        Task<WallpaperRenderLease?> pendingB = cache.GetOrCreateAsync(appearance, 40, 40,
+            TestContext.Current.CancellationToken);
+        await store.SecondOpened.WaitAsync(TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken);
+
+        // A→B→A: the ready A intent is newer than B and must invalidate B without reopening A.
+        using WallpaperRenderLease readyA = Required(await cache.GetOrCreateAsync(appearance, 20, 20,
+            TestContext.Current.CancellationToken));
+        Assert.Same(firstA.Bitmap, readyA.Bitmap);
+        store.ReleaseSecond();
+        Assert.Null(await pendingB.WaitAsync(TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken));
+
+        Assert.True(cache.IsReady(appearance, 20, 20));
+        using WallpaperRenderLease redrawA = Required(await cache.GetOrCreateAsync(appearance, 20, 20,
+            TestContext.Current.CancellationToken));
+        Assert.Equal(255, redrawA.Bitmap.GetPixel(0, 0).R);
+        Assert.Equal(0, redrawA.Bitmap.GetPixel(0, 0).B);
+        Assert.Equal(2, store.OpenCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DrawSurface_RemainsValidUntilDrawLeaseReleased(bool failReplacement)
+    {
+        var store = new TestWallpaperStore(_ => SolidPng(Color.Blue));
+        using var cache = new WallpaperRenderCache(store, NullLogger<WallpaperRenderCache>.Instance);
+        AppSettings appearance = AppSettings.Default with
+        {
+            WallpaperAssetId = Guid.NewGuid().ToString("N"),
+            WallpaperFit = "stretch",
+            WallpaperOpacity = 100,
+            WallpaperFade = false,
+            AppearanceRevision = 1,
+        };
+        using WallpaperRenderLease drawing = Required(await cache.GetOrCreateAsync(appearance, 20, 20,
+            TestContext.Current.CancellationToken));
+        Bitmap drawingImage = drawing.Bitmap;
+        if (failReplacement) store.Failure = new InvalidDataException("corrupt replacement");
+
+        WallpaperRenderLease? replacement = await cache.GetOrCreateAsync(
+            appearance with { AppearanceRevision = 2 }, 20, 20, TestContext.Current.CancellationToken);
+        replacement?.Dispose();
+
+        // Replacement/failure retires the entry, but GDI disposal waits for this draw lease.
+        Assert.Equal(255, drawingImage.GetPixel(0, 0).A);
+        drawing.Dispose();
+        AssertDisposed(drawingImage);
     }
 
     [Fact]
@@ -591,8 +673,8 @@ public class FloatingMenuRendererTests
         Assert.Null(FloatingMenuLayout.HitTest(0, 0, state));
     }
 
-    private static Bitmap Required(Bitmap? surface) =>
-        surface ?? throw new InvalidOperationException("Expected a decoded native wallpaper surface.");
+    private static WallpaperRenderLease Required(WallpaperRenderLease? surface) =>
+        surface ?? throw new InvalidOperationException("Expected a decoded native wallpaper surface lease.");
 
     private static void AssertColor(Color expected, Color actual, int tolerance = 3)
     {
@@ -660,6 +742,38 @@ public class FloatingMenuRendererTests
             if (stream is TrackedMemoryStream tracked) Streams.Add(tracked);
             return Task.FromResult(stream);
         }
+
+        public Task<WallpaperAssetInfo> ImportAsync(Stream input, string fileName,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task DeleteAsync(string assetId, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class SizeSequenceWallpaperStore : IWallpaperStore
+    {
+        private readonly TaskCompletionSource<Stream> _secondRelease =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _secondOpened =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _openCalls;
+
+        public Task SecondOpened => _secondOpened.Task;
+        public int OpenCalls => _openCalls;
+
+        public Task<Stream> OpenReadAsync(string assetId, int blur, CancellationToken cancellationToken)
+        {
+            int call = Interlocked.Increment(ref _openCalls);
+            if (call == 1) return Task.FromResult<Stream>(SolidPng(Color.Red));
+            if (call == 2)
+            {
+                _secondOpened.TrySetResult();
+                return _secondRelease.Task;
+            }
+            return Task.FromResult<Stream>(SolidPng(Color.Red));
+        }
+
+        public void ReleaseSecond() => _secondRelease.TrySetResult(SolidPng(Color.Blue));
 
         public Task<WallpaperAssetInfo> ImportAsync(Stream input, string fileName,
             CancellationToken cancellationToken) => throw new NotSupportedException();

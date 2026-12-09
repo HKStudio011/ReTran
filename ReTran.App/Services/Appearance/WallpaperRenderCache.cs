@@ -14,10 +14,12 @@ namespace ReTran_App.Services.Appearance;
 /// Chuẩn bị và sở hữu các surface wallpaper native content-sized có giới hạn từ prepared stream do App quản lý.
 /// </summary>
 /// <remarks>
-/// A cache holds one published surface and at most one in-flight replacement. A replacement is published
-/// only after decoding and spatial preparation succeed; the replaced surface is then disposed deterministically.
-/// Cache giữ một surface đã publish và tối đa một surface thay thế đang chuẩn bị. Surface thay thế chỉ được
-/// publish sau khi decode và chuẩn bị không gian thành công; surface cũ sau đó được dispose deterministic.
+/// A cache holds one published surface and at most one in-flight replacement. Replaced surfaces are
+/// retired immediately but disposed only after every render lease is released; new preparation waits for
+/// retired leases so the two-content-sized-surface bound still holds.
+/// Cache giữ một surface đã publish và tối đa một surface thay thế đang chuẩn bị. Surface bị thay thế được
+/// retire ngay nhưng chỉ dispose sau khi mọi render lease được release; preparation mới chờ các lease đã retire
+/// để giới hạn hai content-sized surface vẫn được giữ.
 /// </remarks>
 public sealed class WallpaperRenderCache : IDisposable
 {
@@ -31,15 +33,17 @@ public sealed class WallpaperRenderCache : IDisposable
     private readonly CancellationTokenSource _lifetime = new();
 
     private SurfaceKey? _readyKey;
-    private Bitmap? _surface;
+    private WallpaperSurfaceEntry? _surface;
     private int? _failedRevision;
     private int? _loggedFailureRevision;
     private int _requestGeneration;
+    private int _retiredCount;
+    private TaskCompletionSource? _retiredReleased;
     private bool _disposed;
 
     /// <summary>
-    /// Creates a native wallpaper cache over prepared streams; returned bitmaps remain cache-owned.
-    /// Tạo cache wallpaper native trên prepared stream; các bitmap trả về vẫn do cache sở hữu.
+    /// Creates a native wallpaper cache over prepared streams; rendering uses leases instead of raw bitmap ownership.
+    /// Tạo cache wallpaper native trên prepared stream; render dùng lease thay vì ownership bitmap thô.
     /// </summary>
     /// <param name="store">Prepared wallpaper store. Store wallpaper đã chuẩn bị.</param>
     /// <param name="log">Logger used once per failed appearance revision. Logger dùng một lần cho mỗi revision appearance lỗi.</param>
@@ -58,14 +62,14 @@ public sealed class WallpaperRenderCache : IDisposable
     /// <param name="contentHeight">Target content height in physical pixels. Chiều cao content đích theo pixel vật lý.</param>
     /// <param name="cancellationToken">Token used to cancel opening and preparation. Token để hủy mở và chuẩn bị ảnh.</param>
     /// <returns>
-    /// A cache-owned RGBA surface, or <see langword="null"/> for no wallpaper or a handled missing/corrupt asset.
-    /// The caller must not dispose a returned bitmap. Surface RGBA do cache sở hữu, hoặc <see langword="null"/>
-    /// khi không có wallpaper hoặc asset thiếu/hỏng đã được xử lý. Caller không được dispose bitmap trả về.
+    /// A lease for the cache-owned RGBA surface, or <see langword="null"/> for no wallpaper or a handled missing/corrupt asset.
+    /// Dispose the lease after drawing. Lease cho surface RGBA do cache sở hữu, hoặc <see langword="null"/>
+    /// khi không có wallpaper hoặc asset thiếu/hỏng đã được xử lý. Dispose lease sau khi vẽ.
     /// </returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="settings"/> is null. Ném khi <paramref name="settings"/> là null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when a content dimension is not positive. Ném khi một kích thước content không dương.</exception>
     /// <exception cref="ObjectDisposedException">Thrown when preparation is requested after disposal. Ném khi yêu cầu chuẩn bị sau Dispose.</exception>
-    public async Task<Bitmap?> GetOrCreateAsync(
+    public async Task<WallpaperRenderLease?> GetOrCreateAsync(
         AppSettings settings,
         int contentWidth,
         int contentHeight,
@@ -87,13 +91,15 @@ public sealed class WallpaperRenderCache : IDisposable
         lock (_sync)
         {
             ThrowIfDisposed();
-            if (_readyKey == key) return _surface;
+            // Every intent invalidates older work, including ready hits.
+            // Mọi intent đều vô hiệu hóa công việc cũ, kể cả ready hit.
+            generation = ++_requestGeneration;
+            if (_readyKey == key) return LeaseCurrentLocked();
             if (_failedRevision == key.Revision)
             {
                 _readyKey = key; // a failed immutable revision is also ready for this new content size
                 return null;
             }
-            generation = ++_requestGeneration;
         }
 
         using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(
@@ -104,8 +110,8 @@ public sealed class WallpaperRenderCache : IDisposable
             lock (_sync)
             {
                 ThrowIfDisposed();
-                if (_readyKey == key) return _surface;
                 if (generation != _requestGeneration) return null;
+                if (_readyKey == key) return LeaseCurrentLocked();
                 if (_failedRevision == key.Revision)
                 {
                     _readyKey = key;
@@ -113,19 +119,23 @@ public sealed class WallpaperRenderCache : IDisposable
                 }
             }
 
+            await WaitForRetiredSurfacesAsync(linked.Token).ConfigureAwait(false);
+
             // Never perform store preparation, decode or content-sized drawing on the redraw caller.
             // Không chạy prepare của store, decode hoặc vẽ content-sized trên caller redraw.
             await Task.Yield();
-            Bitmap next;
+            Bitmap nextBitmap;
             await using (Stream input = await _store.OpenReadAsync(
                 appearance.WallpaperAssetId!, key.Blur, linked.Token).ConfigureAwait(false))
             {
-                next = await Task.Run(
+                nextBitmap = await Task.Run(
                     () => DecodeAndPrepare(input, appearance, contentWidth, contentHeight, linked.Token),
                     linked.Token).ConfigureAwait(false);
             }
 
-            Bitmap? previous = null;
+            var next = new WallpaperSurfaceEntry(nextBitmap, OnRetiredSurfaceDisposed);
+            WallpaperSurfaceEntry? previous = null;
+            WallpaperRenderLease? result = null;
             bool publish;
             lock (_sync)
             {
@@ -136,19 +146,20 @@ public sealed class WallpaperRenderCache : IDisposable
                     _surface = next;
                     _readyKey = key;
                     _failedRevision = null;
+                    result = LeaseCurrentLocked();
                 }
             }
             if (!publish)
             {
-                next.Dispose();
+                RetireSurface(next);
                 return null;
             }
-            previous?.Dispose();
-            return next;
+            RetireSurface(previous);
+            return result;
         }
         catch (Exception ex) when (IsWallpaperFailure(ex))
         {
-            Bitmap? previous = null;
+            WallpaperSurfaceEntry? previous = null;
             bool current = false;
             bool logFailure = false;
             lock (_sync)
@@ -164,7 +175,7 @@ public sealed class WallpaperRenderCache : IDisposable
                     _loggedFailureRevision = key.Revision;
                 }
             }
-            previous?.Dispose();
+            RetireSurface(previous);
             if (logFailure)
             {
                 _log.LogWarning(ex,
@@ -180,12 +191,12 @@ public sealed class WallpaperRenderCache : IDisposable
     }
 
     /// <summary>
-    /// Releases the published surface and invalidates in-flight replacements; repeated calls are safe.
-    /// Giải phóng surface đã publish và vô hiệu hóa replacement đang chạy; gọi lặp vẫn an toàn.
+    /// Retires the published surface and invalidates in-flight replacements; outstanding draw leases remain valid.
+    /// Retire surface đã publish và vô hiệu hóa replacement đang chạy; các draw lease còn mở vẫn hợp lệ.
     /// </summary>
     public void Dispose()
     {
-        Bitmap? previous;
+        WallpaperSurfaceEntry? previous;
         lock (_sync)
         {
             if (_disposed) return;
@@ -196,7 +207,7 @@ public sealed class WallpaperRenderCache : IDisposable
             _readyKey = null;
         }
         _lifetime.Cancel();
-        previous?.Dispose();
+        RetireSurface(previous);
     }
 
     internal static bool RequiresWallpaper(AppSettings settings) =>
@@ -210,17 +221,24 @@ public sealed class WallpaperRenderCache : IDisposable
         lock (_sync) return !_disposed && _readyKey == key;
     }
 
-    internal Bitmap? GetCached(AppSettings settings, int contentWidth, int contentHeight)
+    internal WallpaperRenderLease? Acquire(AppSettings settings, int contentWidth, int contentHeight)
     {
         AppSettings appearance = AppearanceRules.SanitizeAppearance(settings);
         if (!RequiresWallpaper(appearance)) return null;
         SurfaceKey key = KeyFor(appearance, contentWidth, contentHeight);
-        lock (_sync) return !_disposed && _readyKey == key ? _surface : null;
+        lock (_sync)
+        {
+            if (_disposed) return null;
+            // A render intent also supersedes older in-flight sizes/revisions.
+            // Intent render cũng thay thế các size/revision đang chạy cũ.
+            _requestGeneration++;
+            return _readyKey == key ? LeaseCurrentLocked() : null;
+        }
     }
 
     internal void Clear()
     {
-        Bitmap? previous;
+        WallpaperSurfaceEntry? previous;
         lock (_sync)
         {
             if (_disposed) return;
@@ -230,7 +248,46 @@ public sealed class WallpaperRenderCache : IDisposable
             _readyKey = null;
             _failedRevision = null;
         }
-        previous?.Dispose();
+        RetireSurface(previous);
+    }
+
+    private WallpaperRenderLease? LeaseCurrentLocked() =>
+        _surface is null ? null : new WallpaperRenderLease(_surface);
+
+    private async Task WaitForRetiredSurfacesAsync(CancellationToken cancellationToken)
+    {
+        Task? wait;
+        lock (_sync)
+        {
+            if (_retiredCount == 0) return;
+            _retiredReleased ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            wait = _retiredReleased.Task;
+        }
+        // Only a new allocation waits. Ready/Acquire hits never block redraw, and no timing loop exists.
+        // Chỉ allocation mới phải chờ. Ready/Acquire hit không block redraw và không có timing loop.
+        await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private void RetireSurface(WallpaperSurfaceEntry? entry)
+    {
+        if (entry is null) return;
+        lock (_sync) _retiredCount++;
+        entry.Retire();
+    }
+
+    private void OnRetiredSurfaceDisposed(WallpaperSurfaceEntry entry)
+    {
+        TaskCompletionSource? released = null;
+        lock (_sync)
+        {
+            if (_retiredCount > 0) _retiredCount--;
+            if (_retiredCount == 0 && _retiredReleased is not null)
+            {
+                released = _retiredReleased;
+                _retiredReleased = null;
+            }
+        }
+        released?.TrySetResult();
     }
 
     private static SurfaceKey KeyFor(AppSettings settings, int width, int height) => new(
@@ -377,4 +434,92 @@ public sealed class WallpaperRenderCache : IDisposable
         int ContentHeight,
         string Glass,
         int Blur);
+}
+
+/// <summary>
+/// Keeps one native wallpaper bitmap alive for a render operation without cloning its pixels.
+/// Giữ một bitmap wallpaper native sống trong một thao tác render mà không clone pixel.
+/// </summary>
+/// <remarks>
+/// Dispose the lease after drawing. The cache may retire the entry earlier, but GDI disposal is deferred
+/// until this last lease is released. Dispose lease sau khi vẽ. Cache có thể retire entry sớm hơn nhưng
+/// việc dispose GDI được trì hoãn tới khi lease cuối được release.
+/// </remarks>
+public sealed class WallpaperRenderLease : IDisposable
+{
+    private WallpaperSurfaceEntry? _entry;
+
+    internal WallpaperRenderLease(WallpaperSurfaceEntry entry)
+    {
+        _entry = entry;
+        entry.AddLease();
+    }
+
+    /// <summary>
+    /// Gets the leased bitmap; it remains valid until this lease is disposed.
+    /// Lấy bitmap được lease; bitmap vẫn hợp lệ tới khi lease này bị dispose.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">Thrown when accessed after lease disposal. Ném khi truy cập sau khi lease bị dispose.</exception>
+    public Bitmap Bitmap => (_entry ?? throw new ObjectDisposedException(nameof(WallpaperRenderLease))).Image;
+
+    /// <summary>
+    /// Releases this render reference and allows actual bitmap disposal when it is the last lease.
+    /// Giải phóng tham chiếu render này và cho phép dispose bitmap thật khi đây là lease cuối.
+    /// </summary>
+    public void Dispose() => Interlocked.Exchange(ref _entry, null)?.ReleaseLease();
+}
+
+// One cache-owned allocation with independent render leases. Retirement and release are serialized so
+// the bitmap is disposed exactly once, only when retired and no lease remains.
+// Một allocation do cache sở hữu với các render lease độc lập. Retirement và release được serialize để
+// bitmap chỉ bị dispose đúng một lần, khi đã retire và không còn lease.
+internal sealed class WallpaperSurfaceEntry(Bitmap image, Action<WallpaperSurfaceEntry> onDisposed)
+{
+    private readonly Action<WallpaperSurfaceEntry> _onDisposed = onDisposed;
+    private readonly object _sync = new();
+    private int _leases;
+    private bool _retired;
+    private bool _disposed;
+
+    internal Bitmap Image { get; } = image;
+
+    internal void AddLease()
+    {
+        lock (_sync)
+        {
+            if (_retired || _disposed) throw new ObjectDisposedException(nameof(WallpaperRenderLease));
+            _leases++;
+        }
+    }
+
+    internal void Retire()
+    {
+        bool dispose;
+        lock (_sync)
+        {
+            _retired = true;
+            dispose = _leases == 0 && !_disposed;
+            if (dispose) _disposed = true;
+        }
+        if (dispose) DisposeImage();
+    }
+
+    internal void ReleaseLease()
+    {
+        bool dispose;
+        lock (_sync)
+        {
+            if (_leases <= 0) throw new ObjectDisposedException(nameof(WallpaperRenderLease));
+            _leases--;
+            dispose = _retired && _leases == 0 && !_disposed;
+            if (dispose) _disposed = true;
+        }
+        if (dispose) DisposeImage();
+    }
+
+    private void DisposeImage()
+    {
+        try { Image.Dispose(); }
+        finally { _onDisposed(this); }
+    }
 }
