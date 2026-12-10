@@ -34,10 +34,20 @@ class FakeElement {
     this.nodeType = nodeType;
     this.style = { cssText: "" };
     this.className = "";
-    this.textContent = "";
+    this._textContent = "";
     this.children = [];
     this.parentNode = null;
     this.offsetHeight = 0;
+  }
+
+  get textContent() {
+    return this._textContent + this.children.map((child) => child.textContent).join("");
+  }
+
+  set textContent(value) {
+    for (const child of this.children) child.parentNode = null;
+    this.children = [];
+    this._textContent = String(value);
   }
 
   get firstChild() {
@@ -91,7 +101,19 @@ function createRenderer(viewportWidth = 1000, viewportHeight = 1000) {
 
   const listeners = new Map();
   const animationFrames = new Map();
+  const images = [];
   let nextAnimationFrameId = 1;
+
+  class FakeImage {
+    constructor() {
+      this.onload = null;
+      this.onerror = null;
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this.src = "";
+      images.push(this);
+    }
+  }
 
   function addEventListener(type, listener) {
     if (!listeners.has(type)) {
@@ -122,6 +144,7 @@ function createRenderer(viewportWidth = 1000, viewportHeight = 1000) {
     removeEventListener,
     requestAnimationFrame,
     cancelAnimationFrame,
+    Image: FakeImage,
   };
 
   class FakeEventSource {
@@ -147,6 +170,7 @@ function createRenderer(viewportWidth = 1000, viewportHeight = 1000) {
     window,
     document,
     EventSource: FakeEventSource,
+    Image: FakeImage,
     addEventListener,
     removeEventListener,
     requestAnimationFrame,
@@ -163,6 +187,21 @@ function createRenderer(viewportWidth = 1000, viewportHeight = 1000) {
     stage,
     window,
     source: window.eventSource,
+    images,
+    succeedImage(index, width = 400, height = 200) {
+      const image = images[index];
+      assert.ok(image, `expected image ${index} to exist`);
+      image.naturalWidth = width;
+      image.naturalHeight = height;
+      assert.equal(typeof image.onload, "function", "image load handler must be installed");
+      image.onload();
+    },
+    failImage(index) {
+      const image = images[index];
+      assert.ok(image, `expected image ${index} to exist`);
+      assert.equal(typeof image.onerror, "function", "image error handler must be installed");
+      image.onerror();
+    },
     resize(width, height) {
       window.innerWidth = width;
       window.innerHeight = height;
@@ -581,3 +620,421 @@ for (const tickCase of cornerTickEnabledCases) {
     }
   });
 }
+
+function appearance(overrides = {}) {
+  return {
+    revision: 3,
+    glass: "off",
+    strength: 60,
+    fit: "fill",
+    opacity: 40,
+    fade: false,
+    wallpaperUrl: "/appearance/wallpaper?revision=3",
+    ...overrides,
+  };
+}
+
+function appearanceWithoutWallpaper(overrides = {}) {
+  const value = appearance(overrides);
+  delete value.wallpaperUrl;
+  return value;
+}
+
+function appearancePayload(boxes, value, dimensions = { frameWidth: 1920, frameHeight: 1080 }) {
+  return { ...payload(boxes, dimensions), appearance: value };
+}
+
+function descendantsWithClass(element, className) {
+  const matches = [];
+  for (const child of element.children) {
+    if (child.className.split(/\s+/).includes(className)) matches.push(child);
+    matches.push(...descendantsWithClass(child, className));
+  }
+  return matches;
+}
+
+function wallpaper(box) {
+  const layers = descendantsWithClass(box, "wallpaper");
+  assert.equal(layers.length, 1, "expected exactly one wallpaper layer in the pill");
+  return layers[0];
+}
+
+function materialText(box) {
+  const texts = descendantsWithClass(box, "pill-text");
+  assert.equal(texts.length, 1, "expected exactly one unfiltered material text element");
+  return texts[0];
+}
+
+function assertStylePixels(element, property, expected, tolerance = 0.001) {
+  const raw = String(element.style[property] ?? "");
+  assert.ok(raw.endsWith("px"), `${property} must be a pixel value; got ${raw}`);
+  const actual = Number.parseFloat(raw);
+  assert.ok(
+    Math.abs(actual - expected) <= tolerance,
+    `${property}: expected ${expected}px ±${tolerance}, got ${actual}px`,
+  );
+}
+
+function assertBaseAlpha(element, expected) {
+  const match = String(element.style.background).match(
+    /^rgba\(5, 12, 14, ([0-9.]+)\)$/,
+  );
+  assert.ok(match, `material pill must set its native base fill; got ${element.style.background}`);
+  assert.ok(
+    Math.abs(Number(match[1]) - expected) < 0.000001,
+    `expected base alpha ${expected}, got ${match[1]}`,
+  );
+}
+
+function sceneSnapshot(element) {
+  return {
+    tagName: element.tagName,
+    className: element.className,
+    style: { ...element.style },
+    text: element._textContent,
+    children: element.children.map(sceneSnapshot),
+  };
+}
+
+test("missing appearance and valid Off without wallpaper keep the exact legacy scene", () => {
+  const legacy = createRenderer(1000, 1000);
+  legacy.source.emit(payload([REFERENCE_BOX]));
+
+  const off = createRenderer(1000, 1000);
+  off.source.emit(appearancePayload([REFERENCE_BOX], appearanceWithoutWallpaper()));
+
+  assert.deepEqual(sceneSnapshot(off.stage), sceneSnapshot(legacy.stage));
+  assert.equal(off.images.length, 0);
+  assert.equal(descendantsWithClass(off.stage, "wallpaper").length, 0);
+});
+
+const malformedAppearanceCases = [
+  null,
+  [],
+  "frosted",
+  42,
+  appearance({ revision: -1 }),
+  appearance({ revision: 1.5 }),
+  appearance({ glass: "blur" }),
+  appearance({ strength: -1 }),
+  appearance({ strength: 101 }),
+  appearance({ fit: "repeat" }),
+  appearance({ opacity: -1 }),
+  appearance({ opacity: 101 }),
+  appearance({ fade: "true" }),
+];
+
+for (const [index, malformed] of malformedAppearanceCases.entries()) {
+  test(`malformed appearance ${index} falls back to Off and never fetches`, () => {
+    const legacy = createRenderer(1000, 1000);
+    legacy.source.emit(payload([REFERENCE_BOX]));
+    const renderer = createRenderer(1000, 1000);
+
+    renderer.source.emit(appearancePayload([REFERENCE_BOX], malformed));
+
+    assert.deepEqual(sceneSnapshot(renderer.stage), sceneSnapshot(legacy.stage));
+    assert.equal(renderer.images.length, 0);
+  });
+}
+
+const rejectedWallpaperUrls = [
+  "/appearance/wallpaper?revision=2",
+  "/appearance/wallpaper?revision=3&path=other",
+  "/other/wallpaper?revision=3",
+  "https://example.invalid/appearance/wallpaper?revision=3",
+  "//example.invalid/appearance/wallpaper?revision=3",
+  "data:image/png;base64,AAAA",
+  "C:\\appearance\\3.png",
+  3,
+  null,
+];
+
+for (const url of rejectedWallpaperUrls) {
+  test(`invalid or revision-mismatched wallpaper URL has no image layer: ${String(url)}`, () => {
+    const renderer = createRenderer();
+    renderer.source.emit(appearancePayload([REFERENCE_BOX], appearance({ wallpaperUrl: url })));
+
+    assert.equal(renderer.images.length, 0);
+    assert.equal(descendantsWithClass(renderer.stage, "wallpaper").length, 0);
+    assert.equal(descendantsWithClass(renderer.stage, "pill").length, 1);
+  });
+}
+
+test("Off plus wallpaper caches one revisioned image and preserves geometry across decode", () => {
+  const renderer = createRenderer(1000, 1000);
+  const value = appearancePayload([REFERENCE_BOX], appearance());
+  renderer.source.emit(value);
+
+  assert.equal(renderer.images.length, 1);
+  assert.equal(renderer.images[0].src, "/appearance/wallpaper?revision=3");
+  assert.equal(descendantsWithClass(renderer.stage, "wallpaper").length, 0);
+  assertGeometry(renderer, onlyBox(renderer), { x: 500, y: 500, width: 500, height: 281.25 });
+  assertBaseAlpha(pill(onlyBox(renderer)), 222 / 255);
+
+  renderer.succeedImage(0);
+
+  assert.equal(wallpaper(onlyBox(renderer)).style.backgroundImage,
+    'url("/appearance/wallpaper?revision=3")');
+  assertGeometry(renderer, onlyBox(renderer), { x: 500, y: 500, width: 500, height: 281.25 });
+  renderer.source.emit({ ...value, seq: 2 });
+  renderer.resize(1000, 1000);
+  renderer.flushAnimationFrame();
+  assert.equal(renderer.images.length, 1, "same revision must reuse its one decoded image");
+});
+
+test("failed or pending-delete wallpaper keeps base geometry and is not retried per frame", () => {
+  const renderer = createRenderer(1000, 1000);
+  const value = appearancePayload([REFERENCE_BOX], appearance());
+  renderer.source.emit(value);
+  const before = sceneSnapshot(renderer.stage);
+
+  renderer.failImage(0);
+  const legacy = createRenderer(1000, 1000);
+  legacy.source.emit(payload([REFERENCE_BOX]));
+  assert.deepEqual(sceneSnapshot(renderer.stage), sceneSnapshot(legacy.stage),
+    "Off with an unavailable wallpaper must return to the exact native legacy base path");
+  renderer.source.emit({ ...value, seq: 2 });
+  renderer.resize(800, 600);
+  renderer.flushAnimationFrame();
+
+  assert.equal(renderer.images.length, 1);
+  assert.equal(descendantsWithClass(renderer.stage, "wallpaper").length, 0);
+  assert.equal(boxText(onlyBox(renderer)), REFERENCE_BOX.translated);
+  assertGeometry(renderer, onlyBox(renderer), { x: 400, y: 300, width: 400, height: 225 });
+  assert.ok(before.children.length > 0, "positive control must render a base pill before failure");
+});
+
+for (const glass of ["transparent", "frosted"]) {
+  test(`${glass} without wallpaper uses native base alpha and never creates an image`, () => {
+    const renderer = createRenderer(1000, 1000);
+    renderer.source.emit(appearancePayload(
+      [REFERENCE_BOX],
+      appearanceWithoutWallpaper({ glass, strength: 60 }),
+    ));
+
+    assert.equal(renderer.images.length, 0);
+    assertBaseAlpha(pill(onlyBox(renderer)), 155 / 255);
+    assert.equal(materialText(onlyBox(renderer)).textContent, REFERENCE_BOX.translated);
+    assert.equal(descendantsWithClass(renderer.stage, "wallpaper").length, 0);
+  });
+}
+
+const fitCases = [
+  { fit: "fill", size: [1125, 562.5], position: [-62.5, 0] },
+  { fit: "fit", size: [1000, 500], position: [0, 31.25] },
+  { fit: "stretch", size: [1000, 562.5], position: [0, 0] },
+];
+
+for (const fitCase of fitCases) {
+  test(`${fitCase.fit} uses hand-derived content crop rather than an independent pill image`, () => {
+    const renderer = createRenderer(1000, 1000);
+    renderer.source.emit(appearancePayload(
+      [REFERENCE_BOX],
+      appearance({ fit: fitCase.fit, opacity: 100 }),
+    ));
+    renderer.succeedImage(0, 400, 200);
+
+    const layer = wallpaper(onlyBox(renderer));
+    // Content is (0,218.75,1000,562.5); the final pill starts at (504,504).
+    assertStylePixels(layer, "left", -504);
+    assertStylePixels(layer, "top", -285.25);
+    assertStylePixels(layer, "width", 1000);
+    assertStylePixels(layer, "height", 562.5);
+    const [width, height] = layer.style.backgroundSize.split(" ").map(Number.parseFloat);
+    assert.ok(Math.abs(width - fitCase.size[0]) < 0.001);
+    assert.ok(Math.abs(height - fitCase.size[1]) < 0.001);
+    const [x, y] = layer.style.backgroundPosition.split(" ").map(Number.parseFloat);
+    assert.ok(Math.abs(x - fitCase.position[0]) < 0.001);
+    assert.ok(Math.abs(y - fitCase.position[1]) < 0.001);
+  });
+}
+
+test("wallpaper opacity and edge fade belong to the shared content layer", () => {
+  const renderer = createRenderer(1000, 1000);
+  renderer.source.emit(appearancePayload(
+    [REFERENCE_BOX],
+    appearance({ opacity: 40, fade: true }),
+  ));
+  renderer.succeedImage(0);
+
+  const layer = wallpaper(onlyBox(renderer));
+  assert.equal(layer.style.opacity, "0.4");
+  const gradient = "linear-gradient(to right, transparent 0%, #000 12%, #000 88%, transparent 100%)";
+  assert.equal(layer.style.maskImage, gradient);
+  assert.equal(layer.style.webkitMaskImage, gradient);
+  assert.equal(layer.style.maskSize, "100% 100%");
+  assert.equal(layer.style.webkitMaskSize, "100% 100%");
+});
+
+test("adjacent pills continue one content crop and one cached image", () => {
+  const adjacent = [
+    { ...REFERENCE_BOX, x: 0.1, y: 0.2, w: 0.2, h: 0.2, translated: "A" },
+    { ...REFERENCE_BOX, x: 0.3, y: 0.2, w: 0.2, h: 0.2, translated: "B" },
+  ];
+  const renderer = createRenderer(1000, 1000);
+  renderer.source.emit(appearancePayload(adjacent, appearance({ fit: "stretch" }), {
+    frameWidth: 1000,
+    frameHeight: 1000,
+  }));
+  renderer.succeedImage(0, 40, 20);
+
+  const renderedBoxes = boxes(renderer);
+  const first = wallpaper(renderedBoxes[0]);
+  const second = wallpaper(renderedBoxes[1]);
+  assertStylePixels(first, "left", -104);
+  assertStylePixels(second, "left", -304);
+  assert.equal(first.style.top, second.style.top);
+  assert.equal(first.style.backgroundSize, second.style.backgroundSize);
+  assert.equal(first.style.backgroundPosition, second.style.backgroundPosition);
+  assert.equal(renderer.images.length, 1);
+});
+
+test("material render order is base, wallpaper, border/ticks, then unfiltered text", () => {
+  const renderer = createRenderer(1000, 1000);
+  renderer.source.emit(appearancePayload([REFERENCE_BOX], appearance()));
+  renderer.succeedImage(0);
+
+  const box = onlyBox(renderer);
+  const renderedPill = pill(box);
+  assert.ok(renderedPill.className.split(/\s+/).includes("material"));
+  assert.equal(renderedPill.children[0].className, "wallpaper");
+  assert.equal(renderedPill.children[1].className, "pill-text");
+  assert.ok(box.children.indexOf(renderedPill) < box.children.indexOf(ticks(box)[0]));
+  assert.equal(materialText(box).textContent, REFERENCE_BOX.translated);
+});
+
+test("paragraph pill-grow uses the final grown pill for wallpaper mapping", () => {
+  const renderer = createRenderer(1000, 1000);
+  const measureElement = renderer.window.document.body.children.find(
+    (child) => child !== renderer.stage,
+  );
+  Object.defineProperty(measureElement, "offsetHeight", {
+    get() { return Number.parseFloat(this.style.fontSize) * 6; },
+  });
+  const paragraph = {
+    ...REFERENCE_BOX,
+    x: 0,
+    y: 0,
+    w: 0.2,
+    h: 0.05,
+    paragraph: true,
+    translated: "A paragraph that grows below its OCR box",
+  };
+  renderer.source.emit(appearancePayload([paragraph], appearance({ fit: "stretch" }), {
+    frameWidth: 1000,
+    frameHeight: 1000,
+  }));
+  renderer.succeedImage(0, 40, 20);
+
+  const box = onlyBox(renderer);
+  const renderedPill = pill(box);
+  assert.equal(renderedPill.style.fontSize, "9px");
+  assertStylePixels(renderedPill, "height", 58);
+  assertStylePixels(wallpaper(box), "top", -4);
+  assert.equal(materialText(box).textContent, paragraph.translated);
+});
+
+const noPillCases = [
+  { name: "empty text", box: { ...REFERENCE_BOX, text: "", translated: "" } },
+  { name: "whitespace text", box: { ...REFERENCE_BOX, text: " ", translated: "   " } },
+  {
+    name: "tiny inner rectangle",
+    box: { ...REFERENCE_BOX, x: 0.1, y: 0.1, w: 0.005, h: 0.009, translated: "X" },
+  },
+];
+
+for (const noPillCase of noPillCases) {
+  for (const glass of ["off", "transparent", "frosted"]) {
+    test(`${glass} ${noPillCase.name} retains four ticks without a pill or wallpaper`, () => {
+      const renderer = createRenderer(1000, 1000);
+      const value = glass === "off"
+        ? appearance({ fit: "stretch" })
+        : appearanceWithoutWallpaper({ glass });
+      renderer.source.emit(appearancePayload([noPillCase.box], value));
+
+      const box = onlyBox(renderer);
+      assert.equal(descendantsWithClass(box, "pill").length, 0);
+      assert.equal(descendantsWithClass(box, "wallpaper").length, 0);
+      assert.equal(ticks(box).length, 4);
+    });
+  }
+}
+
+test("wallpaper resize stays coalesced, remaps content and does not reload", () => {
+  const renderer = createRenderer(1000, 1000);
+  renderer.source.emit(appearancePayload([REFERENCE_BOX], appearance({ fit: "stretch" })));
+  renderer.succeedImage(0);
+
+  renderer.resize(1200, 900);
+  renderer.resize(640, 480);
+  renderer.resize(800, 600);
+  assert.equal(renderer.pendingAnimationFrameCount(), 1);
+  renderer.flushAnimationFrame();
+
+  assertGeometry(renderer, onlyBox(renderer), { x: 400, y: 300, width: 400, height: 225 });
+  const layer = wallpaper(onlyBox(renderer));
+  assertStylePixels(layer, "left", -404);
+  assertStylePixels(layer, "top", -229);
+  assertStylePixels(layer, "width", 800);
+  assertStylePixels(layer, "height", 450);
+  assert.equal(renderer.images.length, 1);
+});
+
+test("empty appearance frames clear without a wallpaper request or cache growth", () => {
+  const renderer = createRenderer(1000, 1000);
+  const value = appearancePayload([REFERENCE_BOX], appearance());
+  renderer.source.emit(value);
+  assert.equal(renderer.images.length, 1);
+
+  renderer.source.emit(appearancePayload([], appearance()));
+  assert.equal(boxes(renderer).length, 0);
+  assert.equal(renderer.images.length, 1, "an empty frame must not request a new image");
+  renderer.resize(800, 600);
+  renderer.flushAnimationFrame();
+  assert.equal(boxes(renderer).length, 0);
+
+  renderer.source.emit({ ...value, seq: 3 });
+  assert.equal(renderer.images.length, 1, "the same revision survives an empty clear");
+  renderer.succeedImage(0);
+  assert.equal(descendantsWithClass(renderer.stage, "wallpaper").length, 1);
+});
+
+test("only the newest revision load can publish and the active image cache is bounded", () => {
+  const renderer = createRenderer(1000, 1000);
+  renderer.source.emit(appearancePayload([REFERENCE_BOX], appearance()));
+  const staleLoad = renderer.images[0].onload;
+  renderer.source.emit(appearancePayload([REFERENCE_BOX], appearance({
+    revision: 4,
+    wallpaperUrl: "/appearance/wallpaper?revision=4",
+  })));
+  assert.equal(renderer.images.length, 2);
+
+  renderer.images[0].naturalWidth = 400;
+  renderer.images[0].naturalHeight = 200;
+  staleLoad();
+  assert.equal(descendantsWithClass(renderer.stage, "wallpaper").length, 0);
+  renderer.succeedImage(1);
+  assert.equal(wallpaper(onlyBox(renderer)).style.backgroundImage,
+    'url("/appearance/wallpaper?revision=4")');
+
+  renderer.source.emit(appearancePayload([REFERENCE_BOX], appearance()));
+  assert.equal(renderer.images.length, 3, "only the superseded active entry may be replaced");
+  renderer.succeedImage(2);
+  renderer.source.emit(appearancePayload([REFERENCE_BOX], appearance()));
+  assert.equal(renderer.images.length, 3, "returning frames must not append cache entries");
+});
+
+test("non-contract payload fields cannot trigger image bytes or arbitrary requests", () => {
+  const renderer = createRenderer();
+  const value = appearanceWithoutWallpaper({
+    sourceUrl: "https://example.invalid/source.png",
+    path: "C:\\appearance\\3.png",
+    bytes: "AAAA",
+    image: "data:image/png;base64,AAAA",
+  });
+  renderer.source.emit(appearancePayload([REFERENCE_BOX], value));
+
+  assert.equal(renderer.images.length, 0);
+  assert.equal(descendantsWithClass(renderer.stage, "wallpaper").length, 0);
+  assert.equal(renderer.source.url, "/events");
+});
