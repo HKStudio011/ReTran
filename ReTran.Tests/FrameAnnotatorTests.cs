@@ -694,6 +694,87 @@ public class FrameAnnotatorTests
     }
 
     [Fact]
+    public void CoreCache_ChangedIntentDuringGatedPreparation_CannotPublishOrLeaseStaleSurface()
+    {
+        using Bitmap red = SolidBitmap(40, 20, Color.Red);
+        using Bitmap blue = SolidBitmap(40, 20, Color.Blue);
+        OverlayAppearance first = LoadAppearance(red, revision: 1);
+        OverlayAppearance second = LoadAppearance(blue, revision: 2);
+        CoreWallpaperCache? cache = null;
+        CoreWallpaperSurfaceLease? secondDuringFirst = null;
+        CoreWallpaperSurfaceLease? staleFirst = null;
+        CoreWallpaperSurfaceLease? currentSecond = null;
+        bool issueSecond = true;
+        cache = new CoreWallpaperCache((asset, fit, opacity, fade, width, height) =>
+        {
+            // Gate A at its real preparation boundary and issue B synchronously before A can
+            // complete. This is deterministic even on a single-threaded test scheduler.
+            if (ReferenceEquals(asset, first.PreparedWallpaper) && issueSecond)
+            {
+                issueSecond = false;
+                secondDuringFirst = cache.Acquire(second, 100, 100);
+            }
+            return CoreWallpaperCache.PrepareSurface(asset, fit, opacity, fade, width, height);
+        });
+        try
+        {
+            staleFirst = cache.Acquire(first, 100, 100);
+
+            Assert.True(secondDuringFirst is null && staleFirst is null,
+                $"changed-key B must supersede gated A: early B lease={secondDuringFirst is not null}, "
+                + $"stale A lease={staleFirst is not null}");
+            currentSecond = Required(cache.Acquire(second, 100, 100));
+            AssertColor(Color.FromArgb(255, 0, 0, 255), currentSecond.Bitmap.GetPixel(50, 50));
+            using CoreWallpaperSurfaceLease sameSecond = Required(cache.Acquire(second, 100, 100));
+            Assert.Same(currentSecond.Bitmap, sameSecond.Bitmap);
+        }
+        finally
+        {
+            secondDuringFirst?.Dispose();
+            staleFirst?.Dispose();
+            currentSecond?.Dispose();
+            cache.Dispose();
+        }
+    }
+
+    [Fact]
+    public void CoreCache_FailedReplacement_RetiresOldReadyWithoutRevokingItsDrawLease()
+    {
+        using Bitmap red = SolidBitmap(40, 20, Color.Red);
+        using Bitmap blue = SolidBitmap(40, 20, Color.Blue);
+        OverlayAppearance first = LoadAppearance(red, revision: 1);
+        OverlayAppearance second = LoadAppearance(blue, revision: 2);
+        bool failFirst = false, failSecond = false;
+        int firstPreparations = 0, secondPreparations = 0;
+        using var cache = new CoreWallpaperCache((asset, fit, opacity, fade, width, height) =>
+        {
+            if (ReferenceEquals(asset, first.PreparedWallpaper))
+            {
+                firstPreparations++;
+                if (failFirst) throw new ArgumentException("gated A preparation failure");
+            }
+            if (ReferenceEquals(asset, second.PreparedWallpaper))
+            {
+                secondPreparations++;
+                if (failSecond) throw new ArgumentException("gated B preparation failure");
+            }
+            return CoreWallpaperCache.PrepareSurface(asset, fit, opacity, fade, width, height);
+        });
+        using CoreWallpaperSurfaceLease oldFirst = Required(cache.Acquire(first, 100, 100));
+
+        failSecond = true;
+        Assert.Null(cache.Acquire(second, 100, 100));
+        failFirst = true;
+        Assert.Null(cache.Acquire(first, 100, 100));
+
+        // A subsequent A intent may prepare fresh pixels, but must never hit the retired old ready
+        // surface after B failed. Its existing draw lease remains valid until released.
+        Assert.Equal(2, firstPreparations);
+        Assert.Equal(1, secondPreparations);
+        AssertColor(Color.FromArgb(255, 255, 0, 0), oldFirst.Bitmap.GetPixel(50, 50));
+    }
+
+    [Fact]
     public async Task CoreCache_SameKeyIntentsShareTheReadySurface()
     {
         using Bitmap source = SolidBitmap(40, 20, Color.Red);

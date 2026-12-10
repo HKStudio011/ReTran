@@ -225,12 +225,24 @@ internal sealed class CoreWallpaperCache : IDisposable
     private const float FadeStartPercent = 12f;
     private const float FadeEndPercent = 88f;
 
+    private readonly Func<CoreWallpaperAsset, string, int, bool, int, int, Bitmap> _prepareSurface;
     private readonly object _sync = new();
     private SurfaceKey? _readyKey;
     private SurfaceKey? _failedKey;
+    private SurfaceKey? _intentKey;
+    private InflightPreparation? _inflight;
     private CoreWallpaperSurfaceEntry? _surface;
+    private int _requestGeneration;
     private int _surfaceCount;
     private bool _disposed;
+
+    internal CoreWallpaperCache() : this(PrepareSurface) { }
+
+    internal CoreWallpaperCache(
+        Func<CoreWallpaperAsset, string, int, bool, int, int, Bitmap> prepareSurface)
+    {
+        _prepareSurface = prepareSurface ?? throw new ArgumentNullException(nameof(prepareSurface));
+    }
 
     internal CoreWallpaperSurfaceLease? Acquire(
         OverlayAppearance appearance, int contentWidth, int contentHeight)
@@ -246,36 +258,93 @@ internal sealed class CoreWallpaperCache : IDisposable
 
         var key = new SurfaceKey(appearance.Revision, contentWidth, contentHeight,
             appearance.Glass, appearance.Glass == "frosted" ? appearance.Blur : 0);
+        int generation;
         lock (_sync)
         {
             ThrowIfDisposed();
-            if (_readyKey == key) return LeaseReadyLocked();
-            if (_failedKey == key) return null;
-
-            // A ready entry and a retired entry still leased by another annotate pass occupy both
-            // slots. Monitor.Wait releases the lock and same-key work rechecks before allocating.
-            // Entry ready và entry cũ còn lease chiếm cả hai slot. Monitor.Wait nhả lock và công việc
-            // cùng key kiểm tra lại trước khi allocate.
-            while (_surfaceCount >= 2)
+            generation = BeginIntentLocked(key);
+            while (true)
             {
-                Monitor.Wait(_sync);
-                ThrowIfDisposed();
+                if (generation != _requestGeneration) return null;
                 if (_readyKey == key) return LeaseReadyLocked();
-            }
+                if (_failedKey == key) return null;
 
-            Bitmap bitmap;
-            try
-            {
-                bitmap = PrepareSurface(asset, appearance.Fit, appearance.Opacity,
-                    appearance.Fade, contentWidth, contentHeight);
+                if (_inflight is not null)
+                {
+                    // A newer key supersedes the active preparation and takes a base-only frame
+                    // instead of waiting behind stale work. Same-key callers join the active load.
+                    // Key mới thay thế preparation đang chạy và nhận frame base-only thay vì chờ
+                    // công việc cũ. Caller cùng key vẫn chờ để chia sẻ load đang chạy.
+                    if (_inflight.Generation != generation) return null;
+                    Monitor.Wait(_sync);
+                    ThrowIfDisposed();
+                    continue;
+                }
+
+                // A ready entry and a retired entry still leased by another annotate pass occupy both
+                // slots. No new bitmap is prepared until a slot is released.
+                // Entry ready và entry cũ còn lease chiếm cả hai slot. Không prepare bitmap mới tới
+                // khi một slot được giải phóng.
+                if (_surfaceCount >= 2)
+                {
+                    Monitor.Wait(_sync);
+                    ThrowIfDisposed();
+                    continue;
+                }
+
+                _inflight = new InflightPreparation(key, generation);
+                break;
             }
-            catch (Exception ex) when (ex is ArgumentException or ExternalException or OutOfMemoryException)
+        }
+
+        // GDI preparation runs outside the intent lock so a newer key can invalidate it. Only the
+        // generation captured above may publish; stale pixels are disposed before waiters resume.
+        // Preparation GDI chạy ngoài intent lock để key mới có thể vô hiệu hóa. Chỉ generation đã
+        // capture được publish; pixel cũ bị dispose trước khi waiter tiếp tục.
+        Bitmap bitmap;
+        try
+        {
+            bitmap = _prepareSurface(asset, appearance.Fit, appearance.Opacity,
+                appearance.Fade, contentWidth, contentHeight);
+        }
+        catch (Exception ex) when (ex is ArgumentException or ExternalException or OutOfMemoryException)
+        {
+            FailPreparation(key, generation);
+            return null;
+        }
+        catch
+        {
+            AbandonPreparation(generation);
+            throw;
+        }
+
+        return PublishPreparation(key, generation, bitmap);
+    }
+
+    private int BeginIntentLocked(SurfaceKey key)
+    {
+        if (_intentKey == key) return _requestGeneration;
+        _intentKey = key;
+        _requestGeneration++;
+        _readyKey = null;
+        _failedKey = null;
+        CoreWallpaperSurfaceEntry? previous = _surface;
+        _surface = null;
+        previous?.Retire();
+        Monitor.PulseAll(_sync);
+        return _requestGeneration;
+    }
+
+    private CoreWallpaperSurfaceLease? PublishPreparation(
+        SurfaceKey key, int generation, Bitmap bitmap)
+    {
+        lock (_sync)
+        {
+            if (_disposed || generation != _requestGeneration)
             {
-                // Decode/PNG failures have already been logged by core.start validation. A failed
-                // preparation falls back to the base pill and does not retry every frame.
-                // Lỗi decode/PNG đã được validation core.start log. Preparation lỗi fallback base pill
-                // và không retry mỗi frame.
-                _failedKey = key;
+                bitmap.Dispose();
+                if (_inflight?.Generation == generation) _inflight = null;
+                Monitor.PulseAll(_sync);
                 return null;
             }
 
@@ -285,8 +354,41 @@ internal sealed class CoreWallpaperCache : IDisposable
             _surface = replacement;
             _readyKey = key;
             _failedKey = null;
+            if (_inflight?.Generation == generation) _inflight = null;
+            var result = new CoreWallpaperSurfaceLease(replacement);
             previous?.Retire();
-            return new CoreWallpaperSurfaceLease(replacement);
+            Monitor.PulseAll(_sync);
+            return result;
+        }
+    }
+
+    private void FailPreparation(SurfaceKey key, int generation)
+    {
+        lock (_sync)
+        {
+            if (_inflight?.Generation == generation) _inflight = null;
+            if (generation == _requestGeneration)
+            {
+                // Failure is a base-only ready state for this intent. The old key was retired when
+                // the intent changed and can never be revived by a later failed completion.
+                // Failure là trạng thái base-only ready của intent này. Key cũ đã bị retire khi intent
+                // đổi và completion lỗi không thể khôi phục nó.
+                _failedKey = key;
+                _readyKey = null;
+                CoreWallpaperSurfaceEntry? previous = _surface;
+                _surface = null;
+                previous?.Retire();
+            }
+            Monitor.PulseAll(_sync);
+        }
+    }
+
+    private void AbandonPreparation(int generation)
+    {
+        lock (_sync)
+        {
+            if (_inflight?.Generation == generation) _inflight = null;
+            Monitor.PulseAll(_sync);
         }
     }
 
@@ -294,11 +396,14 @@ internal sealed class CoreWallpaperCache : IDisposable
     {
         lock (_sync)
         {
+            _intentKey = null;
+            _requestGeneration++;
             _readyKey = null;
             _failedKey = null;
             CoreWallpaperSurfaceEntry? previous = _surface;
             _surface = null;
             previous?.Retire();
+            Monitor.PulseAll(_sync);
         }
     }
 
@@ -313,7 +418,8 @@ internal sealed class CoreWallpaperCache : IDisposable
         }
     }
 
-    private CoreWallpaperSurfaceLease LeaseReadyLocked() => new(_surface!);
+    private CoreWallpaperSurfaceLease? LeaseReadyLocked() =>
+        _surface is null ? null : new CoreWallpaperSurfaceLease(_surface);
 
     private void OnSurfaceDisposed(CoreWallpaperSurfaceEntry entry)
     {
@@ -329,7 +435,7 @@ internal sealed class CoreWallpaperCache : IDisposable
         if (_disposed) throw new ObjectDisposedException(nameof(CoreWallpaperCache));
     }
 
-    private static Bitmap PrepareSurface(
+    internal static Bitmap PrepareSurface(
         CoreWallpaperAsset asset, string fit, int opacity, bool fade, int width, int height)
     {
         GCHandle pin = GCHandle.Alloc(asset.Pixels, GCHandleType.Pinned);
@@ -431,6 +537,8 @@ internal sealed class CoreWallpaperCache : IDisposable
                 : 1f;
         return Math.Clamp(factor, 0f, 1f);
     }
+
+    private sealed record InflightPreparation(SurfaceKey Key, int Generation);
 
     private readonly record struct SurfaceKey(
         int Revision,
