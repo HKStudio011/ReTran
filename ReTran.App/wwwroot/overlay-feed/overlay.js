@@ -274,7 +274,8 @@
     var innerWidth = Math.max(1, width - INSET_PX);
     var innerHeight = Math.max(1, height - 2 * INSET_PX);
     var hasText = !/^\s*$/.test(text);
-    var canDrawPill = hasText && innerWidth >= 2 && innerHeight >= 2;
+    // Native no-pill behavior is material-only; legacy always creates and fits its pill.
+    var canDrawPill = !material || (hasText && innerWidth >= 2 && innerHeight >= 2);
     if (canDrawPill) {
       var fontPx = fitFont(text, innerWidth, innerHeight, height);
       var pill = document.createElement("div");

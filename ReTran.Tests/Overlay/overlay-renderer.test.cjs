@@ -935,13 +935,74 @@ test("paragraph pill-grow uses the final grown pill for wallpaper mapping", () =
 });
 
 const noPillCases = [
-  { name: "empty text", box: { ...REFERENCE_BOX, text: "", translated: "" } },
-  { name: "whitespace text", box: { ...REFERENCE_BOX, text: " ", translated: "   " } },
+  {
+    name: "empty text",
+    box: { ...REFERENCE_BOX, text: "", translated: "" },
+    legacyText: "",
+    legacyFontSize: "31px",
+    legacyPadding: "3.7199999999999998px 10.85px",
+  },
+  {
+    name: "whitespace text",
+    box: { ...REFERENCE_BOX, text: " ", translated: "   " },
+    legacyText: "   ",
+    legacyFontSize: "31px",
+    legacyPadding: "3.7199999999999998px 10.85px",
+  },
   {
     name: "tiny inner rectangle",
     box: { ...REFERENCE_BOX, x: 0.1, y: 0.1, w: 0.005, h: 0.009, translated: "X" },
+    legacyText: "X",
+    legacyFontSize: "9px",
+    legacyPadding: "2px 4px",
   },
 ];
+
+function assertFixedLegacyPill(box, expected) {
+  const renderedPill = pill(box);
+  assert.equal(box.className, "box");
+  assert.equal(renderedPill.className, "pill");
+  assert.equal(boxText(box), expected.legacyText);
+  assert.deepEqual({ ...renderedPill.style }, {
+    cssText: "",
+    fontSize: expected.legacyFontSize,
+    padding: expected.legacyPadding,
+  });
+  assert.equal(renderedPill.children.length, 0, "legacy pill owns text directly, without layers");
+  assert.deepEqual(ticks(box).map((tick) => tick.className), [
+    "tick t1",
+    "tick t2",
+    "tick t3",
+    "tick t4",
+  ]);
+  assert.equal(descendantsWithClass(box, "wallpaper").length, 0);
+  assert.equal(descendantsWithClass(box, "pill-text").length, 0);
+}
+
+for (const appearanceSource of ["missing appearance", "valid Off without wallpaper"]) {
+  for (const edgeCase of noPillCases) {
+    test(`${appearanceSource} preserves fixed legacy pill behavior for ${edgeCase.name}`, () => {
+      const renderer = createRenderer(1000, 1000);
+      renderer.source.emit(appearanceSource === "missing appearance"
+        ? payload([edgeCase.box])
+        : appearancePayload([edgeCase.box], appearanceWithoutWallpaper()));
+
+      assertFixedLegacyPill(onlyBox(renderer), edgeCase);
+      assert.equal(renderer.images.length, 0);
+    });
+  }
+}
+
+for (const edgeCase of noPillCases) {
+  test(`failed Off wallpaper preserves fixed legacy pill behavior for ${edgeCase.name}`, () => {
+    const renderer = createRenderer(1000, 1000);
+    renderer.source.emit(appearancePayload([edgeCase.box], appearance()));
+    renderer.failImage(0);
+
+    assertFixedLegacyPill(onlyBox(renderer), edgeCase);
+    assert.equal(renderer.images.length, 1, "failed revision must remain a bounded fallback marker");
+  });
+}
 
 for (const noPillCase of noPillCases) {
   for (const glass of ["off", "transparent", "frosted"]) {
