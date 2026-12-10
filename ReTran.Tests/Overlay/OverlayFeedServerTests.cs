@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -11,8 +13,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 using ReTran_App.Core;
 using ReTran_App.Data;
 using ReTran_App.Services;
+using ReTran_App.Services.Appearance;
 using ReTran_App.Services.OverlayFeed;
 using ReTran_App.Services.OverlayWindow;
+using Color = System.Drawing.Color;
+using ImageFormat = System.Drawing.Imaging.ImageFormat;
 
 namespace ReTran.Tests;
 
@@ -270,6 +275,24 @@ public sealed class OverlayFeedServerTests
     private static OverlayFrame FrameWithBox(string text) => new(1920, 1080, DateTime.UtcNow,
         [new OverlayBox(0.5, 0.25, 0.2, 0.1, text, "dịch của " + text)]);
 
+    private static OverlayAppearanceSnapshot Appearance(int revision, bool hasWallpaper = true) =>
+        new("frosted", 60, "fill", 25, 8, true, revision, hasWallpaper);
+
+    private static JsonElement PayloadRoot(string payload)
+    {
+        using var doc = JsonDocument.Parse(payload);
+        return doc.RootElement.Clone();
+    }
+
+    private static JsonElement PayloadAppearance(string payload) =>
+        PayloadRoot(payload).GetProperty("appearance");
+
+    private static string[] PropertyNames(JsonElement element) =>
+        element.EnumerateObject().Select(property => property.Name).OrderBy(name => name, StringComparer.Ordinal).ToArray();
+
+    private static string WallpaperUrl(int port, int revision) =>
+        $"http://127.0.0.1:{port}/appearance/wallpaper?revision={revision}";
+
     [Fact]
     public async Task Start_ServesOverlayPage()
     {
@@ -440,6 +463,283 @@ public sealed class OverlayFeedServerTests
         Assert.True(CornerTicksOf(initial));
         Assert.Equal(0, BoxCount(cleared));
         Assert.True(CornerTicksOf(cleared));
+    }
+
+    [Fact]
+    public async Task Events_AppearancePayload_PreservesLegacyAndExposesOnlyPublicMetadata()
+    {
+        var state = new OverlayState();
+        await using var server = new OverlayFeedServer(state, FreePort());
+        await server.StartAsync(CancellationToken.None);
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        await using var events = await SseCollector.OpenAsync(http, server.Port);
+        await events.NextEventAsync("initial empty snapshot");
+
+        state.Publish(FrameWithBox("legacy"));
+        JsonElement legacy = PayloadRoot(await events.NextBoxEventAsync("legacy frame"));
+        Assert.False(legacy.TryGetProperty("appearance", out _));
+
+        state.Publish(FrameWithBox("no-wallpaper") with
+        {
+            Appearance = new OverlayAppearanceSnapshot("transparent", 42, "stretch", 55, 17, false, 4, false),
+        });
+        JsonElement noWallpaper = PayloadAppearance(await events.NextBoxEventAsync("appearance without wallpaper"));
+        Assert.Equal(["fade", "fit", "glass", "opacity", "revision", "strength"], PropertyNames(noWallpaper));
+        Assert.Equal("transparent", noWallpaper.GetProperty("glass").GetString());
+        Assert.Equal(42, noWallpaper.GetProperty("strength").GetInt32());
+        Assert.Equal("stretch", noWallpaper.GetProperty("fit").GetString());
+        Assert.Equal(55, noWallpaper.GetProperty("opacity").GetInt32());
+        Assert.False(noWallpaper.GetProperty("fade").GetBoolean());
+        Assert.Equal(4, noWallpaper.GetProperty("revision").GetInt32());
+
+        state.Publish(FrameWithBox("with-wallpaper") with
+        {
+            Appearance = new OverlayAppearanceSnapshot("frosted", 61, "fit", 26, 9, true, 5, true),
+        });
+        JsonElement wallpaper = PayloadAppearance(await events.NextBoxEventAsync("appearance with wallpaper"));
+        Assert.Equal(
+            ["fade", "fit", "glass", "opacity", "revision", "strength", "wallpaperUrl"],
+            PropertyNames(wallpaper));
+        Assert.Equal("frosted", wallpaper.GetProperty("glass").GetString());
+        Assert.Equal(61, wallpaper.GetProperty("strength").GetInt32());
+        Assert.Equal("fit", wallpaper.GetProperty("fit").GetString());
+        Assert.Equal(26, wallpaper.GetProperty("opacity").GetInt32());
+        Assert.True(wallpaper.GetProperty("fade").GetBoolean());
+        Assert.Equal(5, wallpaper.GetProperty("revision").GetInt32());
+        Assert.Equal("/appearance/wallpaper?revision=5", wallpaper.GetProperty("wallpaperUrl").GetString());
+
+        state.Publish(FrameWithBox("invalid-appearance") with
+        {
+            Appearance = new OverlayAppearanceSnapshot("invalid", -1, "invalid", 101, 99, false, -5, true),
+        });
+        JsonElement invalid = PayloadAppearance(await events.NextBoxEventAsync("invalid appearance falls back to Off"));
+        Assert.Equal(["fade", "fit", "glass", "opacity", "revision", "strength"], PropertyNames(invalid));
+        Assert.Equal("off", invalid.GetProperty("glass").GetString());
+        Assert.Equal(60, invalid.GetProperty("strength").GetInt32());
+        Assert.Equal("fill", invalid.GetProperty("fit").GetString());
+        Assert.Equal(25, invalid.GetProperty("opacity").GetInt32());
+        Assert.True(invalid.GetProperty("fade").GetBoolean());
+        Assert.Equal(0, invalid.GetProperty("revision").GetInt32());
+    }
+
+    [Fact]
+    public async Task Events_Clear_EmitsAppearanceFreeEmptyPayload_AndRejectsWallpaperRead()
+    {
+        await using var fx = new WallpaperFeedFixture(FreePort());
+        await fx.PrepareAsync(await fx.ImportPngAsync(Color.DarkRed), 6, complete: true);
+        fx.Publish(6);
+        await fx.Server.StartAsync(CancellationToken.None);
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        await using var events = await SseCollector.OpenAsync(http, fx.Server.Port);
+        await events.NextBoxEventAsync("wallpaper frame before clear");
+
+        using (var valid = await http.GetAsync(WallpaperUrl(fx.Server.Port, 6)))
+        {
+            Assert.Equal(HttpStatusCode.OK, valid.StatusCode);
+        }
+
+        fx.State.Clear();
+        JsonElement cleared = PayloadRoot(await events.NextEventAsync("empty clear payload"));
+        Assert.Equal(0, cleared.GetProperty("frameWidth").GetInt32());
+        Assert.Equal(0, cleared.GetProperty("frameHeight").GetInt32());
+        Assert.Equal(0, cleared.GetProperty("boxes").GetArrayLength());
+        Assert.False(cleared.TryGetProperty("appearance", out _));
+        using var afterClear = await http.GetAsync(WallpaperUrl(fx.Server.Port, 6));
+        Assert.Equal(HttpStatusCode.NotFound, afterClear.StatusCode);
+    }
+
+    [Fact]
+    public async Task Wallpaper_Endpoint_EnforcesLatestRevisionAndRejectsPathsQueriesAndNoWallpaper()
+    {
+        await using var fx = new WallpaperFeedFixture(FreePort());
+        SessionWallpaperCopy active = await fx.PrepareAsync(
+            await fx.ImportPngAsync(Color.ForestGreen), 7, complete: true);
+        byte[] expected = await File.ReadAllBytesAsync(active.Path);
+        fx.Publish(7);
+        await fx.Server.StartAsync(CancellationToken.None);
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+
+        using (var valid = await http.GetAsync(WallpaperUrl(fx.Server.Port, 7)))
+        {
+            Assert.Equal(HttpStatusCode.OK, valid.StatusCode);
+            Assert.Equal("image/png", valid.Content.Headers.ContentType?.MediaType);
+            Assert.Equal(expected.LongLength, valid.Content.Headers.ContentLength);
+            Assert.NotNull(valid.Headers.CacheControl);
+            string[] cacheDirectives = valid.Headers.CacheControl.ToString().Split(',', StringSplitOptions.TrimEntries);
+            Assert.Contains("private", cacheDirectives);
+            Assert.Contains("max-age=31536000", cacheDirectives);
+            Assert.Contains("immutable", cacheDirectives);
+            Assert.Equal(expected, await valid.Content.ReadAsByteArrayAsync());
+        }
+
+        string baseUrl = $"http://127.0.0.1:{fx.Server.Port}";
+        string[] rejected =
+        [
+            "/appearance/wallpaper?revision=8",
+            "/appearance/wallpaper",
+            "/appearance/wallpaper?revision=-1",
+            "/appearance/wallpaper?revision=abc",
+            "/appearance/wallpaper?revision=7%2F..%2F..%2Fsecret.png",
+            "/appearance/wallpaper?revision=7&revision=7",
+            "/appearance/wallpaper?revision=7&path=C%3A%5Csecret.png",
+            "/appearance/wallpaper?revision=7&assetId=00000000000000000000000000000000",
+            "/appearance/wallpaper?revision=7&blur=8",
+            "/appearance/wallpaper?revision=7&redirect=https%3A%2F%2Fexample.com%2Fsecret.png",
+            "/appearance/wallpaper/%2e%2e%2fsources%2fsecret.png?revision=7",
+        ];
+        foreach (string relative in rejected)
+        {
+            using var response = await http.GetAsync(baseUrl + relative);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            Assert.Null(response.Headers.Location);
+            Assert.Equal(0, response.Content.Headers.ContentLength);
+        }
+
+        fx.Publish(7, hasWallpaper: false);
+        using var noWallpaper = await http.GetAsync(WallpaperUrl(fx.Server.Port, 7));
+        Assert.Equal(HttpStatusCode.NotFound, noWallpaper.StatusCode);
+    }
+
+    [Fact]
+    public async Task Wallpaper_SourceReplacementAndRemoval_LateRequestsReturnExactSessionBytes()
+    {
+        await using var fx = new WallpaperFeedFixture(FreePort());
+        WallpaperAssetInfo original = await fx.ImportPngAsync(Color.DarkRed);
+        SessionWallpaperCopy active = await fx.PrepareAsync(original, 9, complete: true);
+        byte[] expected = await File.ReadAllBytesAsync(active.Path);
+        fx.Publish(9);
+        await fx.Server.StartAsync(CancellationToken.None);
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+
+        WallpaperAssetInfo replacement = await fx.ImportPngAsync(Color.DarkBlue);
+        await fx.Store.DeleteAsync(original.Id, CancellationToken.None);
+        await fx.Store.DeleteAsync(replacement.Id, CancellationToken.None);
+
+        for (var reload = 0; reload < 2; reload++)
+        {
+            using var response = await http.GetAsync(WallpaperUrl(fx.Server.Port, 9));
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(expected, await response.Content.ReadAsByteArrayAsync());
+        }
+    }
+
+    [Fact]
+    public async Task Wallpaper_CompletedResponse_ReleasesStreamForDeferredDelete()
+    {
+        await using var fx = new WallpaperFeedFixture(FreePort());
+        WallpaperAssetInfo asset = await fx.ImportPngAsync(Color.Goldenrod);
+        SessionWallpaperCopy first = await fx.PrepareAsync(asset, 11, complete: true);
+        fx.Publish(11);
+        await fx.Server.StartAsync(CancellationToken.None);
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        byte[] expected = await File.ReadAllBytesAsync(first.Path);
+
+        using (var response = await http.GetAsync(WallpaperUrl(fx.Server.Port, 11)))
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(expected, await response.Content.ReadAsByteArrayAsync());
+        }
+
+        SessionWallpaperCopy second = await fx.PrepareAsync(asset, 12);
+        second.CompleteStart();
+        second.Dispose();
+        SessionWallpaperCopy third = await fx.PrepareAsync(asset, 13);
+        third.CompleteStart();
+        fx.Publish(13);
+
+        await Assert.ThrowsAsync<FileNotFoundException>(() =>
+            fx.Store.OpenSessionReadAsync(11, CancellationToken.None));
+        using (var rejected = await http.GetAsync(WallpaperUrl(fx.Server.Port, 11)))
+        {
+            Assert.Equal(HttpStatusCode.NotFound, rejected.StatusCode);
+        }
+        Assert.True(File.Exists(first.Path));
+        first.Dispose();
+        await WaitForFileDeletionAsync(first.Path, TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task Wallpaper_InvalidOrOversizedSessionCopy_Returns404InsteadOfServingBytes()
+    {
+        await using var fx = new WallpaperFeedFixture(FreePort());
+        SessionWallpaperCopy active = await fx.PrepareAsync(
+            await fx.ImportPngAsync(Color.MediumPurple), 21, complete: true);
+        byte[] validBytes = await File.ReadAllBytesAsync(active.Path);
+        fx.Publish(21);
+        await fx.Server.StartAsync(CancellationToken.None);
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+
+        using (var valid = await http.GetAsync(WallpaperUrl(fx.Server.Port, 21)))
+        {
+            Assert.Equal(HttpStatusCode.OK, valid.StatusCode);
+            Assert.Equal(validBytes, await valid.Content.ReadAsByteArrayAsync());
+        }
+
+        await File.WriteAllBytesAsync(active.Path, "not a PNG"u8.ToArray());
+        using (var invalid = await http.GetAsync(WallpaperUrl(fx.Server.Port, 21)))
+        {
+            Assert.Equal(HttpStatusCode.NotFound, invalid.StatusCode);
+            Assert.Equal(0, invalid.Content.Headers.ContentLength);
+        }
+
+        await File.WriteAllBytesAsync(active.Path, validBytes);
+        await using (var oversized = new FileStream(
+            active.Path, FileMode.Open, FileAccess.Write, FileShare.Read | FileShare.Delete))
+        {
+            oversized.SetLength(64L * 1024 * 1024 + 1);
+        }
+        using var tooLarge = await http.GetAsync(WallpaperUrl(fx.Server.Port, 21));
+        Assert.Equal(HttpStatusCode.NotFound, tooLarge.StatusCode);
+        Assert.Equal(0, tooLarge.Content.Headers.ContentLength);
+    }
+
+    [Fact]
+    public async Task Wallpaper_StalledResponse_ReleasesRetiredCopyWithoutBlockingPublisherOrCleanup()
+    {
+        await using var fx = new WallpaperFeedFixture(FreePort());
+        WallpaperAssetInfo asset = await fx.ImportNoisePngAsync(1800);
+        SessionWallpaperCopy first = await fx.PrepareAsync(asset, 31, complete: true);
+        SessionWallpaperCopy second = await fx.PrepareAsync(asset, 32);
+        SessionWallpaperCopy third = await fx.PrepareAsync(asset, 33);
+        fx.Publish(31);
+        await fx.Server.StartAsync(CancellationToken.None);
+
+        using var stalled = new TcpClient();
+        stalled.Client.ReceiveBufferSize = 8190;
+        await stalled.ConnectAsync(IPAddress.Loopback, fx.Server.Port);
+        NetworkStream stalledStream = stalled.GetStream();
+        byte[] request = Encoding.ASCII.GetBytes(
+            $"GET /appearance/wallpaper?revision=31 HTTP/1.1\r\nHost: 127.0.0.1:{fx.Server.Port}\r\n\r\n");
+        await stalledStream.WriteAsync(request);
+        string headers = await ReadHttpHeadersAsync(stalledStream);
+        Assert.StartsWith("HTTP/1.1 200", headers, StringComparison.Ordinal);
+        Assert.Contains("Content-Type: image/png", headers, StringComparison.OrdinalIgnoreCase);
+
+        var publish = Stopwatch.StartNew();
+        fx.Publish(31);
+        publish.Stop();
+        Assert.True(publish.ElapsedMilliseconds < 1000,
+            $"Publishing blocked behind a wallpaper response for {publish.ElapsedMilliseconds} ms.");
+
+        second.CompleteStart();
+        second.Dispose();
+        third.CompleteStart();
+        fx.Publish(33);
+
+        await Assert.ThrowsAsync<FileNotFoundException>(() =>
+            fx.Store.OpenSessionReadAsync(31, CancellationToken.None));
+        await using Stream previous = await fx.Store.OpenSessionReadAsync(32, CancellationToken.None);
+        await using Stream current = await fx.Store.OpenSessionReadAsync(33, CancellationToken.None);
+        Assert.True(previous.CanRead);
+        Assert.True(current.CanRead);
+        Assert.True(File.Exists(second.Path));
+        Assert.True(File.Exists(third.Path));
+        Assert.True(File.Exists(first.Path));
+
+        first.Dispose();
+        Assert.True(File.Exists(first.Path),
+            "The retired copy was deleted while its HTTP response stream still owned a lease.");
+        await WaitForFileDeletionAsync(first.Path, TimeSpan.FromSeconds(12));
     }
 
     [Fact]
@@ -1137,6 +1437,115 @@ public sealed class OverlayFeedServerTests
 
         /// <summary>Announces the current value as an edge, like the real gate. / Báo giá trị hiện tại như một edge, giống gate thật.</summary>
         public void RaiseEdge() => Changed?.Invoke();
+    }
+
+    private static async Task WaitForFileDeletionAsync(string path, TimeSpan timeout)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (File.Exists(path))
+        {
+            if (elapsed.Elapsed >= timeout)
+            {
+                Assert.Fail($"The session copy was not deleted within {timeout.TotalSeconds:0}s: {path}");
+            }
+            await Task.Delay(50);
+        }
+    }
+
+    private static async Task<string> ReadHttpHeadersAsync(NetworkStream stream)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var bytes = new List<byte>();
+        var single = new byte[1];
+        while (bytes.Count <= 16 * 1024)
+        {
+            int read = await stream.ReadAsync(single.AsMemory(0, 1), timeout.Token);
+            if (read == 0) throw new IOException("The response closed before its HTTP headers completed.");
+            bytes.Add(single[0]);
+            int count = bytes.Count;
+            if (count >= 4 && bytes[count - 4] == '\r' && bytes[count - 3] == '\n'
+                && bytes[count - 2] == '\r' && bytes[count - 1] == '\n')
+            {
+                return Encoding.ASCII.GetString(bytes.ToArray());
+            }
+        }
+        throw new InvalidDataException("The wallpaper response headers exceeded the test's 16 KiB bound.");
+    }
+
+    private sealed class WallpaperFeedFixture : IAsyncDisposable
+    {
+        private readonly List<SessionWallpaperCopy> _copies = [];
+
+        public WallpaperFeedFixture(int port)
+        {
+            Root = Path.Combine(Path.GetTempPath(), $"retran-feed-wallpaper-{Guid.NewGuid():N}");
+            Store = new AppWallpaperStore(Root);
+            State = new OverlayState(Store);
+            Server = new OverlayFeedServer(State, port);
+        }
+
+        public string Root { get; }
+        public AppWallpaperStore Store { get; }
+        public OverlayState State { get; }
+        public OverlayFeedServer Server { get; }
+
+        public async Task<WallpaperAssetInfo> ImportPngAsync(Color color)
+        {
+            using var bitmap = new Bitmap(3, 2);
+            using (Graphics graphics = Graphics.FromImage(bitmap)) graphics.Clear(color);
+            using var input = new MemoryStream();
+            bitmap.Save(input, ImageFormat.Png);
+            input.Position = 0;
+            return await Store.ImportAsync(input, "wallpaper.png", CancellationToken.None);
+        }
+
+        public async Task<WallpaperAssetInfo> ImportNoisePngAsync(int size)
+        {
+            using var bitmap = new Bitmap(size, size, PixelFormat.Format24bppRgb);
+            BitmapData data = bitmap.LockBits(
+                new Rectangle(0, 0, size, size), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                byte[] pixels = new byte[checked(Math.Abs(data.Stride) * size)];
+                Random.Shared.NextBytes(pixels);
+                Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
+            }
+            finally
+            {
+                bitmap.UnlockBits(data);
+            }
+
+            using var input = new MemoryStream();
+            bitmap.Save(input, ImageFormat.Png);
+            Assert.True(input.Length <= 10 * 1024 * 1024,
+                $"The noise fixture must stay within the 10 MiB import limit, but was {input.Length} bytes.");
+            input.Position = 0;
+            return await Store.ImportAsync(input, "noise.png", CancellationToken.None);
+        }
+
+        public async Task<SessionWallpaperCopy> PrepareAsync(
+            WallpaperAssetInfo asset, int revision, bool complete = false)
+        {
+            SessionWallpaperCopy copy = await Store.PrepareSessionCopyAsync(
+                asset.Id, 0, revision, CancellationToken.None);
+            _copies.Add(copy);
+            if (complete) copy.CompleteStart();
+            return copy;
+        }
+
+        public void Publish(int revision, bool hasWallpaper = true) =>
+            State.Publish(FrameWithBox($"appearance-{revision}") with
+            {
+                Appearance = Appearance(revision, hasWallpaper),
+            });
+
+        public async ValueTask DisposeAsync()
+        {
+            await Server.DisposeAsync();
+            State.Clear();
+            foreach (SessionWallpaperCopy copy in _copies) copy.Dispose();
+            if (Directory.Exists(Root)) Directory.Delete(Root, recursive: true);
+        }
     }
 
     /// <summary>

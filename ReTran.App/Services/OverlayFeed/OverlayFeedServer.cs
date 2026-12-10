@@ -1,9 +1,11 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using ReTran_App.Core;
+using ReTran_App.Services.Appearance;
 
 namespace ReTran_App.Services.OverlayFeed;
 
@@ -98,6 +100,9 @@ public sealed class OverlayFeedServer : IAsyncDisposable, IOverlayFeed
     private const int MaxPortOffset = 10;
     private const int MaxPort = 65535;
     private static readonly TimeSpan DefaultHeartbeat = TimeSpan.FromSeconds(15);
+    private const long MaxWallpaperBytes = 64L * 1024 * 1024;
+    private const int WallpaperBufferSize = 81920;
+    private static readonly TimeSpan WallpaperWriteDeadline = TimeSpan.FromSeconds(5);
 
     // How long DisposeAsync waits for a client writer to stop before abandoning it.
     // DisposeAsync chờ writer của client dừng bao lâu trước khi bỏ nó.
@@ -422,7 +427,7 @@ public sealed class OverlayFeedServer : IAsyncDisposable, IOverlayFeed
         }
     }
 
-    private void HandleContext(HttpListenerContext context)
+    private async Task HandleContext(HttpListenerContext context)
     {
         try
         {
@@ -447,6 +452,10 @@ public sealed class OverlayFeedServer : IAsyncDisposable, IOverlayFeed
             else if (path == "/events")
             {
                 ServeEvents(context);
+            }
+            else if (path == "/appearance/wallpaper")
+            {
+                await ServeWallpaperAsync(context).ConfigureAwait(false);
             }
             else
             {
@@ -481,6 +490,96 @@ public sealed class OverlayFeedServer : IAsyncDisposable, IOverlayFeed
         response.Headers[HttpResponseHeader.CacheControl] = "no-store";
         response.ContentLength64 = bytes.Length;
         response.OutputStream.Write(bytes, 0, bytes.Length);
+        response.Close();
+    }
+
+    private async Task ServeWallpaperAsync(HttpListenerContext context)
+    {
+        CancellationToken serverToken = _cts?.Token ?? CancellationToken.None;
+        if (!TryReadWallpaperRevision(context.Request, out int revision)
+            || _state.Latest?.Appearance is not { } appearance
+            || !IsValidAppearance(appearance)
+            || !appearance.HasWallpaper
+            || appearance.Revision != revision
+            || _state.WallpaperStore is not { } store)
+        {
+            CloseWithStatus(context.Response, 404);
+            return;
+        }
+
+        Stream wallpaper;
+        try
+        {
+            // Validation authorizes only the latest frame revision; the resolver supplies the immutable
+            // session copy and its open-stream lease. No path, asset ID or blur is accepted here.
+            // Validation chỉ cho revision của frame mới nhất; resolver cung cấp session copy bất biến và
+            // lease của stream đang mở. Không nhận path, asset ID hay blur tại đây.
+            wallpaper = await store.OpenSessionReadAsync(revision, serverToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException
+            or ArgumentException or UnauthorizedAccessException)
+        {
+            CloseWithStatus(context.Response, 404);
+            return;
+        }
+
+        await using Stream owned = wallpaper;
+        if (!owned.CanRead || !owned.CanSeek || owned.Length is < 1 or > MaxWallpaperBytes)
+        {
+            CloseWithStatus(context.Response, 404);
+            return;
+        }
+
+        var response = context.Response;
+        response.StatusCode = (int)HttpStatusCode.OK;
+        response.ContentType = "image/png";
+        response.ContentLength64 = owned.Length;
+        response.Headers[HttpResponseHeader.CacheControl] = "private, max-age=31536000, immutable";
+        try
+        {
+            await CopyWallpaperAsync(owned, response, serverToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Headers may already be on the wire, so a write failure can only abort, never become a
+            // synthetic 404/200 body. Disposing owned releases the resolver lease on every path.
+            // Header có thể đã được gửi, nên lỗi ghi chỉ có thể abort, không tạo body 404/200 giả.
+            // Dispose owned giải phóng lease của resolver trên mọi đường thoát.
+            try { response.Abort(); } catch { }
+        }
+    }
+
+    private static bool TryReadWallpaperRevision(HttpListenerRequest request, out int revision)
+    {
+        revision = 0;
+        var query = request.QueryString;
+        if (query.Count != 1
+            || !string.Equals(query.Keys[0], "revision", StringComparison.Ordinal)
+            || query.GetValues(0) is not { Length: 1 } values)
+        {
+            return false;
+        }
+        return int.TryParse(values[0], NumberStyles.None, CultureInfo.InvariantCulture, out revision);
+    }
+
+    private static async Task CopyWallpaperAsync(
+        Stream wallpaper, HttpListenerResponse response, CancellationToken serverToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
+        deadline.CancelAfter(WallpaperWriteDeadline);
+        Task copy = wallpaper.CopyToAsync(response.OutputStream, WallpaperBufferSize, deadline.Token);
+        Task timeout = Task.Delay(WallpaperWriteDeadline, deadline.Token);
+        if (await Task.WhenAny(copy, timeout).ConfigureAwait(false) != copy)
+        {
+            // A stalled OBS client must not pin a retired copy forever. Abort first, observe the late
+            // write, and let the caller dispose the leased input without joining the stuck operation.
+            // Client OBS kẹt không được giữ copy đã retire vô hạn. Abort trước, quan sát lệnh ghi muộn,
+            // rồi để caller dispose input mang lease mà không join thao tác đang kẹt.
+            _ = copy.ContinueWith(static task => { _ = task.Exception; }, TaskScheduler.Default);
+            response.Abort();
+            return;
+        }
+        await copy.ConfigureAwait(false);
         response.Close();
     }
 
@@ -723,8 +822,42 @@ public sealed class OverlayFeedServer : IAsyncDisposable, IOverlayFeed
             ["cornerTicks"] = frame?.CornerTicks ?? true,
             ["boxes"] = boxes,
         };
+
+        OverlayAppearanceSnapshot? appearance = NormalizeAppearance(frame?.Appearance);
+        if (appearance is not null)
+        {
+            var metadata = new JsonObject
+            {
+                ["revision"] = appearance.Revision,
+                ["glass"] = appearance.Glass,
+                ["strength"] = appearance.Strength,
+                ["fit"] = appearance.Fit,
+                ["opacity"] = appearance.Opacity,
+                ["fade"] = appearance.Fade,
+            };
+            if (appearance.HasWallpaper)
+            {
+                metadata["wallpaperUrl"] =
+                    $"/appearance/wallpaper?revision={appearance.Revision.ToString(CultureInfo.InvariantCulture)}";
+            }
+            payload["appearance"] = metadata;
+        }
         return "data: " + payload.ToJsonString() + "\n\n";
     }
+
+    private static OverlayAppearanceSnapshot? NormalizeAppearance(OverlayAppearanceSnapshot? appearance)
+    {
+        if (appearance is null) return null;
+        return IsValidAppearance(appearance) ? appearance : OverlayAppearanceSnapshot.Off;
+    }
+
+    private static bool IsValidAppearance(OverlayAppearanceSnapshot appearance) =>
+        appearance.Glass is "off" or "transparent" or "frosted"
+        && appearance.Strength is >= 0 and <= 100
+        && appearance.Fit is "fill" or "fit" or "stretch"
+        && appearance.Opacity is >= 0 and <= 100
+        && appearance.Blur is >= 0 and <= 24
+        && appearance.Revision >= 0;
 
     /// <summary>
     /// One connected <c>/events</c> subscriber: a bounded outbound queue drained by its own writer task.

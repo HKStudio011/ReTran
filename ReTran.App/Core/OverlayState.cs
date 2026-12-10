@@ -44,6 +44,10 @@ public sealed class OverlayState
     private OverlayFrame? _latest;
     private IDisposable? _sceneWallpaperLease;
 
+    // Internal resolver shared with the loopback feed; no source asset lookup crosses this boundary.
+    // Resolver nội bộ dùng chung với feed loopback; không lookup source asset nào đi qua boundary này.
+    internal AppWallpaperStore? WallpaperStore => _wallpaperStore;
+
     /// <summary>
     /// Creates an empty overlay state without a session-copy resolver.
     /// Tạo overlay state rỗng không có session-copy resolver.
