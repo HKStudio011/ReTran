@@ -27,6 +27,7 @@ public sealed class WallpaperRenderCache : IDisposable
     private const float FadeEndPercent = 88f;
 
     private readonly IWallpaperStore _store;
+    private readonly AppWallpaperStore? _sessionStore;
     private readonly ILogger<WallpaperRenderCache> _log;
     private readonly object _sync = new();
     private readonly SemaphoreSlim _loadGate = new(1, 1);
@@ -51,6 +52,7 @@ public sealed class WallpaperRenderCache : IDisposable
     public WallpaperRenderCache(IWallpaperStore store, ILogger<WallpaperRenderCache> log)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
+        _sessionStore = store as AppWallpaperStore;
         _log = log ?? throw new ArgumentNullException(nameof(log));
     }
 
@@ -79,7 +81,6 @@ public sealed class WallpaperRenderCache : IDisposable
         ArgumentNullException.ThrowIfNull(settings);
         if (contentWidth <= 0) throw new ArgumentOutOfRangeException(nameof(contentWidth));
         if (contentHeight <= 0) throw new ArgumentOutOfRangeException(nameof(contentHeight));
-
         AppSettings appearance = AppearanceRules.SanitizeAppearance(settings);
         if (!RequiresWallpaper(appearance))
         {
@@ -87,7 +88,77 @@ public sealed class WallpaperRenderCache : IDisposable
             return null;
         }
 
-        SurfaceKey key = KeyFor(appearance, contentWidth, contentHeight);
+        return await GetOrCreateCoreAsync(
+            KeyFor(appearance, contentWidth, contentHeight),
+            appearance.WallpaperFit,
+            appearance.WallpaperOpacity,
+            appearance.WallpaperFade,
+            token => _store.OpenReadAsync(
+                appearance.WallpaperAssetId!,
+                appearance.AppearanceGlass == "frosted" ? appearance.WallpaperBlur : 0,
+                token),
+            contentWidth,
+            contentHeight,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Gets or asynchronously prepares a content-sized surface from the immutable session copy matching the snapshot revision.
+    /// Lấy hoặc chuẩn bị bất đồng bộ surface content-sized từ session copy bất biến khớp revision của snapshot.
+    /// </summary>
+    /// <param name="appearance">Revision-validated session appearance without an asset ID or path. Appearance session đã validate revision, không chứa asset ID hay path.</param>
+    /// <param name="contentWidth">Capture content width in pixels. Chiều rộng content capture theo pixel.</param>
+    /// <param name="contentHeight">Capture content height in pixels. Chiều cao content capture theo pixel.</param>
+    /// <param name="cancellationToken">Token used to cancel preparation. Token dùng để hủy chuẩn bị.</param>
+    /// <returns>A render lease, or <see langword="null"/> for no wallpaper, a stale intent, or a handled missing/corrupt copy. Lease render, hoặc <see langword="null"/> khi không có wallpaper, intent đã cũ hoặc copy thiếu/hỏng đã được xử lý.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="appearance"/> is null. Ném khi <paramref name="appearance"/> là null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when a content dimension is not positive. Ném khi một kích thước content không dương.</exception>
+    /// <exception cref="ObjectDisposedException">Thrown when preparation is requested after disposal. Ném khi yêu cầu chuẩn bị sau Dispose.</exception>
+    public async Task<WallpaperRenderLease?> GetOrCreateAsync(
+        OverlayAppearanceSnapshot appearance,
+        int contentWidth,
+        int contentHeight,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(appearance);
+        if (contentWidth <= 0) throw new ArgumentOutOfRangeException(nameof(contentWidth));
+        if (contentHeight <= 0) throw new ArgumentOutOfRangeException(nameof(contentHeight));
+        appearance = OverlayAppearanceSnapshot.Sanitize(
+            appearance.Glass, appearance.Strength, appearance.Fit, appearance.Opacity,
+            appearance.Blur, appearance.Fade, appearance.Revision, appearance.HasWallpaper);
+        if (!appearance.HasWallpaper)
+        {
+            Clear();
+            return null;
+        }
+
+        AppWallpaperStore? sessionStore = _sessionStore;
+        return await GetOrCreateCoreAsync(
+            KeyFor(appearance, contentWidth, contentHeight),
+            appearance.Fit,
+            appearance.Opacity,
+            appearance.Fade,
+            sessionStore is null
+                ? _ => throw new InvalidDataException("The App-owned session wallpaper resolver is unavailable.")
+                : token => sessionStore.OpenSessionReadAsync(appearance.Revision, token),
+            contentWidth,
+            contentHeight,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<WallpaperRenderLease?> GetOrCreateCoreAsync(
+        SurfaceKey key,
+        string fit,
+        int opacity,
+        bool fade,
+        Func<CancellationToken, Task<Stream>> open,
+        int contentWidth,
+        int contentHeight,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(open);
+        if (contentWidth <= 0) throw new ArgumentOutOfRangeException(nameof(contentWidth));
+        if (contentHeight <= 0) throw new ArgumentOutOfRangeException(nameof(contentHeight));
         int generation;
         lock (_sync)
         {
@@ -126,11 +197,11 @@ public sealed class WallpaperRenderCache : IDisposable
             // Không chạy prepare của store, decode hoặc vẽ content-sized trên caller redraw.
             await Task.Yield();
             Bitmap nextBitmap;
-            await using (Stream input = await _store.OpenReadAsync(
-                appearance.WallpaperAssetId!, key.Blur, linked.Token).ConfigureAwait(false))
+            await using (Stream input = await open(linked.Token).ConfigureAwait(false))
             {
                 nextBitmap = await Task.Run(
-                    () => DecodeAndPrepare(input, appearance, contentWidth, contentHeight, linked.Token),
+                    () => DecodeAndPrepare(
+                        input, fit, opacity, fade, contentWidth, contentHeight, linked.Token),
                     linked.Token).ConfigureAwait(false);
             }
 
@@ -238,6 +309,30 @@ public sealed class WallpaperRenderCache : IDisposable
         }
     }
 
+    internal bool IsReady(OverlayAppearanceSnapshot appearance, int contentWidth, int contentHeight)
+    {
+        appearance = Sanitize(appearance);
+        if (!appearance.HasWallpaper) return true;
+        SurfaceKey key = KeyFor(appearance, contentWidth, contentHeight);
+        lock (_sync) return !_disposed && _readyKey == key;
+    }
+
+    internal WallpaperRenderLease? Acquire(
+        OverlayAppearanceSnapshot appearance, int contentWidth, int contentHeight)
+    {
+        appearance = Sanitize(appearance);
+        if (!appearance.HasWallpaper) return null;
+        SurfaceKey key = KeyFor(appearance, contentWidth, contentHeight);
+        lock (_sync)
+        {
+            if (_disposed) return null;
+            // Session and source snapshots share the same intent generation and lease ownership.
+            // Snapshot session và source dùng chung intent generation cùng ownership lease.
+            BeginIntentLocked(key);
+            return _readyKey == key ? LeaseCurrentLocked() : null;
+        }
+    }
+
     internal void Clear()
     {
         WallpaperSurfaceEntry? previous;
@@ -307,9 +402,23 @@ public sealed class WallpaperRenderCache : IDisposable
         settings.AppearanceGlass,
         settings.AppearanceGlass == "frosted" ? settings.WallpaperBlur : 0);
 
+    private static SurfaceKey KeyFor(OverlayAppearanceSnapshot appearance, int width, int height) => new(
+        appearance.Revision,
+        width,
+        height,
+        appearance.Glass,
+        appearance.Glass == "frosted" ? appearance.Blur : 0);
+
+    private static OverlayAppearanceSnapshot Sanitize(OverlayAppearanceSnapshot appearance) =>
+        OverlayAppearanceSnapshot.Sanitize(
+            appearance.Glass, appearance.Strength, appearance.Fit, appearance.Opacity,
+            appearance.Blur, appearance.Fade, appearance.Revision, appearance.HasWallpaper);
+
     private static Bitmap DecodeAndPrepare(
         Stream input,
-        AppSettings appearance,
+        string fit,
+        int opacity,
+        bool fade,
         int width,
         int height,
         CancellationToken cancellationToken)
@@ -323,7 +432,7 @@ public sealed class WallpaperRenderCache : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             // The caller-owned stream stays open until preparation returns, so no full-size clone is needed.
             // Stream do caller sở hữu vẫn mở tới khi preparation xong, nên không cần clone full-size.
-            return PrepareSurface(decoded, appearance, width, height, cancellationToken);
+            return PrepareSurface(decoded, fit, opacity, fade, width, height, cancellationToken);
         }
         catch (Exception ex) when (ex is ArgumentException or ExternalException)
         {
@@ -333,7 +442,9 @@ public sealed class WallpaperRenderCache : IDisposable
 
     private static Bitmap PrepareSurface(
         Image source,
-        AppSettings appearance,
+        string fit,
+        int opacity,
+        bool fade,
         int width,
         int height,
         CancellationToken cancellationToken)
@@ -342,7 +453,7 @@ public sealed class WallpaperRenderCache : IDisposable
         try
         {
             RectangleF destination = WallpaperDestination(
-                source.Width, source.Height, width, height, appearance.WallpaperFit);
+                source.Width, source.Height, width, height, fit);
             using (Graphics g = Graphics.FromImage(surface))
             {
                 g.CompositingMode = CompositingMode.SourceCopy;
@@ -362,7 +473,7 @@ public sealed class WallpaperRenderCache : IDisposable
                     new RectangleF(0f, 0f, source.Width, source.Height), GraphicsUnit.Pixel, attributes);
             }
             cancellationToken.ThrowIfCancellationRequested();
-            ApplyOpacityAndFade(surface, appearance.WallpaperOpacity, appearance.WallpaperFade);
+            ApplyOpacityAndFade(surface, opacity, fade);
             return surface;
         }
         catch

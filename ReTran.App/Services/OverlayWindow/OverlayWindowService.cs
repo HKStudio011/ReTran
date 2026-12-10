@@ -201,9 +201,8 @@ public sealed class OverlayWindowService : IDisposable, IOverlayToggle
             if (frame is null) return;
 
             (int X, int Y, int Width, int Height) anchor = _anchorRect.Value;
-            IReadOnlyList<DrawBox> boxes = OverlayLayout.Render(frame, anchor.Width, anchor.Height);
             _lastDrawUtc = now;
-            _host.Draw(boxes);
+            _host.Draw(frame, anchor.Width, anchor.Height);
         }
     }
 

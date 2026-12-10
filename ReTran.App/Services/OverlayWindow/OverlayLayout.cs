@@ -59,7 +59,7 @@ public static class OverlayLayout
     /// Fits the captured frame inside the viewport with its aspect preserved (letterbox/pillarbox).
     /// Khớp khung chụp vào viewport giữ nguyên tỉ lệ (thêm viền trên/dưới hoặc trái/phải).
     /// </summary>
-    private static (double X, double Y, double W, double H) ContentRect(
+    internal static (double X, double Y, double W, double H) ContentRect(
         OverlayFrame frame, double vw, double vh)
     {
         if (frame.FrameWidth <= 0 || frame.FrameHeight <= 0)

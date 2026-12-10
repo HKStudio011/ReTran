@@ -1,6 +1,10 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using ReTran_App.Core;
+using ReTran_App.Services.Appearance;
 using ReTran_App.Services.FloatingMenu;
 using SD = System.Drawing;
 
@@ -38,6 +42,16 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
     private volatile bool _disposed;
     private int _started;
 
+    // The host owns one session-surface cache; all bitmap leases are acquired and released on the
+    // worker around GDI use. Load intents use the cache key, never a second lifetime/generation model.
+    // Host sở hữu một cache surface session; mọi bitmap lease được acquire/release trên worker quanh
+    // thao tác GDI. Load intent dùng cache key, không tạo lifetime/generation model thứ hai.
+    private readonly WallpaperRenderCache? _wallpaperCache;
+    private readonly ILogger<Win32OverlayHost> _log;
+    private OverlayFrame? _latestFrame;
+    private (int Revision, int Width, int Height, string Glass, int Blur)? _wallpaperLoadKey;
+    private bool _wallpaperWasRequested;
+
     // Menu window state (worker thread only, except the volatile hwnd/created flags).
     // Trạng thái cửa sổ menu (chỉ worker thread, trừ flag hwnd/created kiểu volatile).
     private nint _menuHwnd;
@@ -66,6 +80,23 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
     // còn rủi ro thunk bị GC thu hồi).
     private static readonly ConcurrentDictionary<nint, Win32OverlayHost> MenuHostsByHwnd = new();
     private static readonly NativeMethods.WNDPROC MenuWndProcDispatcher = DispatchMenuWndProc;
+
+    /// <summary>
+    /// Creates the shared native overlay/menu host with an optional App-owned session wallpaper resolver.
+    /// Tạo host overlay/menu native dùng chung với resolver wallpaper session tùy chọn do App sở hữu.
+    /// </summary>
+    /// <param name="wallpaperStore">App-owned immutable session-copy store; <see langword="null"/> keeps base-only legacy hosts/tests. Store session copy bất biến do App sở hữu; <see langword="null"/> giữ host/test legacy chỉ vẽ nền.</param>
+    /// <param name="wallpaperLog">Logger for the owned wallpaper cache. Logger cho wallpaper cache thuộc sở hữu host.</param>
+    /// <param name="log">Logger for unexpected host preparation failures. Logger cho lỗi chuẩn bị ngoài dự kiến của host.</param>
+    public Win32OverlayHost(
+        AppWallpaperStore? wallpaperStore = null,
+        ILogger<WallpaperRenderCache>? wallpaperLog = null,
+        ILogger<Win32OverlayHost>? log = null)
+    {
+        _wallpaperCache = wallpaperStore is null ? null : new WallpaperRenderCache(
+            wallpaperStore, wallpaperLog ?? NullLogger<WallpaperRenderCache>.Instance);
+        _log = log ?? NullLogger<Win32OverlayHost>.Instance;
+    }
 
     /// <summary>
     /// Whether the native window has been created on the worker thread. Native window đã được tạo trên worker thread hay chưa.
@@ -271,6 +302,19 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
     public void Draw(IReadOnlyList<DrawBox> boxes) => Enqueue(() => DrawOnWorker(boxes));
 
     /// <summary>
+    /// Renders an immutable frame with its session appearance and capture-content spatial mapping.
+    /// Vẽ frame bất biến với appearance session và spatial mapping của content capture.
+    /// </summary>
+    /// <param name="frame">Immutable overlay frame to render. Frame overlay bất biến cần vẽ.</param>
+    /// <param name="viewportWidth">Viewport width in physical pixels. Chiều rộng viewport theo pixel vật lý.</param>
+    /// <param name="viewportHeight">Viewport height in physical pixels. Chiều cao viewport theo pixel vật lý.</param>
+    public void Draw(OverlayFrame frame, int viewportWidth, int viewportHeight)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        Enqueue(() => DrawOnWorker(frame, viewportWidth, viewportHeight));
+    }
+
+    /// <summary>
     /// Stops the message pump, destroys both native windows (box and menu) and joins the worker
     /// thread (timeout 5 s). Idempotent. Dừng message pump, hủy cả hai native window (box và menu)
     /// và join worker thread (timeout 5 giây). Idempotent.
@@ -296,6 +340,8 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
         });
         _wake.Set();
         _thread?.Join(TimeSpan.FromSeconds(5));
+        _latestFrame = null;
+        _wallpaperCache?.Dispose();
         _wake.Dispose();
     }
 
@@ -472,6 +518,13 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
 
     private void DrawOnWorker(IReadOnlyList<DrawBox> boxes)
     {
+        _latestFrame = null;
+        if (_wallpaperWasRequested)
+        {
+            _wallpaperCache?.Clear();
+            _wallpaperLoadKey = null;
+            _wallpaperWasRequested = false;
+        }
         if (_hwnd == 0) return;
         if (!NativeMethods.GetClientRect(_hwnd, out NativeMethods.RECT rect)) return;
 
@@ -493,6 +546,127 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
         }
     }
 
+    private void DrawOnWorker(OverlayFrame frame, int viewportWidth, int viewportHeight)
+    {
+        _latestFrame = frame;
+        if (_hwnd == 0) return;
+        if (!NativeMethods.GetClientRect(_hwnd, out NativeMethods.RECT rect)) return;
+
+        int width = rect.Right - rect.Left;
+        int height = rect.Bottom - rect.Top;
+        if (width <= 0 || height <= 0) return;
+        viewportWidth = width;
+        viewportHeight = height;
+
+        bool needsWallpaper = frame.Appearance is { HasWallpaper: true } && _wallpaperCache is not null;
+        (double _, double _, double contentW, double contentH) =
+            OverlayLayout.ContentRect(frame, viewportWidth, viewportHeight);
+        int surfaceWidth = Math.Max(1, (int)Math.Round(contentW));
+        int surfaceHeight = Math.Max(1, (int)Math.Round(contentH));
+        WallpaperRenderLease? wallpaper = null;
+        try
+        {
+            if (needsWallpaper)
+            {
+                wallpaper = _wallpaperCache!.Acquire(frame.Appearance!, surfaceWidth, surfaceHeight);
+                if (!_wallpaperCache.IsReady(frame.Appearance!, surfaceWidth, surfaceHeight))
+                    BeginWallpaperLoad(frame.Appearance!, surfaceWidth, surfaceHeight);
+            }
+            else if (_wallpaperWasRequested)
+            {
+                _wallpaperCache?.Clear();
+                _wallpaperLoadKey = null;
+            }
+            _wallpaperWasRequested = needsWallpaper;
+
+            using var bitmap = new SD.Bitmap(width, height, SD.Imaging.PixelFormat.Format32bppPArgb);
+            using (SD.Graphics g = SD.Graphics.FromImage(bitmap))
+            {
+                g.SmoothingMode = SD.Drawing2D.SmoothingMode.AntiAlias;
+                g.TextRenderingHint = SD.Text.TextRenderingHint.AntiAlias;
+                g.Clear(SD.Color.Transparent);
+                DrawFrame(g, frame, viewportWidth, viewportHeight, wallpaper?.Bitmap);
+            }
+            PushBitmap(bitmap, _hwnd, width, height);
+        }
+        finally
+        {
+            wallpaper?.Dispose();
+        }
+    }
+
+    private void BeginWallpaperLoad(
+        OverlayAppearanceSnapshot appearance, int contentWidth, int contentHeight)
+    {
+        if (_wallpaperCache is null) return;
+        var key = (appearance.Revision, contentWidth, contentHeight, appearance.Glass,
+            appearance.Glass == "frosted" ? appearance.Blur : 0);
+        if (_wallpaperLoadKey == key) return;
+        _wallpaperLoadKey = key;
+        _ = PrepareWallpaperAsync(appearance, contentWidth, contentHeight, key);
+    }
+
+    private async Task PrepareWallpaperAsync(
+        OverlayAppearanceSnapshot appearance,
+        int contentWidth,
+        int contentHeight,
+        (int Revision, int Width, int Height, string Glass, int Blur) key)
+    {
+        bool redraw = false;
+        try
+        {
+            WallpaperRenderLease? prepared = await _wallpaperCache!.GetOrCreateAsync(
+                appearance, contentWidth, contentHeight, CancellationToken.None).ConfigureAwait(false);
+            // Readiness is signalled on the worker; no background lease can block replacement.
+            // Readiness được báo trên worker; không có lease nền giữ bước replacement.
+            prepared?.Dispose();
+            redraw = true;
+        }
+        catch (ObjectDisposedException) when (_disposed)
+        {
+        }
+        catch (OperationCanceledException) when (_disposed)
+        {
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex,
+                "Native overlay wallpaper preparation failed for revision {Revision}.", appearance.Revision);
+        }
+        finally
+        {
+            Enqueue(() =>
+            {
+                if (_wallpaperLoadKey == key) _wallpaperLoadKey = null;
+                if (redraw && _latestFrame is not null) DrawOnWorker(_latestFrame, 0, 0);
+            });
+        }
+    }
+
+    /// <summary>
+    /// Lays out and draws one immutable frame using its appearance and the shared capture-content mapping.
+    /// Layout và vẽ một frame bất biến bằng appearance và mapping content capture dùng chung.
+    /// </summary>
+    /// <param name="g">Target graphics surface. Surface graphics đích.</param>
+    /// <param name="frame">Immutable overlay frame. Frame overlay bất biến.</param>
+    /// <param name="viewportWidth">Viewport width in pixels. Chiều rộng viewport theo pixel.</param>
+    /// <param name="viewportHeight">Viewport height in pixels. Chiều cao viewport theo pixel.</param>
+    /// <param name="wallpaper">Leased content-sized prepared wallpaper, or <see langword="null"/> for base-only rendering. Wallpaper content-sized đã chuẩn bị và được lease, hoặc <see langword="null"/> khi chỉ vẽ nền.</param>
+    internal static void DrawFrame(
+        SD.Graphics g,
+        OverlayFrame frame,
+        int viewportWidth,
+        int viewportHeight,
+        SD.Bitmap? wallpaper)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        IReadOnlyList<DrawBox> boxes = OverlayLayout.Render(frame, viewportWidth, viewportHeight);
+        (double x, double y, double width, double height) =
+            OverlayLayout.ContentRect(frame, viewportWidth, viewportHeight);
+        DrawBoxes(g, boxes, viewportWidth, viewportHeight, frame.Appearance,
+            new SD.RectangleF((float)x, (float)y, (float)width, (float)height), wallpaper);
+    }
+
     /// <summary>
     /// Draws the overlay boxes onto an existing graphics surface: optional teal corner ticks on each
     /// source box plus a dark rounded pill inside it holding the translation (font size = largest
@@ -509,15 +683,40 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
     /// <param name="viewportWidth">Viewport width in pixels. Chiều rộng viewport (pixel).</param>
     /// <param name="viewportHeight">Viewport height in pixels. Chiều cao viewport (pixel).</param>
     internal static void DrawBoxes(SD.Graphics g, IReadOnlyList<DrawBox> boxes,
-        int viewportWidth, int viewportHeight)
+        int viewportWidth, int viewportHeight) =>
+        DrawBoxes(g, boxes, viewportWidth, viewportHeight, null, default, null);
+
+    /// <summary>
+    /// Draws result pills with an optional immutable session material over the capture content rectangle.
+    /// Vẽ các result pill với material session bất biến tùy chọn trên hình chữ nhật content capture.
+    /// </summary>
+    /// <param name="g">Target premultiplied graphics surface. Surface graphics premultiplied đích.</param>
+    /// <param name="boxes">Boxes in viewport pixel coordinates. Các box theo tọa độ pixel viewport.</param>
+    /// <param name="viewportWidth">Viewport width in pixels. Chiều rộng viewport theo pixel.</param>
+    /// <param name="viewportHeight">Viewport height in pixels. Chiều cao viewport theo pixel.</param>
+    /// <param name="appearance">Immutable session appearance, or <see langword="null"/> for legacy Off. Appearance session bất biến, hoặc <see langword="null"/> cho Off cũ.</param>
+    /// <param name="contentRect">Capture content rectangle in viewport coordinates. Hình chữ nhật content capture theo tọa độ viewport.</param>
+    /// <param name="wallpaper">Leased content-sized prepared wallpaper, or <see langword="null"/> for base-only rendering. Wallpaper content-sized đã chuẩn bị và được lease, hoặc <see langword="null"/> khi chỉ vẽ nền.</param>
+    internal static void DrawBoxes(
+        SD.Graphics g,
+        IReadOnlyList<DrawBox> boxes,
+        int viewportWidth,
+        int viewportHeight,
+        OverlayAppearanceSnapshot? appearance,
+        SD.RectangleF contentRect,
+        SD.Bitmap? wallpaper)
     {
+        appearance = appearance is null ? null : OverlayAppearanceSnapshot.Sanitize(
+            appearance.Glass, appearance.Strength, appearance.Fit, appearance.Opacity,
+            appearance.Blur, appearance.Fade, appearance.Revision, appearance.HasWallpaper);
+        bool material = wallpaper is not null || appearance?.Glass is ("transparent" or "frosted");
         float ui = BoxAnnotationStyle.DecorationScale(viewportWidth);
         using var tickPen = new SD.Pen(BoxAnnotationStyle.TickColor, MathF.Max(1f, 1.6f * ui))
         {
             StartCap = SD.Drawing2D.LineCap.Square,
             EndCap = SD.Drawing2D.LineCap.Square,
         };
-        using var pillBrush = new SD.SolidBrush(BoxAnnotationStyle.PillFill);
+        using var pillBrush = new SD.SolidBrush(ResultPillFill(appearance, material));
         using var pillPen = new SD.Pen(BoxAnnotationStyle.PillBorder, MathF.Max(1f, ui));
         using var textBrush = new SD.SolidBrush(BoxAnnotationStyle.TextColor);
         using var format = BoxAnnotationStyle.CreateTextFormat();
@@ -528,7 +727,7 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
             var rect = new SD.RectangleF((float)box.X, (float)box.Y, (float)box.W, (float)box.H);
             if (rect.Width < 1f || rect.Height < 1f) continue;
 
-            if (box.CornerTicks)
+            if (!material && box.CornerTicks)
                 BoxAnnotationStyle.DrawTicks(g, tickPen, rect, MathF.Max(3f, 7f * ui));
 
             string text = box.Text;
@@ -565,14 +764,54 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
             float pillX = Math.Clamp(inner.X, 0f, MathF.Max(0f, viewportWidth - pillW));
             float pillY = Math.Clamp(inner.Y, 0f, MathF.Max(0f, viewportHeight - pillH));
 
-            BoxAnnotationStyle.BuildRoundedRect(pillPath, new SD.RectangleF(pillX, pillY, pillW, pillH), 3f * ui);
+            var pillRect = new SD.RectangleF(pillX, pillY, pillW, pillH);
+            BoxAnnotationStyle.BuildRoundedRect(pillPath, pillRect, 3f * ui);
             g.FillPath(pillBrush, pillPath);
+            DrawWallpaper(g, pillPath, wallpaper, contentRect);
             g.DrawPath(pillPen, pillPath);
+            if (material && box.CornerTicks)
+                BoxAnnotationStyle.DrawTicks(g, tickPen, rect, MathF.Max(3f, 7f * ui));
             g.DrawString(text, BoxAnnotationStyle.GetFont(fit.Size), textBrush,
                 new SD.RectangleF(pillX + padX, pillY + padY,
                     MathF.Max(1f, pillW - 2f * padX + 1f),
                     MathF.Max(1f, pillH - 2f * padY + 1f)),
                 format);
+        }
+    }
+
+    // Off keeps the legacy solid fill; Transparent/Frosted only reduce base alpha by strength.
+    // Off giữ nền solid legacy; Transparent/Frosted chỉ giảm alpha nền theo strength.
+    private static SD.Color ResultPillFill(OverlayAppearanceSnapshot? appearance, bool material)
+    {
+        if (!material || appearance?.Glass is not ("transparent" or "frosted"))
+            return BoxAnnotationStyle.PillFill;
+        float factor = 1f - appearance.Strength * 0.005f;
+        SD.Color baseFill = BoxAnnotationStyle.PillFill;
+        return SD.Color.FromArgb((byte)(baseFill.A * factor), baseFill.R, baseFill.G, baseFill.B);
+    }
+
+    // The cache has already decoded, blurred, fitted and faded the content-sized surface. Each final
+    // pill only clips that shared spatial layer; no per-pill bitmap, blur or independent origin exists.
+    // Cache đã decode, blur, fit và fade surface content-sized. Mỗi pill cuối chỉ clip layer không gian
+    // dùng chung; không có bitmap riêng, blur hay origin độc lập theo pill.
+    private static void DrawWallpaper(
+        SD.Graphics g,
+        SD.Drawing2D.GraphicsPath pillPath,
+        SD.Bitmap? wallpaper,
+        SD.RectangleF contentRect)
+    {
+        if (wallpaper is null) return;
+        SD.Drawing2D.GraphicsState state = g.Save();
+        try
+        {
+            g.SetClip(pillPath, SD.Drawing2D.CombineMode.Replace);
+            g.CompositingMode = SD.Drawing2D.CompositingMode.SourceOver;
+            g.DrawImage(wallpaper, contentRect,
+                new SD.RectangleF(0f, 0f, wallpaper.Width, wallpaper.Height), SD.GraphicsUnit.Pixel);
+        }
+        finally
+        {
+            g.Restore(state);
         }
     }
 

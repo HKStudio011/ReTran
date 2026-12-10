@@ -1,3 +1,5 @@
+using ReTran_App.Core;
+
 namespace ReTran_App.Services.OverlayWindow;
 
 /// <summary>
@@ -40,4 +42,14 @@ public interface IOverlayHost : IDisposable
     /// </summary>
     /// <param name="boxes">Boxes in viewport pixel coordinates. Các hộp theo tọa độ pixel viewport.</param>
     void Draw(IReadOnlyList<DrawBox> boxes);
+
+    /// <summary>
+    /// Draws an immutable frame with its appearance; legacy hosts receive the same laid-out boxes through <see cref="Draw(IReadOnlyList{DrawBox})"/>.
+    /// Vẽ frame bất biến với appearance; host legacy nhận cùng các box đã layout qua <see cref="Draw(IReadOnlyList{DrawBox})"/>.
+    /// </summary>
+    /// <param name="frame">Immutable frame to render. Frame bất biến cần vẽ.</param>
+    /// <param name="viewportWidth">Viewport width in physical pixels. Chiều rộng viewport theo pixel vật lý.</param>
+    /// <param name="viewportHeight">Viewport height in physical pixels. Chiều cao viewport theo pixel vật lý.</param>
+    void Draw(OverlayFrame frame, int viewportWidth, int viewportHeight) =>
+        Draw(OverlayLayout.Render(frame, viewportWidth, viewportHeight));
 }
