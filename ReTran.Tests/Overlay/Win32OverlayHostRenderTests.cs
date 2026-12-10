@@ -385,6 +385,47 @@ public class Win32OverlayHostRenderTests
         AssertNonzeroAlphaMaskEqual(legacy, material);
     }
 
+    [Theory]
+    [InlineData("off", "")]
+    [InlineData("off", "   ")]
+    [InlineData("transparent", "")]
+    [InlineData("transparent", "   ")]
+    [InlineData("frosted", "")]
+    [InlineData("frosted", "   ")]
+    public void MaterialCornerTicks_EmptyOrWhitespaceText_MatchesLegacyWithoutPill(
+        string glass, string text)
+    {
+        AssertNoPillTicksMatchLegacy(glass,
+            new DrawBox(20, 20, 104, 48, text, CornerTicks: true));
+    }
+
+    [Theory]
+    [InlineData("off")]
+    [InlineData("transparent")]
+    [InlineData("frosted")]
+    public void MaterialCornerTicks_TinyBox_MatchesLegacyWithoutPill(string glass)
+    {
+        // Width 5 and height 9 leave a 1×1 inner rect, so no pill can be produced.
+        AssertNoPillTicksMatchLegacy(glass,
+            new DrawBox(20, 20, 5, 9, "X", CornerTicks: true));
+    }
+
+    private static void AssertNoPillTicksMatchLegacy(string glass, DrawBox box)
+    {
+        OverlayAppearanceSnapshot appearance = Appearance(glass,
+            hasWallpaper: glass == "off");
+        using Bitmap? wallpaper = glass == "off"
+            ? SolidBitmap(200, 200, Color.FromArgb(255, 0, 255, 0))
+            : null;
+
+        using Bitmap legacy = RenderLegacyTransparent(200, 200, box);
+        using Bitmap material = RenderMaterial(appearance, wallpaper,
+            new RectangleF(0, 0, 200, 200), 200, 200, box);
+
+        Assert.True(CountTeal(legacy) > 0, "The legacy fixture must prove visible ticks without a pill.");
+        AssertBitmapsEqual(legacy, material);
+    }
+
     [Fact]
     public void MaterialCornerTicks_CanBeDisabledWithoutChangingOtherPixels()
     {

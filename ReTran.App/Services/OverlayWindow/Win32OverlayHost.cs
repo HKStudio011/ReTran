@@ -727,16 +727,22 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
             var rect = new SD.RectangleF((float)box.X, (float)box.Y, (float)box.W, (float)box.H);
             if (rect.Width < 1f || rect.Height < 1f) continue;
 
-            if (!material && box.CornerTicks)
-                BoxAnnotationStyle.DrawTicks(g, tickPen, rect, MathF.Max(3f, 7f * ui));
-
             string text = box.Text;
-            if (string.IsNullOrWhiteSpace(text)) continue;
+            bool hasText = !string.IsNullOrWhiteSpace(text);
 
             // Pill follows the mockup (4 px inset left/top/bottom, flush right).
             // Pill theo mockup (inset 4 px trái/trên/dưới, sát mép phải).
             SD.RectangleF inner = BoxAnnotationStyle.InnerRect(rect);
             float innerW = inner.Width, innerH = inner.Height;
+            bool canDrawPill = hasText && innerW >= 2f && innerH >= 2f;
+
+            // No-pill branches retain legacy decorations; normal material pills draw ticks once,
+            // after the border below. Các nhánh không có pill vẫn giữ decorations như legacy;
+            // pill material bình thường chỉ vẽ ticks một lần, sau border ở dưới.
+            if (box.CornerTicks && (!material || !canDrawPill))
+                BoxAnnotationStyle.DrawTicks(g, tickPen, rect, MathF.Max(3f, 7f * ui));
+
+            if (!hasText) continue;
             if (innerW < 2f || innerH < 2f) continue;
 
             BoxAnnotationStyle.TextFit fit = BoxAnnotationStyle.Fit(
