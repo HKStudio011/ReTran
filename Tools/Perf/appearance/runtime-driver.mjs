@@ -1,0 +1,777 @@
+import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+
+const execFileAsync = promisify(execFile);
+const evidence = 'C:\\Evidence';
+const settingsPath = 'C:\\Users\\WDAGUtilityAccount\\AppData\\Local\\ReTran\\settings.json';
+const appearanceRoot = 'C:\\Users\\WDAGUtilityAccount\\AppData\\Local\\ReTran\\appearance';
+const origin = 'http://127.0.0.1:17863';
+const request = JSON.parse(await fs.readFile(`${evidence}\\request.json`, 'utf8'));
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const json = value => JSON.stringify(value, null, 2);
+const writeJson = (name, value) => fs.writeFile(`${evidence}\\${name}`, json(value));
+const results = [];
+const activeObs = new Set();
+const activeSse = new Set();
+const activeCdp = new Set();
+function check(name, pass, details) {
+  const row = { name, pass: !!pass };
+  if (details !== undefined) row.details = details;
+  results.push(row);
+  console.log(`${row.pass ? 'PASS' : 'FAIL'} ${name}${details === undefined ? '' : ' ' + JSON.stringify(details)}`);
+  return row.pass;
+}
+async function waitFor(fn, description, timeout = 20000) {
+  const deadline = Date.now() + timeout;
+  let last;
+  while (Date.now() < deadline) {
+    try { const value = await fn(); if (value) return value; } catch (error) { last = String(error); }
+    await delay(100);
+  }
+  throw new Error(`Timeout ${description}; last=${JSON.stringify(last)}`);
+}
+const readJson = async file => JSON.parse((await fs.readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+const readSettings = () => readJson(settingsPath);
+async function writeSettings(value) { await fs.writeFile(settingsPath, json(value)); }
+function stats(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const pick = q => sorted.length ? sorted[Math.floor((sorted.length - 1) * q)] : 0;
+  return { count: sorted.length, averageMs: sorted.reduce((a, b) => a + b, 0) / (sorted.length || 1),
+    p50Ms: pick(.5), p95Ms: pick(.95), minMs: sorted[0] ?? 0, maxMs: sorted.at(-1) ?? 0 };
+}
+function sha(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase(); }
+
+class Cdp {
+  constructor(url) { this.ws = new WebSocket(url); this.next = 1; this.pending = new Map(); this.events = []; activeCdp.add(this); }
+  async open() {
+    await new Promise((resolve, reject) => {
+      this.ws.addEventListener('open', resolve, { once: true });
+      this.ws.addEventListener('error', reject, { once: true });
+    });
+    this.ws.addEventListener('message', event => {
+      const message = JSON.parse(event.data);
+      if (message.id) {
+        const pending = this.pending.get(message.id);
+        if (!pending) return;
+        this.pending.delete(message.id); clearTimeout(pending.timer);
+        if (message.error) pending.reject(new Error(`${pending.method}: ${JSON.stringify(message.error)}`));
+        else pending.resolve(message.result);
+      } else this.events.push(message);
+    });
+  }
+  send(method, params = {}, timeout = 60000) {
+    const id = this.next++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`CDP timeout ${method}`)); }, timeout);
+      this.pending.set(id, { resolve, reject, method, timer });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async eval(expression, timeout = 60000) {
+    const result = await this.send('Runtime.evaluate', {
+      expression, returnByValue: true, awaitPromise: true, userGesture: true,
+    }, timeout);
+    if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
+    return result.result?.value;
+  }
+  close() { try { this.ws.close(); } catch {} activeCdp.delete(this); }
+}
+async function appCdp() {
+  const targets = await (await fetch('http://127.0.0.1:9223/json/list')).json();
+  const target = targets.find(t => t.type === 'page' && t.url.startsWith('https://0.0.0.1')) || targets.find(t => t.type === 'page');
+  const cdp = new Cdp(target.webSocketDebuggerUrl);
+  await cdp.open();
+  await cdp.send('Runtime.enable'); await cdp.send('Page.enable'); await cdp.send('DOM.enable'); await cdp.send('Performance.enable');
+  return cdp;
+}
+async function rectFor(cdp, expression) {
+  const value = await cdp.eval(`(() => { const e=${expression}; if(!e)return null; e.scrollIntoView({block:'center',inline:'center'}); const r=e.getBoundingClientRect(); return {x:r.x,y:r.y,w:r.width,h:r.height,disabled:!!e.disabled}; })()`);
+  if (!value || value.w <= 0 || value.h <= 0 || value.disabled) throw new Error(`No enabled hit rect: ${expression}; ${JSON.stringify(value)}`);
+  return value;
+}
+async function click(cdp, expression) {
+  const r = await rectFor(cdp, expression);
+  const x = r.x + r.w / 2, y = r.y + r.h / 2;
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+  await delay(100);
+}
+async function skipSetupForFixture(cdp) {
+  const expression = `[...document.querySelectorAll('button')].find(e => ['Skip','Bỏ qua'].includes(e.innerText.trim()))`;
+  if (await cdp.eval(`!!(${expression})`)) {
+    await click(cdp, expression);
+    const confirm = `[...document.querySelectorAll('button')].find(e => ['Skip setup','Bỏ qua thiết lập'].includes(e.innerText.trim()))`;
+    await waitFor(() => cdp.eval(`!!(${confirm})`), 'fixture Setup skip confirmation');
+    await click(cdp, confirm);
+    await waitFor(() => cdp.eval(`!(${expression}) && !(${confirm})`), 'fixture Setup skip');
+  }
+}
+
+async function openAppearance(cdp) {
+  await skipSetupForFixture(cdp);
+  if (!await cdp.eval(`!!document.querySelector('.rt-settings-modal')`)) {
+    await waitFor(() => cdp.eval(`[...document.querySelectorAll('button')].some(e => ['Settings','Cài đặt'].includes(e.innerText.trim()))`), 'Settings trigger', 45000);
+    await click(cdp, `[...document.querySelectorAll('button')].find(e => ['Settings','Cài đặt'].includes(e.innerText.trim()))`);
+    await waitFor(() => cdp.eval(`!!document.querySelector('.rt-settings-modal')`), 'Settings modal');
+  }
+  if (!await cdp.eval(`document.querySelector('#settings-tab-appearance')?.getAttribute('aria-selected') === 'true'`))
+    await click(cdp, `document.querySelector('#settings-tab-appearance')`);
+  await waitFor(() => cdp.eval(`!!document.querySelector('#appearance-glass-off') && !document.querySelector('#appearance-glass-off').disabled`), 'Appearance ready');
+}
+async function closeAppearance(cdp) {
+  if (await cdp.eval(`!!document.querySelector('.rt-settings-modal')`)) {
+    await click(cdp, `document.querySelector('.rt-settings-modal-head button')`);
+    await waitFor(() => cdp.eval(`!document.querySelector('.rt-settings-modal')`), 'Settings close');
+  }
+}
+async function upload(cdp, file) {
+  const doc = await cdp.send('DOM.getDocument', { depth: 1 });
+  const node = await cdp.send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#appearance-wallpaper-input' });
+  await cdp.eval(`document.querySelector('#appearance-wallpaper-input').value=''`);
+  await cdp.send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [] });
+  await cdp.send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [file] });
+  await waitFor(async () => (await readSettings()).wallpaperAssetId, 'wallpaper import persisted', 45000);
+  await delay(400);
+}
+async function setRange(cdp, selector, value, property) {
+  await cdp.eval(`(() => { const e=document.querySelector(${JSON.stringify(selector)}); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(String(value))}); e.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+  await waitFor(async () => (await readSettings())[property] === value, `${property}=${value}`);
+  await delay(350);
+}
+async function ensureMode(cdp, mode, blur = 8) {
+  await openAppearance(cdp);
+  let settings = await readSettings();
+  if (mode === 'off-nowall' && settings.wallpaperAssetId) {
+    await click(cdp, `document.querySelector('#appearance-wallpaper-remove')`);
+    await waitFor(async () => !(await readSettings()).wallpaperAssetId, 'wallpaper removed');
+  } else if (mode !== 'off-nowall' && !settings.wallpaperAssetId) {
+    await upload(cdp, `${evidence}\\wallpaper-a.png`);
+  }
+  const glass = mode === 'transparent' ? 'transparent' : mode === 'frosted' ? 'frosted' : 'off';
+  if ((await readSettings()).appearanceGlass !== glass) {
+    await click(cdp, `document.querySelector('#appearance-glass-${glass}')`);
+    await waitFor(async () => (await readSettings()).appearanceGlass === glass, `glass ${glass}`);
+  }
+  if (mode !== 'off-nowall' && (await readSettings()).wallpaperBlur !== blur)
+    await setRange(cdp, '#appearance-wallpaper-blur', blur, 'wallpaperBlur');
+  await closeAppearance(cdp);
+}
+async function isRunning(cdp) {
+  return cdp.eval(`/Dừng|Stop/i.test(document.querySelector('.rt-btn-run')?.innerText || '')`);
+}
+async function startPipeline(cdp, { shape = 'wide', legacy = false, empty = false, fps = 10 } = {}) {
+  await writeJson('control.json', { shape, legacy, empty });
+  const settings = await readSettings();
+  if (settings.captureFps !== fps) { settings.captureFps = fps; await writeSettings(settings); }
+  await closeAppearance(cdp);
+  if (!await isRunning(cdp)) await click(cdp, `document.querySelector('.rt-btn-run')`);
+  await waitFor(() => isRunning(cdp), 'pipeline running', 45000);
+  await waitFor(() => cdp.eval(`!!document.querySelector('.rt-frame-img')`), 'annotated preview', 20000);
+  if (await cdp.eval(`document.querySelector('.rt-rail-sec button[role="switch"]')?.getAttribute('aria-checked') === 'false'`)) {
+    await click(cdp, `document.querySelector('.rt-rail-sec button[role="switch"]')`);
+    await waitFor(() => cdp.eval(`document.querySelector('.rt-rail-sec button[role="switch"]')?.getAttribute('aria-checked') === 'true'`), 'native overlay enabled');
+  }
+}
+async function stopPipeline(cdp) {
+  if (await isRunning(cdp)) await click(cdp, `document.querySelector('.rt-btn-run')`);
+  await waitFor(async () => !(await isRunning(cdp)), 'pipeline stopped', 30000);
+  await delay(300);
+}
+async function nativeCapture(label) {
+  const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass',
+    '-File', 'C:\\Task16\\native-overlay.ps1', '-Label', label], { timeout: 30000 });
+  return JSON.parse(stdout);
+}
+
+class Obs {
+  constructor() { this.ws = new WebSocket('ws://127.0.0.1:49320'); this.next = 1; this.pending = new Map(); this.lastTransport = null; }
+  async open() {
+    await new Promise((resolve, reject) => {
+      this.ws.addEventListener('open', resolve, { once: true });
+      this.ws.addEventListener('error', reject, { once: true });
+    });
+    this.ws.addEventListener('message', async event => {
+      const parseStarted = performance.now();
+      const message = JSON.parse(event.data);
+      this.lastTransport = { jsonParseMs: performance.now() - parseStarted, messageChars: event.data.length };
+      if (message.op === 0) this.ws.send(JSON.stringify({ op: 1, d: { rpcVersion: 1, eventSubscriptions: 0 } }));
+      if (message.op === 7) {
+        const pending = this.pending.get(message.d.requestId);
+        if (!pending) return;
+        this.pending.delete(message.d.requestId); clearTimeout(pending.timer);
+        if (message.d.requestStatus.result) pending.resolve(message.d.responseData || {});
+        else pending.reject(new Error(JSON.stringify(message.d.requestStatus)));
+      }
+    });
+    await delay(200);
+  }
+  request(requestType, requestData = {}, timeout = 30000) {
+    const requestId = String(this.next++);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(requestId); reject(new Error(`OBS timeout ${requestType}`)); }, timeout);
+      this.pending.set(requestId, { resolve, reject, timer });
+      this.ws.send(JSON.stringify({ op: 6, d: { requestType, requestId, requestData } }));
+    });
+  }
+  async ensureSource() {
+    const scenes = await this.request('GetSceneList');
+    if (!scenes.scenes.some(s => s.sceneName === 'Task16')) await this.request('CreateScene', { sceneName: 'Task16' });
+    await this.request('SetCurrentProgramScene', { sceneName: 'Task16' });
+    const inputs = await this.request('GetInputList', { inputKind: 'browser_source' });
+    if (!inputs.inputs.some(i => i.inputName === 'Appearance')) await this.createSource();
+  }
+  async createSource() {
+    await this.request('CreateInput', {
+      sceneName: 'Task16', inputName: 'Appearance', inputKind: 'browser_source',
+      inputSettings: { url: `${origin}/overlay`, width: 1920, height: 1080, fps: 10, fps_custom: true, reroute_audio: false },
+      sceneItemEnabled: true,
+    });
+  }
+  async reloadSource() {
+    await this.request('RemoveInput', { inputName: 'Appearance' });
+    await delay(400);
+    await this.createSource();
+  }
+  async screenshot(label, width = 1920, height = 1080, save = true) {
+    const started = performance.now();
+    const response = await this.request('GetSourceScreenshot', {
+      sourceName: 'Appearance', imageFormat: 'png', imageWidth: width, imageHeight: height,
+    }, 30000);
+    const elapsedMs = performance.now() - started;
+    const bytes = Buffer.from(response.imageData.split(',')[1], 'base64');
+    const file = save ? `${evidence}\\obs-${label}.png` : null;
+    if (file) await fs.writeFile(file, bytes);
+    return { file, elapsedMs, ...analyzePng(bytes) };
+  }
+  close() { try { this.ws.close(); } catch {} activeObs.delete(this); }
+}
+
+async function openObs() {
+  return waitFor(async () => {
+    const obs = new Obs();
+    try { await obs.open(); activeObs.add(obs); return obs; } catch { obs.close(); return null; }
+  }, 'OBS WebSocket', 60000);
+}
+
+class SseRecorder {
+  constructor() { this.frames = []; this.raw = ''; this.errors = []; }
+  async start() {
+    activeSse.add(this);
+    this.controller = new AbortController();
+    this.response = await fetch(`${origin}/events`, { signal: this.controller.signal });
+    if (!this.response.ok) throw new Error(`SSE HTTP ${this.response.status}`);
+    this.task = (async () => {
+      try {
+        const decoder = new TextDecoder();
+        const rawDecoder = new TextDecoder();
+        let buffer = '';
+        for await (const chunk of this.response.body) {
+          buffer += decoder.decode(chunk, { stream: true });
+          this.raw += rawDecoder.decode(chunk, { stream: true });
+          let split;
+          while ((split = buffer.indexOf('\n\n')) >= 0) {
+            const block = buffer.slice(0, split); buffer = buffer.slice(split + 2);
+            const data = block.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('\n');
+            if (data.startsWith('{')) {
+              try { this.frames.push(JSON.parse(data)); } catch (error) { this.errors.push(String(error)); }
+            }
+          }
+        }
+      } catch (error) { if (error.name !== 'AbortError') this.errors.push(String(error)); }
+    })();
+  }
+  latest(predicate = () => true) { return [...this.frames].reverse().find(predicate); }
+  async stop() { activeSse.delete(this); this.controller?.abort(); await this.task; }
+}
+
+function paeth(a, b, c) {
+  const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+function analyzePng(bytes) {
+  const idat = []; let width, height, channels, offset = 8;
+  while (offset < bytes.length) {
+    const length = bytes.readUInt32BE(offset), type = bytes.toString('ascii', offset + 4, offset + 8);
+    const data = bytes.subarray(offset + 8, offset + 8 + length);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0); height = data.readUInt32BE(4);
+      channels = data[9] === 6 ? 4 : data[9] === 2 ? 3 : 0;
+      if (!channels || data[8] !== 8 || data[12] !== 0) throw new Error('Unsupported PNG fixture');
+    } else if (type === 'IDAT') idat.push(data);
+    offset += 12 + length;
+  }
+  const inflated = zlib.inflateSync(Buffer.concat(idat)), stride = width * channels;
+  const pixels = Buffer.alloc(stride * height); let source = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = inflated[source++], row = y * stride, previous = row - stride;
+    for (let x = 0; x < stride; x++) {
+      const raw = inflated[source++], left = x >= channels ? pixels[row + x - channels] : 0;
+      const up = y > 0 ? pixels[previous + x] : 0, upperLeft = y > 0 && x >= channels ? pixels[previous + x - channels] : 0;
+      const predictor = filter === 1 ? left : filter === 2 ? up : filter === 3 ? Math.floor((left + up) / 2) : filter === 4 ? paeth(left, up, upperLeft) : 0;
+      if (filter < 0 || filter > 4) throw new Error(`PNG filter ${filter}`);
+      pixels[row + x] = (raw + predictor) & 255;
+    }
+  }
+  const pixel = (x, y) => {
+    const i = y * stride + x * channels;
+    return [pixels[i], pixels[i + 1], pixels[i + 2], channels === 4 ? pixels[i + 3] : 255];
+  };
+  let nonBlack = 0, colored = 0, samples = 0;
+  for (let y = 0; y < height; y += 16) for (let x = 0; x < width; x += 16) {
+    const [r, g, b, a] = pixel(x, y); samples++;
+    if (a && (r || g || b)) nonBlack++;
+    if (a > 100 && Math.max(r, g, b) - Math.min(r, g, b) > 35) colored++;
+  }
+  return { width, height, alpha00: pixel(0, 0)[3], nonBlackSamples: nonBlack, coloredSamples: colored, samples };
+}
+
+async function runProbe(cdp) {
+  const probe = await cdp.eval(`(() => ({href:location.href,bodyText:document.body?.innerText,buttons:[...document.querySelectorAll('button')].map(e=>({id:e.id,text:e.innerText,disabled:e.disabled})),settings:!!document.querySelector('.rt-settings-modal')}))()`);
+  await writeJson(`probe-${request.id}.json`, { probe });
+  const obs = await openObs();
+  const version = await obs.request('GetVersion');
+  await obs.ensureSource();
+  await writeJson(`obs-probe-${request.id}.json`, { version });
+  obs.close();
+}
+
+async function runUploadProbe(cdp) {
+  await openAppearance(cdp);
+  const doc = await cdp.send('DOM.getDocument', { depth: 1 });
+  const node = await cdp.send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#appearance-wallpaper-input' });
+  const inspect = async label => ({ label,
+    dom: await cdp.eval(`(() => { const e=document.querySelector('#appearance-wallpaper-input'); return {exists:!!e,disabled:e?.disabled,files:e?.files?.length,fileName:e?.files?.[0]?.name,bodyText:document.body?.innerText}; })()`),
+    settings: await readSettings(), events: cdp.events });
+  const states = [await inspect('before-clear')];
+  await cdp.eval(`document.querySelector('#appearance-wallpaper-input').value=''`);
+  await cdp.send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [] });
+  states.push(await inspect('after-clear'));
+  await cdp.send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [`${evidence}\\wallpaper-a.png`] });
+  states.push(await inspect('after-set'));
+  await delay(5000);
+  states.push(await inspect('after-5s'));
+  await writeJson(`upload-probe-${request.id}.json`, { states });
+}
+
+async function runCorrectness(cdp) {
+  console.log('STEP correctness: stop stale session and open OBS');
+  await stopPipeline(cdp);
+  const obs = await openObs(); await obs.ensureSource();
+  const version = await obs.request('GetVersion');
+  await ensureMode(cdp, 'off-nowall', 8);
+  await startPipeline(cdp, { legacy: true, fps: 10 });
+  const sse = new SseRecorder(); await sse.start();
+  console.log('STEP correctness: missing-Core-metadata session started; verify OBS proper');
+  await waitFor(() => sse.latest(frame => frame.boxes?.length === 60), '60-box fallback SSE frame');
+  const legacy = sse.latest(frame => frame.boxes?.length === 60);
+  check('missing Core metadata falls back to Off without wallpaper URL', legacy
+    && (!legacy.appearance || (legacy.appearance.glass === 'off' && legacy.appearance.wallpaperUrl === undefined)),
+    { hasAppearance: !!legacy?.appearance, appearance: legacy?.appearance, boxes: legacy?.boxes?.length });
+  check('legacy wallpaper endpoint rejects read', (await fetch(`${origin}/appearance/wallpaper?revision=0`)).status === 404);
+  const legacyObs = await obs.screenshot(`${request.id}-legacy-obs`);
+  check('actual OBS fallback source renders', legacyObs.nonBlackSamples > 0, legacyObs);
+  const legacyNative = await nativeCapture(`${request.id}-legacy-native`);
+  check('actual native legacy overlay renders', legacyNative.NonTransparentSamples > 0, legacyNative);
+  await stopPipeline(cdp);
+  const emptyObs = await obs.screenshot(`${request.id}-empty-obs`);
+  check('actual OBS empty payload clears scene', emptyObs.nonBlackSamples === 0, emptyObs);
+
+  console.log('STEP correctness: legacy checks complete; start frosted');
+  await ensureMode(cdp, 'frosted', 8);
+  await startPipeline(cdp, { fps: 10 });
+  await waitFor(() => sse.latest(frame => frame.appearance?.wallpaperUrl && frame.boxes?.length === 60), 'appearance SSE');
+  const active = sse.latest(frame => frame.boxes?.length === 60 && frame.appearance);
+  const revision = active.appearance.revision;
+  const sessionPath = `${appearanceRoot}\\sessions\\${revision}.png`;
+  const sessionBytes = await fs.readFile(sessionPath);
+  const served = await fetch(`${origin}${active.appearance.wallpaperUrl}`);
+  const servedBytes = Buffer.from(await served.arrayBuffer());
+  check('revisioned wallpaper URL serves exact immutable session bytes', served.status === 200 && sha(sessionBytes) === sha(servedBytes), {
+    revision, url: active.appearance.wallpaperUrl, bytes: servedBytes.length, sha256: sha(servedBytes),
+  });
+  const serialized = JSON.stringify(active);
+  check('SSE appearance whitelist excludes blur/path/asset/image bytes', !('blur' in active.appearance)
+    && !serialized.includes('wallpaperPath') && !serialized.includes('assetId') && !serialized.includes('data:image')
+    && active.appearance.wallpaperUrl === `/appearance/wallpaper?revision=${revision}`);
+  const native = await nativeCapture(`${request.id}-frosted-native`);
+  check('actual native frosted overlay renders pixels', native.NonTransparentSamples > 0, native);
+  const frostedObs = await obs.screenshot(`${request.id}-frosted-obs`);
+  check('actual OBS frosted wallpaper renders', frostedObs.coloredSamples > 0, frostedObs);
+
+  const originalRevision = revision;
+  await openAppearance(cdp); await upload(cdp, `${evidence}\\wallpaper-b.png`); await closeAppearance(cdp);
+  const replacedSettings = await readSettings();
+  await delay(500);
+  const afterReplace = sse.latest(frame => frame.boxes?.length === 60 && frame.appearance);
+  check('source replacement mid-session does not change effective revision', replacedSettings.appearanceRevision > originalRevision
+    && afterReplace.appearance.revision === originalRevision);
+  const lateReplace = await fetch(`${origin}/appearance/wallpaper?revision=${originalRevision}`);
+  check('late request after source replace returns original bytes', lateReplace.status === 200
+    && sha(Buffer.from(await lateReplace.arrayBuffer())) === sha(sessionBytes));
+  await obs.reloadSource();
+  await delay(1000);
+  const reloadedReplace = await obs.screenshot(`${request.id}-replace-reload-obs`);
+  check('actual OBS late reload after source replace still renders', reloadedReplace.coloredSamples > 0, reloadedReplace);
+
+  await openAppearance(cdp);
+  await click(cdp, `document.querySelector('#appearance-wallpaper-remove')`);
+  await waitFor(async () => !(await readSettings()).wallpaperAssetId, 'source removal persisted');
+  await closeAppearance(cdp);
+  await delay(500);
+  const afterRemove = sse.latest(frame => frame.boxes?.length === 60 && frame.appearance);
+  check('source removal mid-session keeps active revision', afterRemove.appearance.revision === originalRevision);
+  const lateRemove = await fetch(`${origin}/appearance/wallpaper?revision=${originalRevision}`);
+  check('late request after source remove returns original bytes', lateRemove.status === 200
+    && sha(Buffer.from(await lateRemove.arrayBuffer())) === sha(sessionBytes));
+  await obs.reloadSource();
+  const removeImmediate = await obs.screenshot(`${request.id}-remove-reload-immediate-obs`);
+  const reloadedRemove = removeImmediate.coloredSamples > 0 ? removeImmediate : await waitFor(async () => {
+    const candidate = await obs.screenshot(`${request.id}-remove-reload-obs`);
+    return candidate.coloredSamples > 0 ? candidate : null;
+  }, 'OBS late reload after source remove renders', 10000);
+  check('actual OBS late reload after source remove still renders', reloadedRemove.coloredSamples > 0,
+    { immediate: removeImmediate, settled: reloadedRemove });
+  await stopPipeline(cdp);
+  const clearedActiveObs = await obs.screenshot(`${request.id}-cleared-active-obs`);
+  check('OBS clears wallpaper and boxes on empty frame', clearedActiveObs.nonBlackSamples === 0, clearedActiveObs);
+
+  const nextSettings = await readSettings();
+  await startPipeline(cdp, { fps: 10 });
+  await waitFor(() => sse.latest(frame => frame.boxes?.length === 60
+    && frame.appearance?.revision === nextSettings.appearanceRevision), 'next Start effective frame');
+  const nextFrame = sse.latest(frame => frame.boxes?.length === 60 && frame.appearance);
+  check('next Start uses latest no-wallpaper revision', nextFrame.appearance.revision === nextSettings.appearanceRevision
+    && nextFrame.appearance.wallpaperUrl === undefined);
+  await stopPipeline(cdp);
+
+  await ensureMode(cdp, 'frosted', 8);
+  await startPipeline(cdp, { shape: 'square', fps: 10 });
+  await waitFor(() => sse.latest(frame => frame.boxes?.length === 60
+    && frame.frameWidth === 1080 && frame.frameHeight === 1080), 'square SSE frame');
+  const squareFrame = sse.latest(frame => frame.boxes?.length === 60 && frame.frameWidth === 1080 && frame.frameHeight === 1080);
+  check('square frame keeps same effective appearance and 60 boxes', !!squareFrame);
+  await obs.request('SetInputSettings', { inputName: 'Appearance', inputSettings: { width: 1080, height: 1080 } });
+  await delay(600);
+  const squareObs = await obs.screenshot(`${request.id}-square-obs`, 1080, 1080);
+  check('square frame renders in actual OBS', squareObs.coloredSamples > 0, squareObs);
+  await stopPipeline(cdp);
+
+  // Missing and corrupt source fixtures run stopped so the prepared variant must be rebuilt and fail before Start.
+  for (const kind of ['missing', 'corrupt']) {
+    await ensureMode(cdp, 'frosted', 8);
+    // Force a fresh revision so Start cannot reuse the retained immutable copy from the square session.
+    await openAppearance(cdp); await upload(cdp, `${evidence}\\wallpaper-a.png`); await closeAppearance(cdp);
+    const settings = await readSettings();
+    const id = settings.wallpaperAssetId;
+    const source = `${appearanceRoot}\\sources\\${id}.png`;
+    const prepared = `${appearanceRoot}\\prepared\\${id}.8.png`;
+    if (kind === 'missing') await fs.rm(source, { force: true }); else await fs.writeFile(source, Buffer.from([1, 2, 3, 4]));
+    await fs.rm(prepared, { force: true });
+    await startPipeline(cdp, { fps: 10 });
+    await delay(700);
+    const fallback = sse.latest(frame => frame.boxes?.length === 60 && frame.appearance);
+    const fallbackResponse = await fetch(`${origin}/appearance/wallpaper?revision=${fallback.appearance.revision}`);
+    check(`${kind} source falls back without wallpaper or endpoint read`, fallback.appearance.wallpaperUrl === undefined
+      && fallbackResponse.status === 404, { revision: fallback.appearance.revision,
+        wallpaperUrl: fallback.appearance.wallpaperUrl, endpointStatus: fallbackResponse.status });
+    await stopPipeline(cdp);
+    await openAppearance(cdp); await upload(cdp, `${evidence}\\wallpaper-a.png`); await closeAppearance(cdp);
+  }
+
+  await writeJson(`correctness-${request.id}.json`, { obsVersion: version,
+    sseFrameCount: sse.frames.length, sseErrors: sse.errors, checks: results });
+  await sse.stop(); obs.close();
+}
+
+async function measureObs(obs, label, frames = 100) {
+  const times = [], screenshots = [];
+  let deadlineMisses = 0;
+  const started = performance.now();
+  for (let index = 0; index < frames; index++) {
+    const expected = started + index * 100;
+    if (performance.now() - expected > 100) deadlineMisses++;
+    const shot = await obs.screenshot(`${label}-${String(index).padStart(3, '0')}`, 1920, 1080,
+      index === 0 || index === frames - 1);
+    times.push(shot.elapsedMs);
+    if (index === 0 || index === frames - 1) screenshots.push(shot);
+    const remaining = started + (index + 1) * 100 - performance.now();
+    if (remaining > 0) await delay(remaining);
+  }
+  return { targetFps: 10, frames, deadlineMisses, timingsMs: times, stats: stats(times), screenshots };
+}
+
+async function measureWebView(cdp, durationMs = 12000) {
+  await cdp.eval(`(() => { window.__appearanceRaf=[]; window.__appearanceLong=[]; window.__appearanceObserver=new PerformanceObserver(list=>{for(const e of list.getEntries())window.__appearanceLong.push(e.duration)}); try{window.__appearanceObserver.observe({entryTypes:['longtask']})}catch{}; let last; const end=performance.now()+${durationMs}; function tick(t){if(last!==undefined)window.__appearanceRaf.push(t-last);last=t;if(t<end)requestAnimationFrame(tick)}requestAnimationFrame(tick); })()`);
+  const before = await cdp.send('Performance.getMetrics');
+  await delay(durationMs + 500);
+  const after = await cdp.send('Performance.getMetrics');
+  const samples = await cdp.eval(`({raf:window.__appearanceRaf,long:window.__appearanceLong})`);
+  return { targetFps: 15, rafMs: samples.raf, rafStats: stats(samples.raf), longTasksMs: samples.long,
+    metricsBefore: before.metrics, metricsAfter: after.metrics };
+}
+
+async function runPerformance(cdp) {
+  await stopPipeline(cdp);
+  const blur = request.blur ?? 8;
+  const obs = await openObs(); await obs.ensureSource();
+  const cefProbe = await openObsCef();
+  if (!cefProbe.cef) throw new Error(`OBS CEF probe unavailable: ${cefProbe.error}`);
+  await installObsRenderProbe(cefProbe.cef);
+  const modes = [];
+  for (const mode of ['off-nowall', 'off-wall', 'transparent', 'frosted']) {
+    await ensureMode(cdp, mode, blur);
+    const coreBatches = [];
+    let streak = 0;
+    for (let batch = 1; batch <= 5 && streak < 3; batch++) {
+      const before = new Set(await fs.readdir(`${evidence}\\core`));
+      await startPipeline(cdp, { fps: 10 });
+      await delay(2900);
+      await stopPipeline(cdp);
+      const after = (await fs.readdir(`${evidence}\\core`)).filter(name => !before.has(name));
+      if (after.length !== 1) throw new Error(`Expected one core evidence file, got ${after}`);
+      const core = await readJson(`${evidence}\\core\\${after[0]}`);
+      const averageMs = core.measuredStats.averageMs;
+      const pass = averageMs <= 40;
+      streak = pass ? streak + 1 : 0;
+      coreBatches.push({ batch, file: after[0], pass, streak, averageMs, stats: core.measuredStats,
+        frames: core.allAnnotateMs.length, deadlineMisses: core.deadlineMisses, failure: core.failure });
+    }
+    check(`${mode} blur${blur}: three consecutive Core batches avg <=40ms`, streak >= 3, coreBatches);
+
+    const label = `${request.id}-${mode}-blur${blur}-10fps`;
+    const sampler = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+      'C:\\Task16\\sample-processes.ps1', '-Label', label, '-DurationMs', '13500'], { stdio: 'ignore' });
+    const samplerDone = new Promise(resolve => sampler.once('close', resolve));
+    await startPipeline(cdp, { fps: 10 });
+    await delay(500);
+    const obsRender = await measureObsCef(cefProbe.cef, 12000);
+    await samplerDone;
+    const obsPngTransport = await measureObsVariant(obs, 'png-full', 20);
+    await stopPipeline(cdp);
+    const processSample = await readJson(`${evidence}\\perf-sample-${label}.json`);
+    const obsRenderStats = obsRender.renderScriptLayoutStats;
+    const obsPerf = { render: obsRender, pngScreenshotTransport: obsPngTransport };
+    check(`${mode} blur${blur}: OBS Browser Source script+layout p95 <=100ms at 10fps`,
+      obsRenderStats.count >= 100 && obsRenderStats.p95Ms <= 100 && obsRender.renderProbeErrors.length === 0,
+      { renderer: obsRenderStats, script: obsRender.renderScriptStats, probeErrors: obsRender.renderProbeErrors,
+        pngScreenshotTransport: obsPngTransport.stats });
+
+    await startPipeline(cdp, { fps: 15 });
+    const webView = await measureWebView(cdp, 12000);
+    const native = await nativeCapture(`${label}-native`);
+    await stopPipeline(cdp);
+    check(`${mode} blur${blur}: WebView rAF p95 <=66.7ms at 15fps`, webView.rafStats.p95Ms <= 66.7, webView.rafStats);
+    modes.push({ mode, blur, coreBatches, obsPerf, processSample, webView, native });
+    await writeJson(`performance-${request.id}-${mode}-blur${blur}.json`, modes.at(-1));
+  }
+  const baseline = modes[0].processSample.Groups.find(g => g.Group === 'AppCore');
+  for (const mode of modes) {
+    const appCore = mode.processSample.Groups.find(g => g.Group === 'AppCore');
+    mode.appCoreDeltaLogicalCores = (appCore.CpuPercentOneCore - baseline.CpuPercentOneCore) / 100;
+    mode.appCoreRssDeltaBytes = appCore.RssEnd - baseline.RssEnd;
+    mode.appCorePrivateDeltaBytes = appCore.PrivateEnd - baseline.PrivateEnd;
+    mode.obsDecodedBytes = 1920 * 1080 * 4;
+    mode.obsGpuEstimateBytes = 2 * 1920 * 1080 * 4;
+    mode.obsDecodedPlusGpuEstimateBytes = mode.obsDecodedBytes + mode.obsGpuEstimateBytes;
+    check(`${mode.mode} blur${blur}: scripted App+Core delta <=0.5 logical core @10fps`,
+      mode.appCoreDeltaLogicalCores <= .5, mode.appCoreDeltaLogicalCores);
+    // Sequential process RSS is diagnostic only: GC/JIT noise exceeds the 64 MiB gate between runs.
+    // The actual memory gate uses the matched legacy warm baseline in AppearanceVerificationHarness.Renderer.
+    check(`${mode.mode} blur${blur}: OBS decoded+GPU estimate <=64 MiB`,
+      mode.obsDecodedPlusGpuEstimateBytes <= 64 * 1048576, mode.obsDecodedPlusGpuEstimateBytes);
+  }
+  await writeJson(`performance-${request.id}-summary.json`, { blur, modes, checks: results });
+  obs.close(); cefProbe.cef.close();
+}
+
+async function openObsCef() {
+  try {
+    const targets = await (await fetch('http://127.0.0.1:9224/json/list')).json();
+    const target = targets.find(t => t.type === 'page' && t.url === `${origin}/overlay`)
+      || targets.find(t => t.type === 'page' && t.url.includes('/overlay'));
+    if (!target) return { error: 'No OBS overlay target', targets };
+    const cef = new Cdp(target.webSocketDebuggerUrl);
+    await cef.open();
+    await cef.send('Runtime.enable'); await cef.send('Page.enable'); await cef.send('Performance.enable');
+    return { cef, targets };
+  } catch (error) {
+    return { error: String(error) };
+  }
+}
+
+function metricMap(metrics) {
+  return Object.fromEntries((metrics || []).map(metric => [metric.name, metric.value]));
+}
+
+async function installObsRenderProbe(cef) {
+  if (!cef) return;
+  await cef.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    if (window.__obsRenderProbeInstalled) return;
+    window.__obsRenderProbeInstalled = true;
+    const NativeEventSource = window.EventSource;
+    const onMessageDescriptor = Object.getOwnPropertyDescriptor(NativeEventSource.prototype, 'onmessage');
+    window.__obsRenderMeasurements = [];
+    window.__obsRenderProbeErrors = [];
+    if (!onMessageDescriptor?.set) {
+      window.__obsRenderProbeErrors.push('Native EventSource onmessage setter is unavailable');
+      return;
+    }
+    window.EventSource = new Proxy(NativeEventSource, {
+      construct(target, args) {
+        const source = Reflect.construct(target, args);
+        Object.defineProperty(source, 'onmessage', {
+          configurable: true,
+          get() { return onMessageDescriptor.get.call(this); },
+          set(handler) {
+            if (typeof handler !== 'function') {
+              onMessageDescriptor.set.call(this, handler);
+              return;
+            }
+            onMessageDescriptor.set.call(this, function(event) {
+              const started = performance.now();
+              try {
+                return handler.call(this, event);
+              } finally {
+                const scriptDone = performance.now();
+                let layoutDone = scriptDone;
+                try {
+                  void document.body.offsetHeight;
+                  layoutDone = performance.now();
+                } catch (error) {
+                  window.__obsRenderProbeErrors.push(String(error));
+                }
+                window.__obsRenderMeasurements.push({
+                  scriptMs: scriptDone - started,
+                  scriptLayoutMs: layoutDone - started,
+                });
+              }
+            });
+          },
+        });
+        return source;
+      },
+    });
+  })();` });
+  await cef.send('Page.reload', { ignoreCache: true });
+  await delay(500);
+}
+
+async function measureObsCef(cef, durationMs = 10000) {
+  if (!cef) return null;
+  await cef.eval(`(() => { window.__obsRaf=[]; window.__obsLong=[]; window.__obsRenderMeasurements=[]; window.__obsObserver=new PerformanceObserver(list=>{for(const e of list.getEntries())window.__obsLong.push(e.duration)}); try{window.__obsObserver.observe({entryTypes:['longtask']})}catch{}; let last; const end=performance.now()+${durationMs}; function tick(t){if(last!==undefined)window.__obsRaf.push(t-last);last=t;if(t<end)requestAnimationFrame(tick)}requestAnimationFrame(tick); })()`);
+  const before = metricMap((await cef.send('Performance.getMetrics')).metrics);
+  await delay(durationMs + 500);
+  const after = metricMap((await cef.send('Performance.getMetrics')).metrics);
+  const samples = await cef.eval(`({raf:window.__obsRaf,long:window.__obsLong,render:window.__obsRenderMeasurements||[],renderErrors:window.__obsRenderProbeErrors||[]})`);
+  const metricDelta = {};
+  for (const [name, value] of Object.entries(after)) {
+    if (typeof before[name] === 'number') metricDelta[name] = value - before[name];
+  }
+  return { targetFps: 10, durationMs, rafStats: stats(samples.raf), longTasksMs: samples.long,
+    renderScriptStats: stats(samples.render.map(sample => sample.scriptMs)),
+    renderScriptLayoutStats: stats(samples.render.map(sample => sample.scriptLayoutMs)),
+    renderProbeErrors: samples.renderErrors, metricsBefore: before, metricsAfter: after, metricDelta };
+}
+
+async function measureObsVariant(obs, kind, frames = 20) {
+  const times = [], jsonParseMs = [], messageChars = [], base64Chars = [], errors = [];
+  const started = performance.now();
+  for (let index = 0; index < frames; index++) {
+    const oneStarted = performance.now();
+    try {
+      let response;
+      if (kind === 'get-version') {
+        response = await obs.request('GetVersion');
+      } else if (kind === 'save-png-full') {
+        response = await obs.request('SaveSourceScreenshot', {
+          sourceName: 'Appearance', imageFormat: 'png', imageWidth: 1920, imageHeight: 1080,
+          imageFilePath: `${evidence}\\obs-latency-${request.id}-${kind}-${index}.png`,
+        });
+      } else {
+        const half = kind === 'png-half';
+        response = await obs.request('GetSourceScreenshot', {
+          sourceName: 'Appearance', imageFormat: kind === 'jpg-full' ? 'jpg' : 'png',
+          imageWidth: half ? 960 : 1920, imageHeight: half ? 540 : 1080,
+        });
+      }
+      times.push(performance.now() - oneStarted);
+      jsonParseMs.push(obs.lastTransport?.jsonParseMs ?? 0);
+      messageChars.push(obs.lastTransport?.messageChars ?? 0);
+      base64Chars.push(response.imageData?.length ?? 0);
+    } catch (error) {
+      errors.push({ index, error: String(error) });
+      break;
+    }
+    const remaining = started + (times.length + errors.length) * 100 - performance.now();
+    if (remaining > 0) await delay(remaining);
+  }
+  return { kind, framesRequested: frames, framesCompleted: times.length, errors,
+    stats: stats(times), jsonParseStats: stats(jsonParseMs), messageCharsStats: stats(messageChars),
+    base64CharsStats: stats(base64Chars), timingsMs: times, jsonParseMs, messageChars, base64Chars };
+}
+
+async function runObsLatency(cdp) {
+  await stopPipeline(cdp);
+  const obs = await openObs(); await obs.ensureSource();
+  const cefProbe = await openObsCef();
+  await installObsRenderProbe(cefProbe.cef);
+  const sse = new SseRecorder(); await sse.start();
+  const modes = [];
+  for (const mode of ['off-nowall', 'frosted']) {
+    await ensureMode(cdp, mode, 8);
+    await startPipeline(cdp, { fps: 10 });
+    await waitFor(() => sse.latest(frame => frame.boxes?.length === 60
+      && (mode === 'off-nowall' || frame.appearance?.wallpaperUrl)), `${mode} frame for OBS latency`);
+    await delay(500);
+    const cef = await measureObsCef(cefProbe.cef);
+    const variants = {};
+    for (const kind of ['get-version', 'png-full', 'png-half', 'jpg-full', 'save-png-full']) {
+      variants[kind] = await measureObsVariant(obs, kind);
+      await writeJson(`obs-latency-${request.id}.json`, { cefAvailable: !!cefProbe.cef,
+        cefError: cefProbe.error, cefTargets: cefProbe.targets, modes: [...modes, { mode, cef, variants }] });
+    }
+    modes.push({ mode, cef, variants });
+    await stopPipeline(cdp);
+  }
+  await writeJson(`obs-latency-${request.id}.json`, { cefAvailable: !!cefProbe.cef,
+    cefError: cefProbe.error, cefTargets: cefProbe.targets, modes });
+  await sse.stop(); obs.close(); cefProbe.cef?.close();
+}
+
+let cdp;
+let fatal;
+try {
+  if (request.action === 'diagnose') {
+    await execFileAsync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\Task16\\diagnose.ps1'], { timeout: 180000 });
+  } else if (request.action === 'shutdown') {
+    await execFileAsync('shutdown.exe', ['/s', '/f', '/t', '0']);
+  } else {
+    cdp = await appCdp();
+  }
+  if (request.action === 'diagnose') { /* evidence is written by diagnose.ps1 */ }
+  else if (request.action === 'shutdown') { /* disposable sandbox requested its own shutdown */ }
+  else if (request.action === 'probe') await runProbe(cdp);
+  else if (request.action === 'upload-probe') await runUploadProbe(cdp);
+  else if (request.action === 'correctness') await runCorrectness(cdp);
+  else if (request.action === 'perf') await runPerformance(cdp);
+  else if (request.action === 'obs-latency') await runObsLatency(cdp);
+  else throw new Error(`Unknown action ${request.action}`);
+} catch (error) {
+  fatal = String(error.stack || error);
+  console.error(fatal);
+} finally {
+  if (cdp) await stopPipeline(cdp).catch(() => {});
+  cdp?.close();
+  for (const obs of activeObs) obs.close();
+  for (const peer of activeCdp) peer.close();
+  for (const recorder of activeSse) await recorder.stop();
+  const ok = !fatal && results.every(row => row.pass);
+  await writeJson(`result-${request.id}.json`, { ok, action: request.action, id: request.id, fatal, checks: results });
+  if (fatal) process.exitCode = 1;
+}
