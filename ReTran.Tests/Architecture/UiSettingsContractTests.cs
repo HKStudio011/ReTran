@@ -28,6 +28,9 @@ using OcrModelInfo = ReTran_App.Core.OcrModelInfo;
 #pragma warning disable BL0006 // Test-only renderer lifecycle and display batch handling.
 public class UiSettingsContractTests
 {
+    private const string FakeCurrentVersion = "0.3.0.0";
+    private const string WhatsNewComponentName = "ReTran_App.Components.Shared.WhatsNewModal";
+
     private static readonly string[] SettingsPipelineMethods =
     [
         "ApplyOcrPairIfIdleAsync", "CancelLlmStartupAsync", "CheckLlmRuntimeAsync",
@@ -196,13 +199,16 @@ public class UiSettingsContractTests
         Assert.Equal(updateZ, CssZIndex(css, $"z-{updateZ}"));
         int llmZ = CssZIndex(css, "rt-llm-startup-backdrop");
         int settingsZ = CssZIndex(css, "rt-settings-modal");
+        int whatsNewZ = CssZIndex(css, "rt-whats-new-backdrop");
 
         Assert.Equal(45, settingsZ);
+        Assert.Equal(45, whatsNewZ);
         Assert.Equal(50, updateZ);
         Assert.Equal(60, setupZ);
         Assert.Equal(65, llmZ);
         Assert.True(settingsZ < updateZ && updateZ < setupZ && setupZ < llmZ,
             $"Unexpected production priority: Settings={settingsZ}, Update={updateZ}, Setup={setupZ}, LLM={llmZ}.");
+        Assert.Matches(@"@media\s*\(prefers-reduced-motion:\s*reduce\)", css);
     }
 
     [Fact]
@@ -244,6 +250,351 @@ public class UiSettingsContractTests
             SettingsModalContract.RenderFrames(layout),
             "ReTran_App.Components.Shared.SettingsModal");
         Assert.Equal("System", returned.Attributes.GetValueOrDefault("ActiveSection")?.ToString());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("0.2.0.0")]
+    [InlineData("0.1.0.0")]
+    public async Task WhatsNewAuto_FreshUpgradeAndSkippedVersions_ShowOnlyCurrentLocalContent(
+        string? lastSeen)
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.WhatsNew.LastSeenVersion = lastSeen;
+
+        MainLayout layout = await fx.RenderLayoutAsync();
+
+        SettingsComponentFrame modal = RequireWhatsNew(layout, open: true);
+        var content = Assert.IsType<WhatsNewContent>(modal.Attributes.GetValueOrDefault("Content"));
+        Assert.Equal(FakeCurrentVersion, content.Version);
+        Assert.Equal("whatsNew.settingsAppearance.title", content.TitleKey);
+        Assert.Equal(
+            new string[]
+            {
+                "whatsNew.settingsAppearance.sections",
+                "whatsNew.settingsAppearance.frosted",
+                "whatsNew.settingsAppearance.synchronizedResults",
+            },
+            content.Features.Select(feature => feature.TitleKey));
+        Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
+        Assert.Equal(0, fx.Updates.CheckCalls);
+    }
+
+    [Theory]
+    [InlineData(FakeCurrentVersion, FakeCurrentVersion)]
+    [InlineData(FakeCurrentVersion, "999.0.0.0")]
+    [InlineData("0.2.0.0", null)]
+    public async Task WhatsNewAuto_AlreadySeenDowngradeOrNoContent_NeverCreatesAnEmptyDialog(
+        string currentVersion,
+        string? lastSeen)
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.WhatsNew.CurrentVersion = currentVersion;
+        fx.WhatsNew.LastSeenVersion = lastSeen;
+
+        MainLayout layout = await fx.RenderLayoutAsync();
+
+        SettingsComponentFrame modal = RequireWhatsNew(layout, open: false);
+        Assert.Null(modal.Attributes.GetValueOrDefault("Content"));
+        Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
+        Assert.Equal(0, fx.Updates.CheckCalls);
+    }
+
+    [Theory]
+    [InlineData(SetupStep.Done, false, false, true)]
+    [InlineData(SetupStep.Checking, true, false, true)]
+    [InlineData(SetupStep.Checking, false, false, false)]
+    [InlineData(SetupStep.Done, false, true, false)]
+    [InlineData(SetupStep.Checking, true, true, false)]
+    public async Task WhatsNewAuto_SetupReadyRequiresCompleteOrSkippedAndNotRunning(
+        SetupStep step,
+        bool skipped,
+        bool running,
+        bool expectedOpen)
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.Setup.Step = step;
+        fx.Setup.SkippedForSession = skipped;
+        fx.Setup.IsRunning = running;
+
+        MainLayout layout = await fx.RenderLayoutAsync();
+
+        RequireWhatsNew(layout, expectedOpen);
+    }
+
+    [Fact]
+    public void WhatsNewAuto_WebViewReadyIsRequiredBeforeEligibility()
+    {
+        using var fx = new SettingsTestHarness();
+        var js = new JsInteropService();
+        js.Initialize(new FakeJsRuntime(fx.JsModule));
+        MainLayout layout = CreateLayout(fx, js);
+
+        SettingsModalContract.InvokePrivate(layout, "EvaluateWhatsNewVisibility");
+        RequireWhatsNew(layout, open: false);
+
+        js.NotifyWebViewReady();
+        SettingsModalContract.InvokePrivate(layout, "EvaluateWhatsNewVisibility");
+
+        RequireWhatsNew(layout, open: true);
+        Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhatsNewAuto_SetupCompletionOrSkip_ReevaluatesAndOpens(bool skipForSession)
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.Setup.Step = SetupStep.Checking;
+        MainLayout layout = await fx.RenderLayoutAsync();
+        RequireWhatsNew(layout, open: false);
+
+        if (skipForSession) fx.Setup.SkippedForSession = true;
+        else fx.Setup.Step = SetupStep.Done;
+        await fx.Renderer.Dispatcher.InvokeAsync(() => fx.Setup.RaiseChanged());
+
+        await WaitForWhatsNewAsync(fx, layout, open: true);
+        RequireWhatsNew(layout, open: true);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task WhatsNewAuto_UpdateBusyOrFinalizing_ReevaluatesWhenIdle(
+        bool updateInProgress,
+        bool finalizing)
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.Updates.UpdateInProgress = updateInProgress;
+        fx.Updates.IsFinalizing = finalizing;
+        MainLayout layout = await fx.RenderLayoutAsync();
+        RequireWhatsNew(layout, open: false);
+
+        fx.Updates.UpdateInProgress = false;
+        fx.Updates.IsFinalizing = false;
+        await fx.Renderer.Dispatcher.InvokeAsync(() => fx.Updates.RaiseChanged());
+
+        await WaitForWhatsNewAsync(fx, layout, open: true);
+        RequireWhatsNew(layout, open: true);
+    }
+
+    [Fact]
+    public async Task WhatsNewAuto_LlmStartupVisible_ReevaluatesWhenClosed()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.Pipeline.LlmStartup = new LlmStartupInfo(
+            0, "gate-fixture.gguf", "loading", null, null, null, false, null);
+        MainLayout layout = await fx.RenderLayoutAsync();
+        RequireWhatsNew(layout, open: false);
+
+        fx.Pipeline.LlmStartup = null;
+        await fx.Renderer.Dispatcher.InvokeAsync(() => fx.Pipeline.RaiseLlmStartupChanged());
+
+        await WaitForWhatsNewAsync(fx, layout, open: true);
+        RequireWhatsNew(layout, open: true);
+    }
+
+    [Fact]
+    public async Task WhatsNewAuto_SettingsAndProfiles_SuppressUntilTheShellIsClear()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.Navigation.SetCurrentLocation("http://localhost/?settings=system");
+        MainLayout layout = await fx.RenderLayoutAsync();
+        RequireWhatsNew(layout, open: false);
+        SettingsComponentFrame settings = RequireSettings(layout, open: true);
+
+        await SettingsModalContract.InvokeHandlerAsync(
+            settings.Attributes["Closed"], new MouseEventArgs());
+        await WaitForWhatsNewAsync(fx, layout, open: true);
+        RequireSettings(layout, open: false);
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokePrivate(layout, "OpenProfiles"));
+        await WaitForWhatsNewAsync(fx, layout, open: false);
+        Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokePrivate(layout, "CloseProfiles"));
+        await WaitForWhatsNewAsync(fx, layout, open: true);
+        Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
+    }
+
+    [Theory]
+    [InlineData("capture")]
+    [InlineData("update")]
+    public async Task WhatsNewAuto_TrayCaptureOrUpdate_ClosesWithoutSeenAndCanReturn(string gate)
+    {
+        await using var fx = new SettingsTestHarness();
+        MainLayout layout = await fx.RenderLayoutAsync();
+        RequireWhatsNew(layout, open: true);
+
+        await fx.Renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            if (gate == "capture")
+                await fx.Pipeline.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+            else
+            {
+                fx.Updates.UpdateInProgress = true;
+                fx.Updates.RaiseChanged();
+            }
+        });
+        await WaitForWhatsNewAsync(fx, layout, open: false);
+        Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
+        Assert.Null(fx.WhatsNew.LastSeenVersion);
+
+        await fx.Renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            if (gate == "capture")
+                await fx.Pipeline.StopAsync(CancellationToken.None);
+            else
+            {
+                fx.Updates.UpdateInProgress = false;
+                fx.Updates.RaiseChanged();
+            }
+        });
+        await WaitForWhatsNewAsync(fx, layout, open: true);
+        Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhatsNewAuto_LaterOrExplore_MarksSeenOnceAndDoesNotReopen(bool explore)
+    {
+        await using var fx = new SettingsTestHarness();
+        MainLayout layout = await fx.RenderLayoutAsync();
+        SettingsComponentFrame modal = RequireWhatsNew(layout, open: true);
+
+        await SettingsModalContract.InvokeHandlerAsync(
+            modal.Attributes[explore ? "AppearanceRequested" : "Dismissed"],
+            new MouseEventArgs());
+
+        await WaitForWhatsNewAsync(fx, layout, open: false);
+        Assert.Equal(1, fx.WhatsNew.MarkSeenCalls);
+        Assert.Equal(FakeCurrentVersion, fx.WhatsNew.LastSeenVersion);
+        SettingsComponentFrame settings = RequireSettings(layout, explore);
+        if (explore)
+            Assert.Equal(SettingsSection.Appearance, settings.Attributes.GetValueOrDefault("ActiveSection"));
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() => fx.Updates.RaiseStateChanged());
+        RequireWhatsNew(layout, open: false);
+        Assert.Equal(1, fx.WhatsNew.MarkSeenCalls);
+    }
+
+    [Fact]
+    public async Task WhatsNewAuto_MarkSeenFailure_ToastsClosesAndAllowsALaterRetry()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.WhatsNew.FailMarkSeen = true;
+        MainLayout layout = await fx.RenderLayoutAsync();
+        SettingsComponentFrame modal = RequireWhatsNew(layout, open: true);
+
+        await SettingsModalContract.InvokeHandlerAsync(
+            modal.Attributes["Dismissed"], new MouseEventArgs());
+
+        await WaitForWhatsNewAsync(fx, layout, open: false);
+        Assert.Null(fx.WhatsNew.LastSeenVersion);
+        Assert.Equal(1, fx.WhatsNew.MarkSeenCalls);
+        ToastItem error = Assert.Single(fx.Toasts, toast => toast.Severity == ToastSeverity.Error);
+        Assert.Equal(fx.Localization["whatsNew.markSeenFailed"], error.Message);
+        RequireSettings(layout, open: false);
+
+        fx.WhatsNew.FailMarkSeen = false;
+        await fx.Renderer.Dispatcher.InvokeAsync(() => fx.Updates.RaiseStateChanged());
+        await WaitForWhatsNewAsync(fx, layout, open: true);
+        modal = RequireWhatsNew(layout, open: true);
+        await SettingsModalContract.InvokeHandlerAsync(
+            modal.Attributes["Dismissed"], new MouseEventArgs());
+
+        await WaitForWhatsNewAsync(fx, layout, open: false);
+        Assert.Equal(2, fx.WhatsNew.MarkSeenCalls);
+        Assert.Equal(FakeCurrentVersion, fx.WhatsNew.LastSeenVersion);
+    }
+
+    [Fact]
+    public async Task WhatsNewManual_CaptureDoesNotBlockAndLaterReturnsToSystem()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.WhatsNew.LastSeenVersion = FakeCurrentVersion;
+        await fx.Pipeline.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+        MainLayout layout = await fx.RenderLayoutAsync();
+        RequireWhatsNew(layout, open: false);
+
+        await OpenSettingsSectionAsync(fx, layout, SettingsSection.System);
+        await ClickManualWhatsNewAsync(fx);
+
+        await WaitForWhatsNewAsync(fx, layout, open: true);
+        RequireSettings(layout, open: false);
+        Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
+        await fx.Renderer.Dispatcher.InvokeAsync(() => fx.Pipeline.RaiseStateChanged());
+        SettingsComponentFrame modal = RequireWhatsNew(layout, open: true);
+
+        await SettingsModalContract.InvokeHandlerAsync(
+            modal.Attributes["Dismissed"], new MouseEventArgs());
+
+        await WaitForWhatsNewAsync(fx, layout, open: false);
+        SettingsComponentFrame settings = RequireSettings(layout, open: true);
+        Assert.Equal(SettingsSection.System, settings.Attributes.GetValueOrDefault("ActiveSection"));
+        Assert.Equal(1, fx.WhatsNew.MarkSeenCalls);
+    }
+
+    [Fact]
+    public async Task WhatsNewManual_Explore_AlwaysOpensAppearance()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.WhatsNew.LastSeenVersion = FakeCurrentVersion;
+        MainLayout layout = await fx.RenderLayoutAsync();
+        await OpenSettingsSectionAsync(fx, layout, SettingsSection.System);
+        await ClickManualWhatsNewAsync(fx);
+        SettingsComponentFrame modal = RequireWhatsNew(layout, open: true);
+
+        await SettingsModalContract.InvokeHandlerAsync(
+            modal.Attributes["AppearanceRequested"], new MouseEventArgs());
+
+        await WaitForWhatsNewAsync(fx, layout, open: false);
+        SettingsComponentFrame settings = RequireSettings(layout, open: true);
+        Assert.Equal(SettingsSection.Appearance, settings.Attributes.GetValueOrDefault("ActiveSection"));
+        Assert.Equal(1, fx.WhatsNew.MarkSeenCalls);
+    }
+
+    [Theory]
+    [InlineData("setup")]
+    [InlineData("update")]
+    [InlineData("llm")]
+    public async Task WhatsNewManual_SetupUpdateAndLlmGates_PreventInteractiveStacking(string gate)
+    {
+        await using var fx = new SettingsTestHarness();
+        if (gate == "setup") fx.Setup.Step = SetupStep.Checking;
+        if (gate == "update") fx.Updates.UpdateInProgress = true;
+        if (gate == "llm")
+            fx.Pipeline.LlmStartup = new LlmStartupInfo(
+                0, "manual-gate.gguf", "loading", null, null, null, false, null);
+        MainLayout layout = await fx.RenderLayoutAsync();
+        await OpenSettingsSectionAsync(fx, layout, SettingsSection.System);
+
+        await ClickManualWhatsNewAsync(fx);
+
+        RequireWhatsNew(layout, open: false);
+        SettingsComponentFrame settings = RequireSettings(layout, open: true);
+        Assert.Equal(SettingsSection.System, settings.Attributes.GetValueOrDefault("ActiveSection"));
+        Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
+    }
+
+    [Fact]
+    public async Task WhatsNewManual_NoCurrentContent_KeepsSystemAndRendersNoEmptyDialog()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.WhatsNew.CurrentVersion = "0.2.0.0";
+        MainLayout layout = await fx.RenderLayoutAsync();
+        await OpenSettingsSectionAsync(fx, layout, SettingsSection.System);
+
+        await ClickManualWhatsNewAsync(fx);
+
+        SettingsComponentFrame modal = RequireWhatsNew(layout, open: false);
+        Assert.Null(modal.Attributes.GetValueOrDefault("Content"));
+        SettingsComponentFrame settings = RequireSettings(layout, open: true);
+        Assert.Equal(SettingsSection.System, settings.Attributes.GetValueOrDefault("ActiveSection"));
     }
 
     [Fact]
@@ -1119,14 +1470,71 @@ public class UiSettingsContractTests
         return int.Parse(match.Groups["value"].Value);
     }
 
-    private static MainLayout CreateLayout(SettingsTestHarness fx)
+    private static SettingsComponentFrame RequireWhatsNew(MainLayout layout, bool open)
+    {
+        SettingsComponentFrame modal = SettingsModalContract.FindComponent(
+            SettingsModalContract.RenderFrames(layout), WhatsNewComponentName);
+        Assert.Equal(open, modal.Attributes.GetValueOrDefault("Open"));
+        return modal;
+    }
+
+    private static SettingsComponentFrame RequireSettings(MainLayout layout, bool open)
+    {
+        SettingsComponentFrame modal = SettingsModalContract.FindComponent(
+            SettingsModalContract.RenderFrames(layout),
+            "ReTran_App.Components.Shared.SettingsModal");
+        Assert.Equal(open, modal.Attributes.GetValueOrDefault("Open"));
+        return modal;
+    }
+
+    private static async Task WaitForWhatsNewAsync(
+        SettingsTestHarness fx,
+        MainLayout layout,
+        bool open)
+    {
+        await fx.WaitUntilAsync(() =>
+            SettingsModalContract.GetPrivateField<bool>(layout, "_whatsNewOpen") == open);
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokePrivate(layout, "StateHasChanged"));
+    }
+
+    private static async Task OpenSettingsSectionAsync(
+        SettingsTestHarness fx,
+        MainLayout layout,
+        SettingsSection section)
+    {
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+        {
+            SettingsModalContract.InvokePrivate(layout, "OpenSettings", section);
+            SettingsModalContract.InvokePrivate(layout, "StateHasChanged");
+        });
+        await fx.WaitUntilAsync(() => fx.Renderer.Components.OfType<SettingsPanel>().Any());
+    }
+
+    private static async Task ClickManualWhatsNewAsync(SettingsTestHarness fx)
+    {
+        SettingsPanel panel = fx.Renderer.Components.OfType<SettingsPanel>().Last();
+        SettingsElementFrame button = SettingsModalContract.FindElement(
+            SettingsModalContract.RenderFrames(panel),
+            attributes => Equals(attributes.GetValueOrDefault("data-whats-new-action"), "manual"));
+        await fx.Renderer.Dispatcher.InvokeAsync(async () =>
+            await SettingsModalContract.InvokeHandlerAsync(
+                button.Attributes["onclick"], new MouseEventArgs()));
+        MainLayout layout = fx.Renderer.Components.OfType<MainLayout>().Last();
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokePrivate(layout, "StateHasChanged"));
+    }
+
+    private static MainLayout CreateLayout(SettingsTestHarness fx, JsInteropService? js = null)
     {
         var layout = new MainLayout();
         SettingsModalContract.SetInjected(layout, fx.Localization);
         SettingsModalContract.SetInjected<IPipelineUi>(layout, fx.Pipeline);
         SettingsModalContract.SetInjected<IUpdateUi>(layout, fx.Updates);
         SettingsModalContract.SetInjected(layout, fx.Toast);
-        SettingsModalContract.SetInjected(layout, fx.Js);
+        SettingsModalContract.SetInjected(layout, js ?? fx.Js);
+        SettingsModalContract.TrySetInjected<ISetupWizardUi>(layout, fx.Setup);
+        SettingsModalContract.TrySetInjected<IWhatsNewUi>(layout, fx.WhatsNew);
         SettingsModalContract.TrySetInjected<IAppSettingsStore>(layout, fx.Settings);
         SettingsModalContract.TrySetInjected<IWallpaperStore>(layout, fx.Wallpaper);
         SettingsModalContract.SetInjected<IJSRuntime>(layout, new FakeJsRuntime(fx.JsModule));
@@ -1193,6 +1601,7 @@ public class UiSettingsContractTests
             services.AddSingleton<IPipelineUi>(Pipeline);
             services.AddSingleton<ISetupWizardUi>(Setup);
             services.AddSingleton<IUpdateUi>(Updates);
+            services.AddSingleton<IWhatsNewUi>(WhatsNew);
             services.AddSingleton<NavigationManager>(Navigation);
             services.AddSingleton<IJSRuntime>(new FakeJsRuntime(JsModule));
             services.AddSingleton<IErrorBoundaryLogger>(new NullErrorBoundaryLogger());
@@ -1214,11 +1623,13 @@ public class UiSettingsContractTests
         public FakePipeline Pipeline { get; } = new();
         public FakeSetupWizard Setup { get; } = new();
         public FakeUpdateUi Updates { get; } = new();
+        public FakeWhatsNewUi WhatsNew { get; } = new();
         public FakeJsModule JsModule { get; } = new();
         public TestNavigationManager Navigation { get; } = new();
 
         public Task<SettingsPanel> RenderPanelAsync() => Renderer.RenderAsync<SettingsPanel>();
         public Task<Settings> RenderPageAsync() => Renderer.RenderAsync<Settings>();
+        public Task<MainLayout> RenderLayoutAsync() => Renderer.RenderAsync<MainLayout>();
 
         public void RecreateRenderer() => Renderer = new SettingsTestRenderer(
             Provider, Provider.GetRequiredService<ILoggerFactory>(), ComponentActivator);
@@ -1460,7 +1871,10 @@ public class UiSettingsContractTests
 
         public event Action? StateChanged;
         public event Action<bool, string?>? PipelineStateChanged { add { } remove { } }
-        public event Action? LlmStartupChanged { add { } remove { } }
+        public event Action? LlmStartupChanged;
+
+        public void RaiseStateChanged() => StateChanged?.Invoke();
+        public void RaiseLlmStartupChanged() => LlmStartupChanged?.Invoke();
 
         public Task StartAsync(SourceSelection source, CancellationToken ct)
         {
@@ -1578,7 +1992,7 @@ public class UiSettingsContractTests
         public bool CanSwitchToCpuFlavor => false;
         public bool IsComplete => Step == SetupStep.Done;
         public bool IsRunning { get; set; }
-        public bool SkippedForSession => false;
+        public bool SkippedForSession { get; set; }
         public List<string> DeletedOcrModels { get; } = [];
         public List<string> DeletedLlmModels { get; } = [];
         public List<bool> ForcedStarts { get; } = [];
@@ -1587,6 +2001,7 @@ public class UiSettingsContractTests
         public bool NeedsSetupResult { get; set; }
 
         public bool NeedsSetup() => NeedsSetupResult;
+        public void RaiseChanged() => Changed?.Invoke();
         public SetupOcrQuestionSnapshot GetOcrQuestionSnapshot() => throw new NotSupportedException();
         public Task<SetupLlmQuestionSnapshot> GetLlmQuestionSnapshotAsync(CancellationToken ct = default) =>
             throw new NotSupportedException();
@@ -1631,15 +2046,18 @@ public class UiSettingsContractTests
         public bool FeatureEnabled { get; set; } = true;
         public UpdateReleaseInfo? AvailableRelease { get; } = new("v9.9.9");
         public bool UpdateInProgress { get; set; }
-        public bool IsFinalizing => false;
+        public bool IsFinalizing { get; set; }
         public int DownloadPercent => 0;
         public int CheckCalls { get; private set; }
         public int StartCalls { get; private set; }
-        public event Action? StateChanged { add { } remove { } }
+        public event Action? StateChanged;
         public event Action<UpdateReleaseInfo>? UpdateFound { add { } remove { } }
-        public event Action? Changed { add { } remove { } }
+        public event Action? Changed;
         public event Action<UpdateError>? Failed { add { } remove { } }
         public event Action? Cancelled { add { } remove { } }
+
+        public void RaiseStateChanged() => StateChanged?.Invoke();
+        public void RaiseChanged() => Changed?.Invoke();
 
         public Task<UpdateCheckResult> CheckOnceAsync()
         {
@@ -1654,6 +2072,21 @@ public class UiSettingsContractTests
         }
 
         public void CancelUpdate() { }
+    }
+
+    private sealed class FakeWhatsNewUi : IWhatsNewUi
+    {
+        public string CurrentVersion { get; set; } = FakeCurrentVersion;
+        public string? LastSeenVersion { get; set; }
+        public bool FailMarkSeen { get; set; }
+        public int MarkSeenCalls { get; private set; }
+
+        public void MarkCurrentSeen()
+        {
+            MarkSeenCalls++;
+            if (FailMarkSeen) throw new IOException("isolated What's New persistence failure");
+            LastSeenVersion = CurrentVersion;
+        }
     }
 
     private sealed record JsCall(string Name, object?[] Args);
@@ -1691,11 +2124,13 @@ public class UiSettingsContractTests
     private sealed class FakeJsRuntime(FakeJsModule module) : IJSRuntime
     {
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
-            ValueTask.FromResult((TValue)(object)module);
+            ValueTask.FromResult(identifier == "import"
+                ? (TValue)(object)module
+                : default(TValue)!);
 
         public ValueTask<TValue> InvokeAsync<TValue>(
             string identifier, CancellationToken cancellationToken, object?[]? args) =>
-            ValueTask.FromResult((TValue)(object)module);
+            InvokeAsync<TValue>(identifier, args);
     }
 
     private sealed class NullErrorBoundaryLogger : IErrorBoundaryLogger

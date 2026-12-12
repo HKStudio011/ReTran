@@ -889,6 +889,71 @@ body { background: var(--rt-page); }
   overscroll-behavior: contain;
 }
 
+/* ---------- versioned local What's New ---------- */
+.rt-whats-new-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(3, 12, 14, .68);
+}
+
+.rt-whats-new {
+  width: min(560px, 100%);
+  max-height: calc(100dvh - 40px);
+  overflow-y: auto;
+  padding: 22px;
+  border: 1px solid var(--rt-line2);
+  border-top: 2px solid var(--rt-tally);
+  border-radius: var(--rt-r3);
+  background: var(--rt-panel);
+  color: var(--rt-text);
+  box-shadow: 0 22px 70px rgba(0, 0, 0, .42);
+  font-family: var(--rt-ui);
+  font-size: 13.5px;
+}
+
+.rt-whats-new button { font: inherit; color: inherit; }
+.rt-whats-new h2,
+.rt-whats-new h3,
+.rt-whats-new h4,
+.rt-whats-new p { margin: 0; padding: 0; }
+.rt-whats-new :focus-visible {
+  outline: 2px solid var(--rt-tally);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.rt-whats-new-version { margin-bottom: 5px !important; color: var(--rt-data); font-size: 11px; }
+.rt-whats-new h2 { font-size: 20px; font-weight: 600; }
+.rt-whats-new-subtitle { margin-top: 7px !important; color: var(--rt-dim); font-size: 14px; font-weight: 500; }
+.rt-whats-new-hero {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 220px;
+  object-fit: contain;
+  margin: 16px 0;
+  border: 1px solid var(--rt-line);
+  border-radius: var(--rt-r2);
+  background: var(--rt-well);
+}
+
+.rt-whats-new-features {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.rt-whats-new-feature { padding-left: 12px; border-left: 2px solid var(--rt-tally); }
+.rt-whats-new-feature h4 { font-size: 13.5px; font-weight: 600; }
+.rt-whats-new-feature p { margin-top: 3px !important; color: var(--rt-dim); line-height: 1.45; }
+.rt-whats-new-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+
 /* ---------- toasts ---------- */
 .rt-toasts {
   position: fixed;

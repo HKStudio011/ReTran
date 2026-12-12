@@ -4,6 +4,8 @@
 @using ReTran_App.Services.Update
 @inject ToastService Toast
 @inject IUpdateUi UpdateUi
+@inject IWhatsNewUi WhatsNewUi
+@inject ReTran_App.Services.Setup.ISetupWizardUi Setup
 @inject I18nService L
 @inject ReTran_App.Core.IPipelineUi Pipeline
 @inject JsInteropService Js
@@ -13,7 +15,7 @@
 @inject NavigationManager Navigation
 
 <div class="rt-app @(_running ? "is-live" : "")">
-    <header class="rt-topbar" inert="@(_settingsOpen ? "true" : null)">
+    <header class="rt-topbar" inert="@((_settingsOpen || _whatsNewOpen) ? "true" : null)">
         <div class="rt-brand">
             <svg class="rt-brand-mark" viewBox="0 0 128 128" aria-hidden="true">
                 <rect width="128" height="128" rx="24" fill="#07201E" />
@@ -71,11 +73,11 @@
         </div>
     </header>
 
-    <main class="rt-shell" inert="@(_settingsOpen ? "true" : null)">
+    <main class="rt-shell" inert="@((_settingsOpen || _whatsNewOpen) ? "true" : null)">
         @Body
     </main>
 
-    <footer class="rt-statusline" inert="@(_settingsOpen ? "true" : null)">
+    <footer class="rt-statusline" inert="@((_settingsOpen || _whatsNewOpen) ? "true" : null)">
         <span class="rt-dot @StatusDotClass"></span>
         <span>@StatusText</span>
         <span class="rt-grow"></span>
@@ -110,8 +112,14 @@
     <SettingsPanel @ref="_settingsPanel"
                    @key="_sheetGeneration"
                    ActiveSection="_settingsSection"
-                   ActiveSectionChanged="OnSettingsSectionChanged" />
+                   ActiveSectionChanged="OnSettingsSectionChanged"
+                   WhatsNewRequested="OpenWhatsNewManualAsync" />
 </SettingsModal>
+
+<WhatsNewModal Open="_whatsNewOpen"
+               Content="_whatsNewContent"
+               Dismissed="DismissWhatsNew"
+               AppearanceRequested="ExploreWhatsNew" />
 
 <div class="rt-backdrop @(_profilesOpen ? "open" : "")" @onclick="CloseProfiles"></div>
 <aside class="rt-sheet @(_profilesOpen ? "open" : "")" id="profiles-sheet" role="dialog" aria-modal="true"
@@ -144,6 +152,10 @@
     private int _profilesGeneration;
     private bool _focusProfilesSheet;
     private ElementReference _profilesSheetRef;
+    private bool _whatsNewOpen;
+    private bool _whatsNewManual;
+    private WhatsNewContent? _whatsNewContent;
+    private ReTran_App.Core.SettingsSection _whatsNewReturnSection = ReTran_App.Core.SettingsSection.System;
 
     private string StatusDotClass => _errorReason is not null && !_running ? "error" : _running ? "" : "idle";
 
@@ -157,14 +169,19 @@
         _running = Pipeline.IsRunning;
         Toast.ToastAdded += OnToastAdded;
         UpdateUi.UpdateFound += OnUpdateFound;
-        UpdateUi.StateChanged += OnStateChanged;
+        UpdateUi.StateChanged += OnWhatsNewGateChanged;
+        UpdateUi.Changed += OnWhatsNewGateChanged;
         UpdateUi.Failed += OnUpdateFailed;
         UpdateUi.Cancelled += OnUpdateCancelled;
+        Setup.Changed += OnWhatsNewGateChanged;
         Pipeline.PipelineStateChanged += OnPipelineStateChanged;
         Pipeline.StateChanged += OnPipelineStateChanged2;
+        Pipeline.LlmStartupChanged += OnWhatsNewGateChanged;
+        Js.OnWebViewReady += OnWhatsNewGateChanged;
         L.Changed += OnStateChanged;
         Navigation.LocationChanged += OnLocationChanged;
         OpenSettingsFromLocation();
+        EvaluateWhatsNewVisibility();
         base.OnInitialized();
     }
 
@@ -264,6 +281,7 @@
 
     private void OpenSettings(ReTran_App.Core.SettingsSection section)
     {
+        CloseWhatsNewWithoutSeen();
         _profilesOpen = false;
         if (!_settingsOpen) _sheetGeneration++;
         _settingsOpen = true;
@@ -282,6 +300,7 @@
         if (_settingsPanel is not null)
             await _settingsPanel.FlushAppearanceBeforeCloseAsync();
         CloseSettings();
+        EvaluateWhatsNewVisibility();
     }
 
     private void CloseSettings()
@@ -298,6 +317,7 @@
         {
             // External navigation/Back owns the URL; close locally without navigating back.
             _settingsOpen = false;
+            EvaluateWhatsNewVisibility();
             return;
         }
         var section = ReTran_App.Core.SettingsNavigation.Parse(value);
@@ -307,6 +327,7 @@
             _settingsReturnFocus = null;
             OpenSettings(section);
         }
+        EvaluateWhatsNewVisibility();
     }
 
     private void OnLocationChanged(object? sender, Microsoft.AspNetCore.Components.Routing.LocationChangedEventArgs e) =>
@@ -343,13 +364,109 @@
 
     private void OpenProfiles()
     {
+        CloseWhatsNewWithoutSeen();
         CloseSettings();
         _profilesOpen = true;
         _profilesGeneration++;
         _focusProfilesSheet = true;
     }
 
-    private void CloseProfiles() => _profilesOpen = false;
+    private void CloseProfiles()
+    {
+        _profilesOpen = false;
+        EvaluateWhatsNewVisibility();
+    }
+
+    private WhatsNewState CurrentWhatsNewState(bool manual, bool ignoreShellModals = false) => new(
+        WhatsNewUi.CurrentVersion,
+        WhatsNewUi.LastSeenVersion,
+        (Setup.IsComplete || Setup.SkippedForSession) && !Setup.IsRunning,
+        UpdateUi.UpdateInProgress || UpdateUi.IsFinalizing,
+        Pipeline.LlmStartup is not null,
+        Pipeline.IsRunning,
+        !ignoreShellModals && (_settingsOpen || _profilesOpen),
+        manual);
+
+    private void EvaluateWhatsNewVisibility()
+    {
+        WhatsNewContent? content = WhatsNewCatalog.Find(WhatsNewUi.CurrentVersion);
+        if (_whatsNewOpen)
+        {
+            bool visible = (_whatsNewManual || Js.IsWebViewReady)
+                && WhatsNewModalState.ShouldAutoShow(
+                    CurrentWhatsNewState(_whatsNewManual), content);
+            if (visible) _whatsNewContent = content;
+            else CloseWhatsNewWithoutSeen();
+            return;
+        }
+
+        if (Js.IsWebViewReady && WhatsNewModalState.ShouldAutoShow(
+                CurrentWhatsNewState(manual: false), content))
+        {
+            _whatsNewContent = content;
+            _whatsNewManual = false;
+            _whatsNewOpen = true;
+            return;
+        }
+        _whatsNewContent = null;
+    }
+
+    private async Task OpenWhatsNewManualAsync()
+    {
+        if (_settingsOpen && _settingsPanel is not null)
+            await _settingsPanel.FlushAppearanceBeforeCloseAsync();
+
+        WhatsNewContent? content = WhatsNewCatalog.Find(WhatsNewUi.CurrentVersion);
+        if (!WhatsNewModalState.ShouldAutoShow(
+                CurrentWhatsNewState(manual: true, ignoreShellModals: true), content))
+            return;
+
+        _whatsNewReturnSection = _settingsSection;
+        _profilesOpen = false;
+        _whatsNewContent = content;
+        _whatsNewManual = true;
+        _whatsNewOpen = true;
+        CloseSettings();
+    }
+
+    private void DismissWhatsNew() => CompleteWhatsNew(explore: false);
+
+    private void ExploreWhatsNew() => CompleteWhatsNew(explore: true);
+
+    private void CompleteWhatsNew(bool explore)
+    {
+        if (!_whatsNewOpen) return;
+        bool manual = _whatsNewManual;
+        ReTran_App.Core.SettingsSection returnSection = _whatsNewReturnSection;
+        try
+        {
+            WhatsNewUi.MarkCurrentSeen();
+        }
+        catch (Exception)
+        {
+            Toast.Show(L["whatsNew.markSeenFailed"], ToastSeverity.Error);
+        }
+
+        CloseWhatsNewWithoutSeen();
+        if (explore)
+        {
+            _settingsReturnFocus = null;
+            OpenSettings(ReTran_App.Core.SettingsSection.Appearance);
+        }
+        else if (manual)
+        {
+            _settingsReturnFocus = null;
+            OpenSettings(returnSection);
+        }
+    }
+
+    private void CloseWhatsNewWithoutSeen()
+    {
+        _whatsNewOpen = false;
+        _whatsNewManual = false;
+        _whatsNewContent = null;
+        _whatsNewReturnSection = ReTran_App.Core.SettingsSection.System;
+    }
 
     private void OnProfilesSheetKeyDown(KeyboardEventArgs e)
     {
@@ -383,6 +500,12 @@
     }
 
     private void OnStateChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private void OnWhatsNewGateChanged() => _ = InvokeAsync(() =>
+    {
+        EvaluateWhatsNewVisibility();
+        StateHasChanged();
+    });
 
     private void OnToastAdded(ToastItem item) => _ = InvokeAsync(async () =>
     {
@@ -420,6 +543,7 @@
         _running = running;
         if (running) _errorReason = null;
         else if (reason is not null) _errorReason = reason;
+        EvaluateWhatsNewVisibility();
         StateHasChanged();
     });
 
@@ -428,6 +552,7 @@
     {
         _running = Pipeline.IsRunning;
         if (_running) _errorReason = null;
+        EvaluateWhatsNewVisibility();
         StateHasChanged();
     });
 
@@ -435,11 +560,15 @@
     {
         Toast.ToastAdded -= OnToastAdded;
         UpdateUi.UpdateFound -= OnUpdateFound;
-        UpdateUi.StateChanged -= OnStateChanged;
+        UpdateUi.StateChanged -= OnWhatsNewGateChanged;
+        UpdateUi.Changed -= OnWhatsNewGateChanged;
         UpdateUi.Failed -= OnUpdateFailed;
         UpdateUi.Cancelled -= OnUpdateCancelled;
+        Setup.Changed -= OnWhatsNewGateChanged;
         Pipeline.PipelineStateChanged -= OnPipelineStateChanged;
         Pipeline.StateChanged -= OnPipelineStateChanged2;
+        Pipeline.LlmStartupChanged -= OnWhatsNewGateChanged;
+        Js.OnWebViewReady -= OnWhatsNewGateChanged;
         L.Changed -= OnStateChanged;
         if (Navigation is not null) Navigation.LocationChanged -= OnLocationChanged;
     }

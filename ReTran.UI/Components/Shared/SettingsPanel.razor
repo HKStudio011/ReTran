@@ -497,6 +497,15 @@
     <section class="rt-sect" id="settings-panel-system" role="tabpanel"
              aria-labelledby="settings-tab-system" hidden="@(ActiveSection != SettingsSection.System)">
         <h3>@(L["deck.settings.section.system"])</h3>
+        <div class="rt-settings-group">
+            <h4 class="rt-group-title">@(L["whatsNew.section"])</h4>
+            <div class="rt-field-row" style="flex-wrap: wrap; gap: 10px;">
+                <button type="button" class="rt-btn rt-mini" data-whats-new-action="manual"
+                        @onclick="OpenWhatsNewAsync">
+                    @(L["whatsNew.open"])
+                </button>
+            </div>
+        </div>
         @if (!Setup.IsRunning)
         {
             <div class="rt-settings-group">
@@ -533,6 +542,11 @@
 
     /// <summary>Gets or sets the section-change callback forwarded by the shell. Lấy hoặc đặt callback đổi section do shell chuyển tiếp.</summary>
     [Parameter] public EventCallback<SettingsSection> ActiveSectionChanged { get; set; }
+
+    /// <summary>Gets or sets the shell-owned manual What's New request. Lấy hoặc đặt yêu cầu mở What's New thủ công do shell sở hữu.</summary>
+    [Parameter] public EventCallback WhatsNewRequested { get; set; }
+
+    private async Task OpenWhatsNewAsync() => await WhatsNewRequested.InvokeAsync();
 
     // Model mutable cho @bind — AppSettings là record init-only nên không bind trực tiếp được.
     private sealed class SettingsModel

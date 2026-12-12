@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Components.Routing;
 using Microsoft.JSInterop;
 using ReTran_App.Core;
 using ReTran_App.Services;
+using ReTran_App.Services.Setup;
 using ReTran_App.Services.Update;
 
 public class UiProjectBoundaryTests
@@ -170,7 +171,7 @@ public class UiProjectBoundaryTests
         [
             typeof(I18nService), typeof(IPipelineUi), typeof(IJSRuntime),
             typeof(IUpdateUi), typeof(JsInteropService), typeof(ToastService), typeof(NavigationManager),
-            typeof(IAppSettingsStore), typeof(IWallpaperStore),
+            typeof(IAppSettingsStore), typeof(IWallpaperStore), typeof(IWhatsNewUi), typeof(ISetupWizardUi),
         ];
 
         Assert.Equal(expected.Select(type => type.FullName).Order().ToArray(),
@@ -196,6 +197,7 @@ public class UiProjectBoundaryTests
             "ReTran_App.Components.Shared.SetupModal",
             "ReTran_App.Components.Shared.LlmStartupModal",
             "ReTran_App.Components.Shared.SettingsModal",
+            "ReTran_App.Components.Shared.WhatsNewModal",
             "ReTran_App.Components.Shared.ProfilesPanel",
         ];
         foreach (string componentName in globalComponents)
