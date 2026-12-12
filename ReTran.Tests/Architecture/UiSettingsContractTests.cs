@@ -614,12 +614,15 @@ public class UiSettingsContractTests
         await fx.SetFieldAsync(panel, "_appearancePendingSave", flush.Task);
 
         Task manualRequest = ClickManualWhatsNewAsync(fx);
+        Task? closeRequest = null;
         await fx.Renderer.Dispatcher.InvokeAsync(() =>
         {
             switch (action)
             {
                 case "close":
-                    SettingsModalContract.InvokePrivate(layout, "CloseSettings");
+                    SettingsComponentFrame settings = RequireSettings(layout, open: true);
+                    closeRequest = SettingsModalContract.InvokeHandlerAsync(
+                        settings.Attributes["Closed"], new MouseEventArgs());
                     break;
                 case "close-reopen":
                     SettingsModalContract.InvokePrivate(layout, "CloseSettings");
@@ -636,9 +639,16 @@ public class UiSettingsContractTests
             SettingsModalContract.InvokePrivate(layout, "StateHasChanged");
         });
         Assert.False(manualRequest.IsCompleted);
+        if (action == "close")
+        {
+            Assert.NotNull(closeRequest);
+            Assert.False(closeRequest.IsCompleted);
+        }
 
+        // Both requests await the same flush; the manual continuation was registered first.
         flush.TrySetResult();
         await manualRequest;
+        if (closeRequest is not null) await closeRequest;
 
         RequireWhatsNew(layout, open: false);
         Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);

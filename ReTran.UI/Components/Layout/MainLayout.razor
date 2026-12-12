@@ -299,6 +299,7 @@
 
     private async Task CloseSettingsAsync()
     {
+        ++_whatsNewRequestRevision;
         if (_settingsPanel is not null)
             await _settingsPanel.FlushAppearanceBeforeCloseAsync();
         CloseSettings();
