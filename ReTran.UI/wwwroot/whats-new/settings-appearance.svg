@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="360" viewBox="0 0 720 360" fill="none" role="img" aria-labelledby="title desc">
+  <title id="title">ReTran Settings and synchronized results</title>
+  <desc id="desc">An original signal-deck illustration with five Settings sections, a frosted wallpaper preview, and linked OCR source and translation result wells.</desc>
+  <!-- Original ReTran vector artwork. No external images, fonts, scripts, or assets. -->
+  <defs>
+    <linearGradient id="deck" x1="48" y1="24" x2="674" y2="344" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#10292D"/>
+      <stop offset="1" stop-color="#0A191C"/>
+    </linearGradient>
+    <linearGradient id="wallpaper" x1="218" y1="122" x2="452" y2="292" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#4FD8C4" stop-opacity=".30"/>
+      <stop offset=".58" stop-color="#10292D" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#FFB020" stop-opacity=".24"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="236" y1="136" x2="430" y2="270" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#EFEAD9" stop-opacity=".16"/>
+      <stop offset="1" stop-color="#EFEAD9" stop-opacity=".05"/>
+    </linearGradient>
+    <clipPath id="preview-clip">
+      <rect x="198" y="80" width="280" height="236" rx="10"/>
+    </clipPath>
+    <filter id="wallpaper-soft" x="170" y="90" width="336" height="224" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="12"/>
+    </filter>
+  </defs>
+
+  <rect width="720" height="360" rx="18" fill="#0A191C"/>
+  <rect x="12" y="12" width="696" height="336" rx="12" fill="url(#deck)" stroke="#EFEAD9" stroke-opacity=".13"/>
+  <path d="M28 64H692" stroke="#EFEAD9" stroke-opacity=".12"/>
+
+  <g font-family="'Be Vietnam Pro', 'Segoe UI', sans-serif">
+    <text x="28" y="39" fill="#EFEAD9" font-size="13" font-weight="700" letter-spacing="1.8">RETRAN</text>
+    <text x="28" y="53" fill="#EFEAD9" fill-opacity=".48" font-size="8" font-weight="500" letter-spacing="1.2">SIGNAL DECK / APPEARANCE</text>
+  </g>
+  <g font-family="'Cascadia Mono', 'Cascadia Code', monospace" font-size="8" letter-spacing=".8">
+    <circle cx="327" cy="41" r="3" fill="#FFB020"/>
+    <text x="337" y="44" fill="#EFEAD9" fill-opacity=".68">CAPTURE</text>
+    <path d="M390 41H415" stroke="#4FD8C4" stroke-opacity=".48"/>
+    <circle cx="426" cy="41" r="3" fill="#4FD8C4"/>
+    <text x="436" y="44" fill="#EFEAD9" fill-opacity=".68">OCR</text>
+    <path d="M469 41H494" stroke="#4FD8C4" stroke-opacity=".48"/>
+    <circle cx="505" cy="41" r="3" fill="#4FD8C4"/>
+    <text x="515" y="44" fill="#EFEAD9" fill-opacity=".68">TRANSLATE</text>
+    <text x="625" y="44" fill="#FFB020">LOCAL / 0.3</text>
+  </g>
+
+  <rect x="28" y="80" width="154" height="236" rx="10" fill="#0A1C20" stroke="#EFEAD9" stroke-opacity=".10"/>
+  <text x="42" y="102" fill="#EFEAD9" fill-opacity=".48" font-family="'Be Vietnam Pro', 'Segoe UI', sans-serif" font-size="9" font-weight="600" letter-spacing="1.1">SETTINGS</text>
+  <g font-family="'Cascadia Mono', 'Cascadia Code', monospace" font-size="9">
+    <g fill="#EFEAD9" fill-opacity=".48">
+      <text x="42" y="132">01</text>
+      <text x="42" y="162">02</text>
+      <text x="42" y="192">03</text>
+      <text x="42" y="252">05</text>
+    </g>
+    <g font-family="'Be Vietnam Pro', 'Segoe UI', sans-serif" font-size="9" fill="#EFEAD9" fill-opacity=".64">
+      <text x="68" y="132">TRANSLATION</text>
+      <text x="68" y="162">OCR</text>
+      <text x="68" y="192">OVERLAY</text>
+      <text x="68" y="252">SYSTEM</text>
+    </g>
+  </g>
+  <rect x="36" y="204" width="138" height="28" rx="6" fill="#FFB020" fill-opacity=".12" stroke="#FFB020" stroke-opacity=".42"/>
+  <rect x="36" y="211" width="2" height="14" rx="1" fill="#FFB020"/>
+  <text x="42" y="222" fill="#FFB020" font-family="'Cascadia Mono', 'Cascadia Code', monospace" font-size="9">04</text>
+  <text x="68" y="222" fill="#FFB020" font-family="'Be Vietnam Pro', 'Segoe UI', sans-serif" font-size="9" font-weight="600">APPEARANCE</text>
+  <g fill="#4FD8C4" fill-opacity=".54">
+    <circle cx="165" cy="129" r="1.5"/>
+    <circle cx="165" cy="159" r="1.5"/>
+    <circle cx="165" cy="189" r="1.5"/>
+    <circle cx="165" cy="249" r="1.5"/>
+  </g>
+  <circle cx="165" cy="219" r="2" fill="#FFB020"/>
+  <text x="42" y="294" fill="#EFEAD9" fill-opacity=".36" font-family="'Cascadia Mono', 'Cascadia Code', monospace" font-size="8">5 SECTIONS / 1 DECK</text>
+
+  <g clip-path="url(#preview-clip)">
+    <rect x="198" y="80" width="280" height="236" fill="#0A1C20"/>
+    <rect x="198" y="110" width="280" height="206" fill="url(#wallpaper)"/>
+    <g filter="url(#wallpaper-soft)">
+      <circle cx="260" cy="174" r="62" fill="#4FD8C4" fill-opacity=".20"/>
+      <circle cx="430" cy="264" r="70" fill="#FFB020" fill-opacity=".18"/>
+    </g>
+    <path d="M184 278C225 246 246 260 279 229C315 195 338 222 365 188C395 151 431 169 490 116" stroke="#4FD8C4" stroke-opacity=".30" stroke-width="2"/>
+    <path d="M184 299C230 268 254 288 292 253C328 220 349 247 386 213C420 181 452 192 493 162" stroke="#EFEAD9" stroke-opacity=".15"/>
+    <path d="M190 227C230 205 252 213 284 182C319 148 351 170 379 139C407 108 445 125 486 94" stroke="#FFB020" stroke-opacity=".18"/>
+  </g>
+  <rect x="198" y="80" width="280" height="236" rx="10" stroke="#EFEAD9" stroke-opacity=".13"/>
+  <text x="212" y="101" fill="#EFEAD9" fill-opacity=".62" font-family="'Be Vietnam Pro', 'Segoe UI', sans-serif" font-size="9" font-weight="600" letter-spacing=".7">FROSTED PREVIEW</text>
+  <circle cx="434" cy="98" r="2.5" fill="#FFB020"/>
+  <text x="442" y="101" fill="#FFB020" font-family="'Cascadia Mono', 'Cascadia Code', monospace" font-size="8">LIVE</text>
+
+  <rect x="222" y="132" width="232" height="142" rx="12" fill="url(#glass)" stroke="#EFEAD9" stroke-opacity=".25"/>
+  <path d="M234 158H442" stroke="#EFEAD9" stroke-opacity=".13"/>
+  <circle cx="237" cy="146" r="2" fill="#FFB020"/>
+  <text x="246" y="149" fill="#EFEAD9" fill-opacity=".72" font-family="'Cascadia Mono', 'Cascadia Code', monospace" font-size="8">GLASS / FROSTED 60</text>
+  <g stroke="#4FD8C4" stroke-width="2" stroke-linecap="square">
+    <path d="M240 180V172H248"/>
+    <path d="M428 172H436V180"/>
+    <path d="M240 238V246H248"/>
+    <path d="M428 246H436V238"/>
+  </g>
+  <g stroke="#EFEAD9" stroke-linecap="round">
+    <path d="M258 190H356" stroke-opacity=".52" stroke-width="5"/>
+    <path d="M258 207H403" stroke-opacity=".26" stroke-width="4"/>
+    <path d="M258 222H377" stroke-opacity=".26" stroke-width="4"/>
+    <path d="M258 237H327" stroke-opacity=".26" stroke-width="4"/>
+  </g>
+  <rect x="348" y="183" width="73" height="15" rx="4" fill="#0A1C20" fill-opacity=".78" stroke="#4FD8C4" stroke-opacity=".38"/>
+  <text x="356" y="194" fill="#EFEAD9" font-family="'Cascadia Mono', 'Cascadia Code', monospace" font-size="8">OCR TEXT</text>
+  <text x="222" y="298" fill="#EFEAD9" fill-opacity=".44" font-family="'Cascadia Mono', 'Cascadia Code', monospace" font-size="8">WALLPAPER / FILL / BLUR 08</text>
+
+  <path d="M486 128V268" stroke="#4FD8C4" stroke-opacity=".40" stroke-dasharray="2 5"/>
+  <g fill="#0A191C" stroke="#4FD8C4">
+    <circle cx="486" cy="145" r="3"/>
+    <circle cx="486" cy="251" r="3"/>
+  </g>
+  <path d="M482 196L486 200L490 196" stroke="#4FD8C4" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <rect x="494" y="80" width="198" height="112" rx="10" fill="#0A1C20" stroke="#4FD8C4" stroke-opacity=".24"/>
+  <rect x="494" y="204" width="198" height="112" rx="10" fill="#0A1C20" stroke="#4FD8C4" stroke-opacity=".24"/>
+  <g font-family="'Cascadia Mono', 'Cascadia Code', monospace" font-size="8" letter-spacing=".7">
+    <text x="508" y="101" fill="#4FD8C4">SRC / OCR</text>
+    <text x="508" y="225" fill="#4FD8C4">DST / TRANSLATION</text>
+    <text x="645" y="101" fill="#EFEAD9" fill-opacity=".38">03 ROWS</text>
+    <text x="645" y="225" fill="#EFEAD9" fill-opacity=".38">SYNCED</text>
+  </g>
+  <g stroke="#EFEAD9" stroke-linecap="round">
+    <path d="M510 126H642M510 148H660M510 170H623" stroke-opacity=".32" stroke-width="4"/>
+    <path d="M510 250H642M510 272H660M510 294H623" stroke-opacity=".32" stroke-width="4"/>
+  </g>
+  <g fill="#4FD8C4">
+    <circle cx="676" cy="126" r="2"/>
+    <circle cx="676" cy="148" r="2"/>
+    <circle cx="676" cy="170" r="2"/>
+    <circle cx="676" cy="250" r="2"/>
+    <circle cx="676" cy="272" r="2"/>
+    <circle cx="676" cy="294" r="2"/>
+  </g>
+
+  <path d="M28 328H692" stroke="#EFEAD9" stroke-opacity=".10"/>
+  <text x="28" y="340" fill="#EFEAD9" fill-opacity=".36" font-family="'Cascadia Mono', 'Cascadia Code', monospace" font-size="7" letter-spacing=".7">SETTINGS / FROSTED + WALLPAPER / SYNCHRONIZED RESULTS</text>
+  <text x="612" y="340" fill="#4FD8C4" fill-opacity=".72" font-family="'Cascadia Mono', 'Cascadia Code', monospace" font-size="7" letter-spacing=".7">DATA LINK OK</text>
+</svg>
