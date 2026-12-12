@@ -155,7 +155,7 @@
     private bool _whatsNewOpen;
     private bool _whatsNewManual;
     private WhatsNewContent? _whatsNewContent;
-    private ReTran_App.Core.SettingsSection _whatsNewReturnSection = ReTran_App.Core.SettingsSection.System;
+    private int _whatsNewRequestRevision;
 
     private string StatusDotClass => _errorReason is not null && !_running ? "error" : _running ? "" : "idle";
 
@@ -281,6 +281,7 @@
 
     private void OpenSettings(ReTran_App.Core.SettingsSection section)
     {
+        ++_whatsNewRequestRevision;
         CloseWhatsNewWithoutSeen();
         _profilesOpen = false;
         if (!_settingsOpen) _sheetGeneration++;
@@ -291,6 +292,7 @@
 
     private void OnSettingsSectionChanged(ReTran_App.Core.SettingsSection section)
     {
+        ++_whatsNewRequestRevision;
         _settingsSection = section;
         UpdateSettingsQuery();
     }
@@ -305,6 +307,7 @@
 
     private void CloseSettings()
     {
+        ++_whatsNewRequestRevision;
         _settingsOpen = false;
         if (Navigation is null || ReadSettingsQuery() is null) return;
         string target = Navigation.GetUriWithQueryParameter("settings", (string?)null);
@@ -313,6 +316,7 @@
 
     private void OpenSettingsFromLocation()
     {
+        ++_whatsNewRequestRevision;
         if (ReadSettingsQuery() is not { } value)
         {
             // External navigation/Back owns the URL; close locally without navigating back.
@@ -413,15 +417,23 @@
 
     private async Task OpenWhatsNewManualAsync()
     {
-        if (_settingsOpen && _settingsPanel is not null)
+        int requestRevision = ++_whatsNewRequestRevision;
+        if (!_settingsOpen || _settingsSection != ReTran_App.Core.SettingsSection.System) return;
+        if (_settingsPanel is not null)
             await _settingsPanel.FlushAppearanceBeforeCloseAsync();
+
+        if (requestRevision != _whatsNewRequestRevision
+            || !_settingsOpen
+            || _settingsSection != ReTran_App.Core.SettingsSection.System
+            || _profilesOpen
+            || _whatsNewOpen)
+            return;
 
         WhatsNewContent? content = WhatsNewCatalog.Find(WhatsNewUi.CurrentVersion);
         if (!WhatsNewModalState.ShouldAutoShow(
                 CurrentWhatsNewState(manual: true, ignoreShellModals: true), content))
             return;
 
-        _whatsNewReturnSection = _settingsSection;
         _profilesOpen = false;
         _whatsNewContent = content;
         _whatsNewManual = true;
@@ -437,7 +449,6 @@
     {
         if (!_whatsNewOpen) return;
         bool manual = _whatsNewManual;
-        ReTran_App.Core.SettingsSection returnSection = _whatsNewReturnSection;
         try
         {
             WhatsNewUi.MarkCurrentSeen();
@@ -450,13 +461,12 @@
         CloseWhatsNewWithoutSeen();
         if (explore)
         {
-            _settingsReturnFocus = null;
+            if (!manual) _settingsReturnFocus = _settingsTrigger;
             OpenSettings(ReTran_App.Core.SettingsSection.Appearance);
         }
         else if (manual)
         {
-            _settingsReturnFocus = null;
-            OpenSettings(returnSection);
+            OpenSettings(ReTran_App.Core.SettingsSection.System);
         }
     }
 
@@ -465,7 +475,6 @@
         _whatsNewOpen = false;
         _whatsNewManual = false;
         _whatsNewContent = null;
-        _whatsNewReturnSection = ReTran_App.Core.SettingsSection.System;
     }
 
     private void OnProfilesSheetKeyDown(KeyboardEventArgs e)
@@ -558,6 +567,7 @@
 
     public void Dispose()
     {
+        ++_whatsNewRequestRevision;
         Toast.ToastAdded -= OnToastAdded;
         UpdateUi.UpdateFound -= OnUpdateFound;
         UpdateUi.StateChanged -= OnWhatsNewGateChanged;

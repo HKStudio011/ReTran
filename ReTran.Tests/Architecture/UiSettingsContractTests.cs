@@ -597,6 +597,202 @@ public class UiSettingsContractTests
         Assert.Equal(SettingsSection.System, settings.Attributes.GetValueOrDefault("ActiveSection"));
     }
 
+    [Theory]
+    [InlineData("close")]
+    [InlineData("close-reopen")]
+    [InlineData("profiles")]
+    [InlineData("section")]
+    public async Task WhatsNewManual_DeferredFlush_StaleContinuationDoesNotReplaceNewerShellState(
+        string action)
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.WhatsNew.LastSeenVersion = FakeCurrentVersion;
+        MainLayout layout = await fx.RenderLayoutAsync();
+        await OpenSystemSettingsFromTriggerAsync(fx, layout);
+        SettingsPanel panel = fx.Renderer.Components.OfType<SettingsPanel>().Last();
+        var flush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await fx.SetFieldAsync(panel, "_appearancePendingSave", flush.Task);
+
+        Task manualRequest = ClickManualWhatsNewAsync(fx);
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+        {
+            switch (action)
+            {
+                case "close":
+                    SettingsModalContract.InvokePrivate(layout, "CloseSettings");
+                    break;
+                case "close-reopen":
+                    SettingsModalContract.InvokePrivate(layout, "CloseSettings");
+                    SettingsModalContract.InvokePrivate(layout, "OpenSettings", SettingsSection.System);
+                    break;
+                case "profiles":
+                    SettingsModalContract.InvokePrivate(layout, "OpenProfiles");
+                    break;
+                case "section":
+                    SettingsModalContract.InvokePrivate(
+                        layout, "OnSettingsSectionChanged", SettingsSection.Appearance);
+                    break;
+            }
+            SettingsModalContract.InvokePrivate(layout, "StateHasChanged");
+        });
+        Assert.False(manualRequest.IsCompleted);
+
+        flush.TrySetResult();
+        await manualRequest;
+
+        RequireWhatsNew(layout, open: false);
+        Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
+        if (action == "profiles")
+        {
+            Assert.True(SettingsModalContract.GetPrivateField<bool>(layout, "_profilesOpen"));
+            RequireSettings(layout, open: false);
+        }
+        else if (action == "close")
+        {
+            RequireSettings(layout, open: false);
+            Assert.False(SettingsModalContract.GetPrivateField<bool>(layout, "_profilesOpen"));
+        }
+        else
+        {
+            SettingsComponentFrame settings = RequireSettings(layout, open: true);
+            SettingsSection expected = action == "section"
+                ? SettingsSection.Appearance : SettingsSection.System;
+            Assert.Equal(expected, settings.Attributes.GetValueOrDefault("ActiveSection"));
+        }
+    }
+
+    [Fact]
+    public async Task WhatsNewManual_DeferredFlushAndRelease_PreservesTriggerAndReturnsSystem()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.WhatsNew.LastSeenVersion = FakeCurrentVersion;
+        MainLayout layout = await fx.RenderLayoutAsync();
+        await OpenSystemSettingsFromTriggerAsync(fx, layout);
+        ElementReference originalTrigger = SettingsModalContract.GetPrivateField<ElementReference>(
+            layout, "_settingsTrigger");
+        Assert.False(string.IsNullOrEmpty(originalTrigger.Id));
+        var settingsModal = fx.Renderer.Components.OfType<SettingsModal>().Single();
+        string oldSettingsOwner = SettingsModalContract.GetPrivateField<string>(
+            settingsModal, "_activeFocusOwner");
+        SettingsPanel panel = fx.Renderer.Components.OfType<SettingsPanel>().Last();
+        var flush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await fx.SetFieldAsync(panel, "_appearancePendingSave", flush.Task);
+        var releaseStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondReleaseStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStarts = 0;
+        fx.JsModule.BeforeCall = async identifier =>
+        {
+            if (identifier != "releaseFocus") return;
+            if (Interlocked.Increment(ref releaseStarts) == 2) secondReleaseStarted.TrySetResult();
+            releaseStarted.TrySetResult();
+            await releaseGate.Task;
+        };
+
+        Task manualRequest = ClickManualWhatsNewAsync(fx);
+        await fx.Renderer.Dispatcher.InvokeAsync(() => { });
+        Assert.False(manualRequest.IsCompleted);
+        flush.TrySetResult();
+        await manualRequest;
+        await WaitForWhatsNewAsync(fx, layout, open: true);
+        await releaseStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        var whatsNewModal = fx.Renderer.Components.OfType<WhatsNewModal>().Single();
+        await fx.WaitUntilAsync(() =>
+            SettingsModalContract.GetPrivateField<bool>(whatsNewModal, "_trapActive"));
+
+        SettingsComponentFrame whatsNew = RequireWhatsNew(layout, open: true);
+        await fx.Renderer.Dispatcher.InvokeAsync(async () =>
+            await SettingsModalContract.InvokeHandlerAsync(
+                whatsNew.Attributes["Dismissed"], new MouseEventArgs()));
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokePrivate(layout, "StateHasChanged"));
+        await fx.WaitUntilAsync(() =>
+            SettingsModalContract.GetPrivateField<bool>(settingsModal, "_trapActive"));
+        SettingsComponentFrame reopened = RequireSettings(layout, open: true);
+        Assert.Equal(SettingsSection.System, reopened.Attributes.GetValueOrDefault("ActiveSection"));
+        Assert.Equal(originalTrigger.Id,
+            ((ElementReference?)reopened.Attributes.GetValueOrDefault("ReturnFocus"))?.Id);
+        string newSettingsOwner = SettingsModalContract.GetPrivateField<string>(
+            settingsModal, "_activeFocusOwner");
+        Assert.NotEqual(oldSettingsOwner, newSettingsOwner);
+        Assert.DoesNotContain(fx.JsModule.RuntimeCalls, IsDirectFocusCall);
+        await secondReleaseStarted.Task.WaitAsync(
+            TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        releaseGate.TrySetResult();
+        await fx.WaitUntilAsync(() => fx.JsModule.Calls.Count(call => call.Name == "releaseFocus") >= 2);
+        Assert.Single(fx.JsModule.Calls, call => call.Name == "releaseFocus" &&
+            Equals(call.Args[0], oldSettingsOwner));
+        Assert.DoesNotContain(fx.JsModule.RuntimeCalls, IsDirectFocusCall);
+
+        await CloseSettingsFromCallbackAsync(fx, layout, originalTrigger.Id);
+        Assert.Equal(SettingsSection.System,
+            SettingsModalContract.GetPrivateField<SettingsSection>(layout, "_settingsSection"));
+        Assert.Contains(fx.JsModule.RuntimeCalls, call => IsDirectFocusCall(call) &&
+            call.Args.Any(argument => argument is ElementReference element &&
+                element.Id == originalTrigger.Id));
+        AssertNoBodyOrInvalidFocus(fx.JsModule.RuntimeCalls);
+    }
+
+    [Fact]
+    public async Task WhatsNewAuto_CtaWithDeferredTrapAndRelease_UsesConnectedSettingsTrigger()
+    {
+        await using var fx = new SettingsTestHarness();
+        MainLayout layout = await fx.RenderLayoutAsync();
+        RequireWhatsNew(layout, open: true);
+        var initialWhatsNew = fx.Renderer.Components.OfType<WhatsNewModal>().Single();
+        await fx.WaitUntilAsync(() =>
+            SettingsModalContract.GetPrivateField<bool>(initialWhatsNew, "_trapActive"));
+        ElementReference settingsTrigger = SettingsModalContract.GetPrivateField<ElementReference>(
+            layout, "_settingsTrigger");
+        Assert.False(string.IsNullOrEmpty(settingsTrigger.Id));
+        var releaseStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var trapStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var trapGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.JsModule.BeforeCall = async identifier =>
+        {
+            if (identifier == "releaseFocus")
+            {
+                releaseStarted.TrySetResult();
+                await releaseGate.Task;
+            }
+            if (identifier == "trapFocus")
+            {
+                trapStarted.TrySetResult();
+                await trapGate.Task;
+            }
+        };
+
+        SettingsComponentFrame whatsNew = RequireWhatsNew(layout, open: true);
+        await fx.Renderer.Dispatcher.InvokeAsync(async () =>
+            await SettingsModalContract.InvokeHandlerAsync(
+                whatsNew.Attributes["AppearanceRequested"], new MouseEventArgs()));
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokePrivate(layout, "StateHasChanged"));
+        SettingsComponentFrame settings = RequireSettings(layout, open: true);
+        Assert.Equal(SettingsSection.Appearance, settings.Attributes.GetValueOrDefault("ActiveSection"));
+        Assert.Equal(settingsTrigger.Id,
+            ((ElementReference?)settings.Attributes.GetValueOrDefault("ReturnFocus"))?.Id);
+        await releaseStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await trapStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.DoesNotContain(fx.JsModule.RuntimeCalls, IsDirectFocusCall);
+
+        releaseGate.TrySetResult();
+        await fx.WaitUntilAsync(() => fx.JsModule.Calls.Any(call => call.Name == "releaseFocus"));
+        Assert.DoesNotContain(fx.JsModule.RuntimeCalls, IsDirectFocusCall);
+        trapGate.TrySetResult();
+        var settingsModal = fx.Renderer.Components.OfType<SettingsModal>().Single();
+        await fx.WaitUntilAsync(() =>
+            SettingsModalContract.GetPrivateField<bool>(settingsModal, "_trapActive"));
+
+        await CloseSettingsFromCallbackAsync(fx, layout, settingsTrigger.Id);
+        Assert.Contains(fx.JsModule.RuntimeCalls, call => IsDirectFocusCall(call) &&
+            call.Args.Any(argument => argument is ElementReference element &&
+                element.Id == settingsTrigger.Id));
+        AssertNoBodyOrInvalidFocus(fx.JsModule.RuntimeCalls);
+    }
+
     [Fact]
     public async Task SettingsShell_ActiveSectionChange_DoesNotCreateANewSettingsGeneration()
     {
@@ -1498,6 +1694,57 @@ public class UiSettingsContractTests
             SettingsModalContract.InvokePrivate(layout, "StateHasChanged"));
     }
 
+    private static async Task OpenSystemSettingsFromTriggerAsync(
+        SettingsTestHarness fx,
+        MainLayout layout)
+    {
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+        {
+            SettingsModalContract.InvokePrivate(layout, "OpenSettings");
+            SettingsModalContract.InvokePrivate(layout, "StateHasChanged");
+        });
+        await fx.WaitUntilAsync(() => fx.Renderer.Components.OfType<SettingsPanel>().Any());
+        await OpenSettingsSectionAsync(fx, layout, SettingsSection.System);
+        var settingsModal = fx.Renderer.Components.OfType<SettingsModal>().Single();
+        await fx.WaitUntilAsync(() =>
+            SettingsModalContract.GetPrivateField<bool>(settingsModal, "_trapActive"));
+    }
+
+    private static async Task CloseSettingsFromCallbackAsync(
+        SettingsTestHarness fx,
+        MainLayout layout,
+        string returnFocusId)
+    {
+        // The custom renderer does not attach a JS context to @ref; preserve the production ID
+        // while making that same trigger connected for the explicit restore assertion.
+        var connectedTrigger = new ElementReference(
+            returnFocusId, new WebElementReferenceContext(new FakeJsRuntime(fx.JsModule)));
+        await fx.Renderer.Dispatcher.InvokeAsync(() => typeof(MainLayout)
+            .GetField("_settingsReturnFocus", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(layout, connectedTrigger));
+        SettingsComponentFrame settings = RequireSettings(layout, open: true);
+        await fx.Renderer.Dispatcher.InvokeAsync(async () =>
+            await SettingsModalContract.InvokeHandlerAsync(
+                settings.Attributes["Closed"], new MouseEventArgs()));
+        await fx.WaitUntilAsync(() =>
+            !SettingsModalContract.GetPrivateField<bool>(layout, "_settingsOpen"));
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokePrivate(layout, "StateHasChanged"));
+        await fx.WaitUntilAsync(() => fx.JsModule.RuntimeCalls.Any(IsDirectFocusCall));
+    }
+
+    private static bool IsDirectFocusCall(JsCall call) =>
+        call.Name.Contains("focus", StringComparison.OrdinalIgnoreCase);
+
+    private static void AssertNoBodyOrInvalidFocus(IEnumerable<JsCall> calls)
+    {
+        Assert.DoesNotContain(calls, call => IsDirectFocusCall(call) &&
+            call.Args.Any(argument => argument is null
+                || argument is string text && (string.IsNullOrWhiteSpace(text) ||
+                    string.Equals(text, "body", StringComparison.OrdinalIgnoreCase))
+                || argument is ElementReference element && string.IsNullOrEmpty(element.Id)));
+    }
+
     private static async Task OpenSettingsSectionAsync(
         SettingsTestHarness fx,
         MainLayout layout,
@@ -2094,6 +2341,7 @@ public class UiSettingsContractTests
     private sealed class FakeJsModule : IJSObjectReference
     {
         public List<JsCall> Calls { get; } = [];
+        public List<JsCall> RuntimeCalls { get; } = [];
         public Func<string, Task>? BeforeCall { get; set; }
         public bool HonorAppearanceOwner { get; set; }
         private long _currentAppearanceOwner = -1;
@@ -2123,10 +2371,12 @@ public class UiSettingsContractTests
 
     private sealed class FakeJsRuntime(FakeJsModule module) : IJSRuntime
     {
-        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
-            ValueTask.FromResult(identifier == "import"
-                ? (TValue)(object)module
-                : default(TValue)!);
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args)
+        {
+            if (identifier == "import") return ValueTask.FromResult((TValue)(object)module);
+            module.RuntimeCalls.Add(new JsCall(identifier, args ?? []));
+            return ValueTask.FromResult(default(TValue)!);
+        }
 
         public ValueTask<TValue> InvokeAsync<TValue>(
             string identifier, CancellationToken cancellationToken, object?[]? args) =>
