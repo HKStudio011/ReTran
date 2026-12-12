@@ -128,6 +128,49 @@ public class WhatsNewModalStateTests
     }
 
     [Fact]
+    public void ShouldAutoShow_CompleteLocalizationIncludingHeroAlt_IsEligible()
+    {
+        Assert.True(WhatsNewModalState.ShouldAutoShow(
+            State(),
+            LocalizationContent(),
+            LocalizationTable(),
+            LocalizationTable()));
+    }
+
+    [Theory]
+    [InlineData("vi", null, true)]
+    [InlineData("vi", null, false)]
+    [InlineData("vi", "", false)]
+    [InlineData("vi", "   ", false)]
+    [InlineData("en", null, true)]
+    [InlineData("en", null, false)]
+    [InlineData("en", "", false)]
+    [InlineData("en", "   ", false)]
+    public void ShouldAutoShow_MissingNullEmptyOrWhitespaceHeroAlt_IsNotEligible(
+        string language,
+        string? replacement,
+        bool missing)
+    {
+        Dictionary<string, string> vi = LocalizationTable();
+        Dictionary<string, string> en = LocalizationTable();
+        Dictionary<string, string> table = language == "vi" ? vi : en;
+        if (missing)
+        {
+            table.Remove("whatsNew.heroAlt");
+        }
+        else
+        {
+            table["whatsNew.heroAlt"] = replacement!;
+        }
+
+        Assert.False(WhatsNewModalState.ShouldAutoShow(
+            State(),
+            LocalizationContent(),
+            vi,
+            en));
+    }
+
+    [Fact]
     public void ShouldAutoShow_SetupNotReady_IsBlocked()
     {
         Assert.False(WhatsNewModalState.ShouldAutoShow(
@@ -277,6 +320,7 @@ public class WhatsNewModalStateTests
 
     private static Dictionary<string, string> LocalizationTable() => new()
     {
+        ["whatsNew.heroAlt"] = "Hero illustration",
         ["title"] = "Title",
         ["feature.title"] = "Feature",
         ["feature.body"] = "Feature body",

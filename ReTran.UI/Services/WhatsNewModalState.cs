@@ -54,6 +54,7 @@ public static class WhatsNewModalState
             || !Version.TryParse(content.Version, out _)
             || !string.Equals(content.Version, currentVersion, StringComparison.Ordinal)
             || !HasLocalizedText(content.TitleKey, vi, en)
+            || !HasLocalizedText("whatsNew.heroAlt", vi, en)
             || !HasLocalHero(content.HeroAssetPath)
             || content.Features is null
             || content.Features.Count is < 1 or > 3)
