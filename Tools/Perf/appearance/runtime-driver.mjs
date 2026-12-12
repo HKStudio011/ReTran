@@ -19,6 +19,7 @@ const results = [];
 const activeObs = new Set();
 const activeSse = new Set();
 const activeCdp = new Set();
+let memoryCollectSequence = 0;
 function check(name, pass, details) {
   const row = { name, pass: !!pass };
   if (details !== undefined) row.details = details;
@@ -137,7 +138,9 @@ async function upload(cdp, file) {
   await cdp.send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [] });
   await cdp.send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [file] });
   await waitFor(async () => (await readSettings()).wallpaperAssetId, 'wallpaper import persisted', 45000);
-  await delay(400);
+  await waitFor(() => cdp.eval(`document.querySelector('#appearance-wallpaper-input')?.disabled === false
+    && document.querySelector('#appearance-wallpaper-remove')?.disabled === false`),
+    'wallpaper import and cleanup finished', 45000);
 }
 async function setRange(cdp, selector, value, property) {
   await cdp.eval(`(() => { const e=document.querySelector(${JSON.stringify(selector)}); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(String(value))}); e.dispatchEvent(new Event('input',{bubbles:true})); })()`);
@@ -165,18 +168,27 @@ async function ensureMode(cdp, mode, blur = 8) {
 async function isRunning(cdp) {
   return cdp.eval(`/Dừng|Stop/i.test(document.querySelector('.rt-btn-run')?.innerText || '')`);
 }
-async function startPipeline(cdp, { shape = 'wide', legacy = false, empty = false, fps = 10 } = {}) {
+async function startPipeline(cdp, { shape = 'wide', legacy = false, empty = false, fps = 10, trace = null } = {}) {
+  const mark = async step => { if (trace) trace.push({ step, settings: await readSettings() }); };
+  await mark('beforeControl');
   await writeJson('control.json', { shape, legacy, empty });
+  await mark('afterControl');
   const settings = await readSettings();
   if (settings.captureFps !== fps) { settings.captureFps = fps; await writeSettings(settings); }
+  await mark('afterCaptureFps');
   await closeAppearance(cdp);
+  await mark('afterCloseAppearance');
   if (!await isRunning(cdp)) await click(cdp, `document.querySelector('.rt-btn-run')`);
+  await mark('afterRunClick');
   await waitFor(() => isRunning(cdp), 'pipeline running', 45000);
+  await mark('afterRunning');
   await waitFor(() => cdp.eval(`!!document.querySelector('.rt-frame-img')`), 'annotated preview', 20000);
+  await mark('afterPreview');
   if (await cdp.eval(`document.querySelector('.rt-rail-sec button[role="switch"]')?.getAttribute('aria-checked') === 'false'`)) {
     await click(cdp, `document.querySelector('.rt-rail-sec button[role="switch"]')`);
     await waitFor(() => cdp.eval(`document.querySelector('.rt-rail-sec button[role="switch"]')?.getAttribute('aria-checked') === 'true'`), 'native overlay enabled');
   }
+  await mark('afterOverlaySwitch');
 }
 async function stopPipeline(cdp) {
   if (await isRunning(cdp)) await click(cdp, `document.querySelector('.rt-btn-run')`);
@@ -359,6 +371,60 @@ async function runUploadProbe(cdp) {
   await writeJson(`upload-probe-${request.id}.json`, { states });
 }
 
+async function runNativeWindow() {
+  const mode = request.mode || 'frosted';
+  const blur = Number.isInteger(request.blur) ? request.blur : 8;
+  const output = `${evidence}\\native-window-${mode}-blur${blur}.json`;
+  let executionError = null;
+  try {
+    await execFileAsync('C:\\Harness\\appearancebench.exe',
+      ['native-window', mode, String(blur), evidence], { timeout: 240000, maxBuffer: 16 * 1024 * 1024 });
+  } catch (error) { executionError = String(error); }
+  const exists = await fs.access(output).then(() => true, () => false);
+  if (!exists) {
+    check(`real layered native ${mode} blur ${blur} produced evidence`, false, { executionError });
+    return;
+  }
+  const result = await readJson(output);
+  check(`real layered native ${mode} blur ${blur} full alpha/style/worker presentation gates`, result.allPassed === true, {
+    executionError,
+    fullOutsidePillAlphaPassed: result.fullOutsidePillAlphaPassed,
+    styleSpecificOutputPassed: result.styleSpecificOutputPassed,
+    nativeP95Passed: result.nativeP95Passed,
+    workerPresentationStats: result.workerPresentationStats,
+    captureOracle: result.captureOracle,
+  });
+}
+
+async function runNativeParity(cdp) {
+  await stopPipeline(cdp);
+  await ensureMode(cdp, 'off-nowall', 8);
+  await startPipeline(cdp, { legacy: true, fps: 10 });
+  const legacy = await waitFor(async () => {
+    const shot = await nativeCapture(`${request.id}-legacy`);
+    return shot.NonTransparentSamples > 0 ? shot : null;
+  }, 'native parity legacy render', 10000);
+  await stopPipeline(cdp);
+
+  await ensureMode(cdp, 'frosted', 8);
+  const sse = new SseRecorder(); await sse.start();
+  await startPipeline(cdp, { fps: 10 });
+  const active = await waitFor(() => sse.latest(frame => frame.boxes?.length === 60
+    && frame.appearance?.wallpaperUrl), 'native parity appearance frame');
+  const attempts = [];
+  let settled = null;
+  for (let index = 0; index < 20 && !settled; index++) {
+    const shot = await nativeCapture(`${request.id}-frosted-${String(index).padStart(2, '0')}`);
+    attempts.push(shot);
+    if (shot.Sha256 !== legacy.Sha256 && shot.ColoredSamples > 0) settled = shot;
+    else await delay(500);
+  }
+  check('actual native frosted wallpaper differs from legacy and renders colored pixels', !!settled,
+    { legacy, activeAppearance: active.appearance, attempts });
+  await writeJson(`native-parity-${request.id}.json`, { legacy, activeAppearance: active.appearance, attempts });
+  await stopPipeline(cdp); await sse.stop();
+}
+
 async function runCorrectness(cdp) {
   console.log('STEP correctness: stop stale session and open OBS');
   await stopPipeline(cdp);
@@ -377,7 +443,8 @@ async function runCorrectness(cdp) {
   const legacyObs = await obs.screenshot(`${request.id}-legacy-obs`);
   check('actual OBS fallback source renders', legacyObs.nonBlackSamples > 0, legacyObs);
   const legacyNative = await nativeCapture(`${request.id}-legacy-native`);
-  check('actual native legacy overlay renders', legacyNative.NonTransparentSamples > 0, legacyNative);
+  check('actual native legacy overlay renders through validated style-only PrintWindow oracle',
+    legacyNative.PrintWindow && legacyNative.Visible && legacyNative.NonTransparentSamples > 0, legacyNative);
   await stopPipeline(cdp);
   const emptyObs = await obs.screenshot(`${request.id}-empty-obs`);
   check('actual OBS empty payload clears scene', emptyObs.nonBlackSamples === 0, emptyObs);
@@ -400,7 +467,9 @@ async function runCorrectness(cdp) {
     && !serialized.includes('wallpaperPath') && !serialized.includes('assetId') && !serialized.includes('data:image')
     && active.appearance.wallpaperUrl === `/appearance/wallpaper?revision=${revision}`);
   const native = await nativeCapture(`${request.id}-frosted-native`);
-  check('actual native frosted overlay renders pixels', native.NonTransparentSamples > 0, native);
+  check('actual native frosted wallpaper differs from legacy through validated style-only PrintWindow oracle',
+    native.PrintWindow && native.Visible && native.Sha256 !== legacyNative.Sha256 && native.ColoredSamples > 0,
+    { native, legacySha256: legacyNative.Sha256, revision });
   const frostedObs = await obs.screenshot(`${request.id}-frosted-obs`);
   check('actual OBS frosted wallpaper renders', frostedObs.coloredSamples > 0, frostedObs);
 
@@ -516,6 +585,228 @@ async function measureWebView(cdp, durationMs = 12000) {
     metricsBefore: before.metrics, metricsAfter: after.metrics };
 }
 
+async function sampleAppCoreMemoryWindow(cdp, mode, side, window) {
+  const label = `${request.id}-${mode}-${side}${window}`;
+  const sampler = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+    'C:\\Task16\\sample-processes.ps1', '-Label', label, '-DurationMs', '6500'], { stdio: 'ignore' });
+  const samplerDone = new Promise(resolve => sampler.once('close', resolve));
+  await startPipeline(cdp, { fps: 10 });
+  await samplerDone;
+  await stopPipeline(cdp);
+  const sample = await readJson(`${evidence}\\perf-sample-${label}.json`);
+  const appCore = sample.Groups.find(group => group.Group === 'AppCore');
+  if (!appCore) throw new Error(`Missing AppCore process sample for ${label}`);
+  return { label, durationSeconds: sample.DurationSeconds, appCore,
+    failedSamples: sample.FailedSamples };
+}
+
+async function runAppCoreMemory(cdp) {
+  await stopPipeline(cdp);
+  const blur = request.blur ?? 8;
+  const modes = [];
+  for (const mode of ['off-nowall', 'off-wall', 'transparent', 'frosted']) {
+    const windows = [];
+    for (let window = 1; window <= 3; window++) {
+      await ensureMode(cdp, 'off-nowall', blur);
+      const baseline = await sampleAppCoreMemoryWindow(cdp, mode, 'baseline', window);
+      await ensureMode(cdp, mode, blur);
+      const current = await sampleAppCoreMemoryWindow(cdp, mode, 'current', window);
+      const privateDeltaBytes = current.appCore.PrivateEnd - baseline.appCore.PrivateEnd;
+      const rssDeltaBytes = current.appCore.RssEnd - baseline.appCore.RssEnd;
+      windows.push({ window, baseline, current, privateDeltaBytes, rssDeltaBytes,
+        matchedPrivateDeltaWithin64MiB: Math.max(0, privateDeltaBytes) <= 64 * 1048576 });
+    }
+    const modeEvidence = { mode, blur, windows,
+      matchedWindowCount: windows.length,
+      matchedPrivateDeltaWithin64MiB: windows.every(row => row.matchedPrivateDeltaWithin64MiB),
+      rssIsDiagnostic: true,
+      postGcRetainedMemoryProven: false,
+      memoryGateStatus: 'unproven: process sampling cannot establish a full GC and steady retained set in the actual App process' };
+    modes.push(modeEvidence);
+    check(`${mode} blur${blur}: three matched actual App+Core private deltas <=64 MiB`,
+      modeEvidence.matchedPrivateDeltaWithin64MiB,
+      windows.map(row => ({ window: row.window, privateDeltaBytes: row.privateDeltaBytes,
+        rssDeltaBytesDiagnostic: row.rssDeltaBytes })));
+    check(`${mode} blur${blur}: actual App+Core post-GC steady retained memory acceptance`, false, {
+      status: modeEvidence.memoryGateStatus,
+      limitation: 'Matched process windows are real App+Core lifecycle evidence, but are not a post-GC retained-memory proof.',
+    });
+  }
+  await writeJson(`appcore-memory-${request.id}.json`, { blur, modes, checks: results });
+}
+
+async function collectMemoryPair(tag) {
+  const suffix = `${request.id}-${tag}-${++memoryCollectSequence}`;
+  const appId = `app-${suffix}`;
+  const coreId = `core-${suffix}`;
+  const appResponse = `${evidence}\\app-memory-response-${appId}.json`;
+  const coreResponse = `${evidence}\\app-memory-response-${coreId}.json`;
+  await Promise.all([fs.rm(appResponse, { force: true }), fs.rm(coreResponse, { force: true })]);
+  await Promise.all([
+    writeJson('app-memory-control.json', { id: appId, action: 'collect' }),
+    writeJson('core-memory-control.json', { id: coreId, action: 'collect' }),
+  ]);
+  const [app, core] = await Promise.all([
+    waitFor(() => readJson(appResponse), `App full GC ${appId}`, 15000),
+    waitFor(() => readJson(coreResponse), `Core full GC ${coreId}`, 15000),
+  ]);
+  return { app, core,
+    managedBytes: app.managedAfterBytes + core.managedAfterBytes,
+    privateBytes: app.privateBytes64 + core.privateBytes64,
+    workingSetBytes: app.workingSet64 + core.workingSet64 };
+}
+
+async function settleMemoryPair(sse, tag) {
+  const samples = [];
+  for (let attempt = 1; attempt <= 6; attempt++) {
+    if (attempt > 1) {
+      const frameCount = sse.frames.length;
+      await waitFor(() => sse.frames.length > frameCount ? true : null,
+        `next frame before memory settling ${tag}`, 5000);
+    }
+    const sample = await collectMemoryPair(`${tag}-${attempt}`);
+    samples.push(sample);
+    if (samples.length > 1) {
+      const previous = samples.at(-2);
+      const managedDelta = Math.abs(sample.managedBytes - previous.managedBytes);
+      if (managedDelta <= 1048576) return { stable: true, sample, samples, managedDelta };
+    }
+  }
+  return { stable: false, sample: samples.at(-1), samples,
+    managedDelta: Math.abs(samples.at(-1).managedBytes - samples.at(-2).managedBytes) };
+}
+
+async function appearanceFileEvidence() {
+  const count = async directory => {
+    try { return (await fs.readdir(`${appearanceRoot}\\${directory}`)).filter(name => name.endsWith('.png')).length; }
+    catch { return 0; }
+  };
+  return { sources: await count('sources'), preparedVariants: await count('prepared'),
+    sessionCopies: await count('sessions') };
+}
+
+async function samplePostGcMemoryWindow(cdp, sse, mode, side, window) {
+  const startTrace = [];
+  await startPipeline(cdp, { fps: 10, trace: startTrace });
+  const expectedRevision = (await readSettings()).appearanceRevision;
+  const effectiveMode = side === 'baseline' ? 'off-nowall' : mode;
+  try {
+    await waitFor(() => {
+      const frame = sse.latest(candidate => candidate.boxes?.length === 60
+        && candidate.appearance?.revision === expectedRevision);
+      if (!frame) return null;
+      return effectiveMode === 'off-nowall'
+        ? (frame.appearance.wallpaperUrl === undefined ? frame : null)
+        : (frame.appearance.wallpaperUrl ? frame : null);
+    }, `${mode} ${side} effective frame before post-GC measurement`, 20000);
+  } catch (error) {
+    const latest = sse.frames.at(-1);
+    throw new Error(`${error}; settings=${JSON.stringify(await readSettings())}; startTrace=${JSON.stringify(startTrace)}; latestFrame=${JSON.stringify(latest)}`);
+  }
+  const start = await settleMemoryPair(sse, `${mode}-${side}${window}-start`);
+  const startFiles = await appearanceFileEvidence();
+  const label = `${request.id}-${mode}-${side}${window}-postgc`;
+  const sampler = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+    'C:\\Task16\\sample-processes.ps1', '-Label', label, '-DurationMs', '6500'], { stdio: 'ignore' });
+  const samplerDone = new Promise(resolve => sampler.once('close', resolve));
+  await samplerDone;
+  const end = await settleMemoryPair(sse, `${mode}-${side}${window}-end`);
+  const endFiles = await appearanceFileEvidence();
+  await stopPipeline(cdp);
+  const processSample = await readJson(`${evidence}\\perf-sample-${label}.json`);
+  const appCore = processSample.Groups.find(group => group.Group === 'AppCore');
+  if (!appCore) throw new Error(`Missing AppCore post-GC process sample for ${label}`);
+  return { start, end, startFiles, endFiles, processSample, startTrace,
+    appCore,
+    failedSamples: processSample.FailedSamples,
+    postGcRetainedMemoryProven: start.stable && end.stable };
+}
+
+async function readStableMemorySettings(mode) {
+  let previous = null;
+  let stable = 0;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const current = await readSettings();
+    const valid = mode === 'off-nowall'
+      ? !current.wallpaperAssetId
+      : !!current.wallpaperAssetId;
+    const signature = valid ? JSON.stringify([
+      current.wallpaperAssetId, current.appearanceRevision, current.appearanceGlass,
+      current.wallpaperBlur, current.captureFps,
+    ]) : null;
+    stable = signature && signature === previous ? stable + 1 : 0;
+    if (stable >= 4) return current;
+    previous = signature;
+    await delay(100);
+  }
+  throw new Error(`Appearance settings did not stabilize for ${mode}`);
+}
+
+async function ensureModeForMemory(cdp, mode, blur) {
+  const before = await readSettings();
+  await ensureMode(cdp, mode, blur);
+  const after = await readStableMemorySettings(mode);
+  if (mode !== 'off-nowall' && !after.wallpaperAssetId) {
+    throw new Error(`ensureMode(${mode}) returned without wallpaper; before=${JSON.stringify(before)}; after=${JSON.stringify(after)}`);
+  }
+  return { mode, before, after };
+}
+
+async function runAppCoreMemoryGc(cdp) {
+  await stopPipeline(cdp);
+  const blur = request.blur ?? 8;
+  const modes = [];
+  const selectedModes = request.modes ?? ['off-nowall', 'off-wall', 'transparent', 'frosted'];
+  const sse = new SseRecorder();
+  await sse.start();
+  try {
+    for (const mode of selectedModes) {
+      const windows = [];
+      const modeTransitions = [];
+      for (let window = 1; window <= 3; window++) {
+        modeTransitions.push(await ensureModeForMemory(cdp, 'off-nowall', blur));
+        const baseline = await samplePostGcMemoryWindow(cdp, sse, mode, 'baseline', window);
+        modeTransitions.push(await ensureModeForMemory(cdp, mode, blur));
+        const current = await samplePostGcMemoryWindow(cdp, sse, mode, 'current', window);
+        const managedDeltaBytes = current.end.sample.managedBytes - baseline.end.sample.managedBytes;
+        const postGcPrivateDeltaBytes = current.end.sample.privateBytes - baseline.end.sample.privateBytes;
+        const postGcRetainedMemoryProven = baseline.postGcRetainedMemoryProven
+          && current.postGcRetainedMemoryProven;
+        const managedDeltaWithin64MiB = Math.max(0, managedDeltaBytes) <= 64 * 1048576;
+        const postGcPrivateDeltaWithin64MiB = Math.max(0, postGcPrivateDeltaBytes) <= 64 * 1048576;
+        windows.push({ window, baseline, current, managedDeltaBytes, postGcPrivateDeltaBytes,
+          managedDeltaWithin64MiB, postGcPrivateDeltaWithin64MiB, postGcRetainedMemoryProven,
+          acceptancePassed: postGcRetainedMemoryProven && managedDeltaWithin64MiB
+            && postGcPrivateDeltaWithin64MiB });
+      }
+      const evidence = { mode, blur, windows, modeTransitions,
+        matchedWindowCount: windows.length,
+        stableToleranceBytes: 1048576,
+        postGcRetainedMemoryProven: windows.every(row => row.postGcRetainedMemoryProven),
+        acceptancePassed: windows.every(row => row.acceptancePassed),
+        memoryGateStatus: windows.every(row => row.postGcRetainedMemoryProven)
+          ? (windows.every(row => row.acceptancePassed) ? 'pass' : 'fail')
+          : 'unproven: full-GC samples did not stabilize in every actual App+Core window' };
+      modes.push(evidence);
+      check(`${mode} blur${blur}: actual App+Core post-GC steady retained memory <=64 MiB`,
+        evidence.acceptancePassed,
+        { status: evidence.memoryGateStatus, windows: windows.map(row => ({
+          window: row.window,
+          proven: row.postGcRetainedMemoryProven,
+          managedDeltaBytes: row.managedDeltaBytes,
+          postGcPrivateDeltaBytes: row.postGcPrivateDeltaBytes,
+          baselineManagedGrowthBytes: row.baseline.end.sample.managedBytes - row.baseline.start.sample.managedBytes,
+          currentManagedGrowthBytes: row.current.end.sample.managedBytes - row.current.start.sample.managedBytes,
+          baselinePrivateGrowthBytesDiagnostic: row.baseline.end.sample.privateBytes - row.baseline.start.sample.privateBytes,
+          currentPrivateGrowthBytesDiagnostic: row.current.end.sample.privateBytes - row.current.start.sample.privateBytes,
+        })) });
+    }
+  } finally {
+    await sse.stop();
+  }
+  await writeJson(`appcore-memory-gc-${request.id}.json`, { blur, modes, checks: results });
+}
+
 async function runPerformance(cdp) {
   await stopPipeline(cdp);
   const blur = request.blur ?? 8;
@@ -581,8 +872,8 @@ async function runPerformance(cdp) {
     mode.obsDecodedPlusGpuEstimateBytes = mode.obsDecodedBytes + mode.obsGpuEstimateBytes;
     check(`${mode.mode} blur${blur}: scripted App+Core delta <=0.5 logical core @10fps`,
       mode.appCoreDeltaLogicalCores <= .5, mode.appCoreDeltaLogicalCores);
-    // Sequential process RSS is diagnostic only: GC/JIT noise exceeds the 64 MiB gate between runs.
-    // The actual memory gate uses the matched legacy warm baseline in AppearanceVerificationHarness.Renderer.
+    // Sequential process RSS is diagnostic only. Actual App+Core acceptance requires appcore-memory;
+    // matched process windows are evidence, but post-GC steady retained memory remains unproven.
     check(`${mode.mode} blur${blur}: OBS decoded+GPU estimate <=64 MiB`,
       mode.obsDecodedPlusGpuEstimateBytes <= 64 * 1048576, mode.obsDecodedPlusGpuEstimateBytes);
   }
@@ -751,13 +1042,19 @@ try {
     await execFileAsync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\Task16\\diagnose.ps1'], { timeout: 180000 });
   } else if (request.action === 'shutdown') {
     await execFileAsync('shutdown.exe', ['/s', '/f', '/t', '0']);
+  } else if (request.action === 'native-window') {
+    await runNativeWindow();
   } else {
     cdp = await appCdp();
   }
   if (request.action === 'diagnose') { /* evidence is written by diagnose.ps1 */ }
   else if (request.action === 'shutdown') { /* disposable sandbox requested its own shutdown */ }
+  else if (request.action === 'native-window') { /* real native-only probe; no App/OBS/WebView capture */ }
   else if (request.action === 'probe') await runProbe(cdp);
   else if (request.action === 'upload-probe') await runUploadProbe(cdp);
+  else if (request.action === 'native-parity') await runNativeParity(cdp);
+  else if (request.action === 'appcore-memory') await runAppCoreMemory(cdp);
+  else if (request.action === 'appcore-memory-gc') await runAppCoreMemoryGc(cdp);
   else if (request.action === 'correctness') await runCorrectness(cdp);
   else if (request.action === 'perf') await runPerformance(cdp);
   else if (request.action === 'obs-latency') await runObsLatency(cdp);

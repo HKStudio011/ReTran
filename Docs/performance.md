@@ -1365,9 +1365,9 @@ Raw evidence: `%LOCALAPPDATA%\Temp\opencode\retran-task10-runtime{2,3,4}\Evidenc
 
 ### Cross-surface và runtime correctness
 
-`cross-surface.json` có `allPassed=true` cho Off/no-wallpaper, Off+wallpaper, Transparent và Frosted tại revision 42: 60 boxes, alpha ngoài pill, square/resize content rect, missing/corrupt fallback và preview/native goldens đều pass. Browser/OBS không được suy từ golden GDI+; chúng được kiểm riêng dưới đây.
+Bản `cross-surface.json` ban đầu có `allPassed=true` cho cả bốn modes, nhưng review xác định oracle chỉ kiểm bốn góc, revision/count/JPEG size nên không đủ chứng minh full-mask/pixel parity. Không dùng kết quả cũ để chốt; oracle đầy đủ và kết quả mới nằm ở fix round phía dưới. Browser/OBS không được suy từ golden GDI+.
 
-`result-correctness4.json` có `ok=true`, **20/20 checks pass**: legacy payload → Off, empty frame clear, native và OBS render thật, exact immutable session bytes, SSE whitelist, replace/remove giữ session, late OBS reload, next Start dùng revision mới, square 1080×1080 và missing/corrupt source → no wallpaper + HTTP 404.
+`result-correctness4.json` có `ok=true`, **20/20 checks pass** cho legacy payload → Off, empty frame clear, exact immutable session bytes, SSE whitelist, replace/remove giữ session, late OBS reload, next Start dùng revision mới, square 1080×1080 và missing/corrupt fallback. Hai native checks trong bản này là false-positive vì `PrintWindow(0)` trả cùng opaque bitmap cho legacy/Frosted; chúng không còn được tính là native parity/alpha evidence.
 
 Các failed samples trước đó được giữ và phân loại như sau:
 
@@ -1377,9 +1377,9 @@ Các failed samples trước đó được giữ và phân loại như sau:
 
 ### Renderer fixture với matched legacy warm baseline
 
-Mỗi số Core dưới đây tổng hợp ba batch liên tiếp; native có 450 draws/mode. Memory delta là `max(0, currentWarm - matchedLegacyWarm)` sau forced GC **trong cùng process**, không tính baseline capture/JPEG/GDI allocations từ process start vào Appearance.
+Mỗi số Core dưới đây tổng hợp ba batch liên tiếp; cột native cũ là **450 off-screen `DrawFrame` calls/mode**, không phải real layered-window worker/presentation. Memory delta là `max(0, currentWarm - matchedLegacyWarm)` sau forced GC **trong cùng process**, chỉ là microbenchmark và không chứng minh actual App+Core steady retained memory.
 
-| Mode | Core avg (ms) | Core p95 (ms) | Native p95 (ms) | Appearance CPU delta (logical core @10 fps) | Working-set delta (bytes) | Kết quả |
+| Mode | Core avg (ms) | Core p95 (ms) | Off-screen DrawFrame p95 (ms) | Appearance CPU delta (logical core @10 fps) | Working-set delta (bytes) | Kết quả microbenchmark |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Off/no-wallpaper, blur 0 | 14,9759 | 19,3855 | **11,1054** | -0,0608 | 208.896 | PASS |
 | Off+wallpaper, blur 8 | 21,9879 | 28,7725 | **23,8662** | 0,1561 | 26.267.648 | PASS |
@@ -1403,7 +1403,7 @@ Ban đầu harness dùng p95 của **100 requests `GetSourceScreenshot` 1920×10
 - Off/no-wallpaper cũng fail full-PNG proxy ở loạt blur 2 dù blur không được sử dụng. Đây là tín hiệu background/transport variance, không phải bằng chứng riêng blur làm chậm renderer.
 - Không có background game/streaming load admission. Không xóa hoặc chọn lại các batch `perf1`, `perf-blur4`, `perf-blur2`; chúng là failed screenshot-proxy samples, không còn được gọi là direct-renderer measurements.
 
-### Root cause: PNG encode/scale, không phải Browser Source render vượt 100 ms
+### Root cause của screenshot-proxy: PNG encode/scale; script+layout vẫn dưới 100 ms
 
 User chọn điều tra đường OBS mà **không đổi ngưỡng 100 ms**. Harness mở CEF CDP loopback trong disposable sandbox, đo Browser Source khi không có screenshot load và bọc native `EventSource.onmessage` bằng test-only injected probe. `scriptMs` gồm JSON/payload + DOM render; `script+layoutMs` thêm forced style/layout. Probe không sửa production file và không bao toàn bộ GPU paint/raster.
 
@@ -1414,9 +1414,9 @@ User chọn điều tra đường OBS mà **không đổi ngưỡng 100 ms**. Ha
 | Off/no-wallpaper | 17,70 | **20,20 / 25,20** | 100,3976 | 38,1128 | 41,9723 |
 | Frosted, blur 8 | 23,00 | **29,10 / 34,30** | 139,5804 | 44,0616 | 51,6531 |
 
-`obs-latency1` bổ sung đối chứng: full PNG p95 115,1065/116,8948 ms, PNG half 34,7030/34,8179 ms, JPEG full 42,3322/46,4209 ms; `JSON.parse` p95 khoảng 1 ms. `SaveSourceScreenshot` p95 140,6715/162,7954 ms, chậm hơn Get vì còn file I/O. Trong cửa sổ 10 giây không screenshot, `TaskDuration` là 2,6217 s Off và 3,3004 s Frosted (~26/33 ms mỗi frame). Vì vậy bottleneck của failed proxy là **full-size PNG encode/scale**, không phải Browser Source render và cũng không phải WebSocket/base64 parse.
+`obs-latency1` bổ sung đối chứng: full PNG p95 115,1065/116,8948 ms, PNG half 34,7030/34,8179 ms, JPEG full 42,3322/46,4209 ms; `JSON.parse` p95 khoảng 1 ms. `SaveSourceScreenshot` p95 140,6715/162,7954 ms, chậm hơn Get vì còn file I/O. Trong cửa sổ 10 giây không screenshot, `TaskDuration` là 2,6217 s Off và 3,3004 s Frosted (~26/33 ms mỗi frame). Vì vậy failed proxy bị chi phối bởi **full-size PNG encode/scale**. Kết luận được giới hạn ở steady-state script+layout và WebSocket/base64 parse; probe **không đo GPU paint/raster và không bao async wallpaper decode/onload render**, nên không phải end-to-end Browser Source acceptance.
 
-### Corrected direct-renderer acceptance — blur 8 PASS
+### Corrected steady-state script+layout acceptance — blur 8 (không phải end-to-end OBS)
 
 Ngưỡng **100 ms không đổi**. Phép đo được sửa từ screenshot-transport proxy sang Browser Source `script+layout p95`, yêu cầu ít nhất 100 samples và không probe error. Full-PNG latency vẫn được đo 20 mẫu/mode và giữ trong JSON như transport diagnostic; nó không bị xóa hoặc ghi thành pass.
 
@@ -1429,13 +1429,100 @@ Ngưỡng **100 ms không đổi**. Phép đo được sửa từ screenshot-tra
 | Transparent+wallpaper | 23,9598 / 23,5120 / 23,3389 | **21,90 PASS** | 103,1680 | 31,70 PASS | 0,0610 PASS |
 | Frosted+wallpaper | 24,6895 / 23,0053 / 24,4073 | **21,70 PASS** | 105,6367 | 31,70 PASS | 0,0648 PASS |
 
-- OBS decoded+GPU estimate vẫn 24.883.200 bytes/mode, dưới 64 MiB. Memory gate dùng matched legacy warm baseline trong bảng renderer phía trên, không dùng sequential RSS endpoint.
+- OBS decoded+GPU estimate vẫn 24.883.200 bytes/mode, dưới 64 MiB. Matched legacy warm delta trong bảng renderer chỉ là microbenchmark; actual App+Core memory acceptance phải đọc fix round phía dưới, không được suy ra từ con số này.
 - Sequential RSS endpoint của `perf-render8c` là 0 / 53.661.696 / 30.093.312 / -6.094.848 bytes. Riêng Off+wallpaper từng có các endpoint -18.489.344 / 27.889.664 / 74.788.864 / 80.166.912 bytes qua các run, trong khi matched warm delta ổn định 26.267.648 bytes. Biên độ endpoint lớn hơn gate và không tương quan mode, nên nó chỉ là diagnostic; raw vẫn nằm trong `performance-perf-render8c-summary.json`.
 - `perf-render8` giữ một failed RSS-endpoint proxy (80.166.912 bytes) dù direct-renderer checks đều pass. `perf-render8b` bị upload timeout và CEF cleanup giữ Node tới timeout; upload probe sau đó thành công, cleanup đã sửa, và `perf-render8c` là run đầy đủ hợp lệ. Không tính run bị interrupt là pass.
 
-**Quyết định:** với phép đo đúng vùng renderer và cùng ngưỡng acceptance, **blur 8 px vượt toàn bộ Core/native/WebView/OBS/CPU/memory gates**. Không cần hạ 4/2 px; các failed 4/2 screenshot-proxy samples vẫn được giữ. Đây vẫn là quiet fixture, **không phải game + streaming pass**, không bao GPU paint/raster end-to-end và không thay đổi open item tổng RAM OCR sidecar.
+**Quyết định trước review (đã thu hồi):** bản ban đầu từng ghi blur 8 px vượt toàn bộ gates. Independent review bác native correctness/performance và memory evidence nên kết luận đó không còn hiệu lực. Blur 8 vẫn là candidate; đọc fix round phía dưới. Các failed 4/2 screenshot-proxy samples vẫn được giữ. Đây vẫn là quiet fixture, **không phải game + streaming pass**, không bao GPU paint/raster end-to-end và không thay đổi open item tổng RAM OCR sidecar.
 
 Raw evidence: `%LOCALAPPDATA%\Temp\opencode\appearance-task16\cross-surface.json`, `renderer-*.json`, `runtime\result-correctness{2,3,4}.json`, `runtime\result-perf1.json`, `runtime\result-perf-blur4.json`, `runtime\result-perf-blur2.json`, `runtime\result-perf-render8{,b,c}.json`, `runtime\obs-latency-obs-latency{1,2}.json`, `runtime\performance-*`, `runtime\core\core-session-*.json` và toàn bộ OBS/native PNG cùng thư mục. Các file `response-diagnose*.log*` giữ cả những probe bị timeout/lỗi thu evidence; chúng không được tính là application performance failures.
+
+### T016 fix round 1 (2026-12-12): native oracle thật và memory gate chưa đạt
+
+#### Root causes đã xác định
+
+1. **Bốn native-parity failures ban đầu là capture-oracle failure, không phải bằng chứng production render failure.** `result-native-parity1.json`…`4.json` đều `ok=false`, response exit 1. Cả legacy và mọi Frosted attempt có cùng SHA-256 `64940725289855ADA26C0ABB36C770BD90E6D0D9039F08FFBAEAC57EBB8DF20F`, `Alpha00=255`, `NonTransparentSamples=4940`, `ColoredSamples=0`; active revision lần lượt 2/2/2/6. Nguyên nhân là `PrintWindow(0)` trên layered window trả opaque bitmap không dùng được cho style hay alpha.
+2. Đổi tối thiểu sang `PW_RENDERFULLCONTENT` (`PrintWindow` flags 2) làm style oracle hoạt động trên cùng production App/native surface: `native-parity5` `ok=true`, response exit 0; legacy SHA-256 `ADE79CEF…B06`, Frosted `DADD7476…FE8`, Frosted `ColoredSamples=320`. `native-parity6` lặp lại trên production HEAD sạch cũng `ok=true`, exit 0; legacy `0B9997F3…660D`, Frosted `9481C449…A46A`, `ColoredSamples=466`, `AlphaChannelUsable=false`. Alpha vẫn 255 nên các batch này **chỉ chứng minh style**, không chứng minh alpha ngoài pill.
+3. Các lỗi tiếp theo là harness/oracle, được giữ riêng khỏi production:
+   - `native-window-frosted8-1`: không có JSON; `native-window-frosted8-2`: Sandbox còn binary cũ không có action; không có số đo hợp lệ.
+   - `native-window-frosted8-3`: overlay nằm sau backdrop; style/legacy/empty cùng hash, worker p95 20,1955 ms, không pass.
+   - `native-window-frosted8-4`…`7`: composite còn App/native surface khác xen vào, `missingChanges=53058`, `outsideChanges=0`; p95 lần lượt 20,5211 / 22,8850 / 18,6597 / 18,0333 ms. Không dùng các batch này làm alpha evidence.
+   - `native-window-frosted8-8`: native-only JSON đạt alpha/style/p95 30,7091 ms nhưng bootstrap trả `exitCode=null`; lỗi response bookkeeping, được sửa trước ladder2 và không tính là response pass hoàn chỉnh.
+   - Toàn bộ `native-window-ladder…` đợt 1 bị readiness race: capture trước async wallpaper load. `native-window-ladder8-off-wall`, `native-window-ladder4-off-wall`, `native-window-ladder2-off-wall` có `styleLegacyDifferentPixels=0`, `allPassed=false`; p95 lần lượt 18,1849 / 19,2177 / 18,2632 ms. Các mode khác trong cùng ladder cũng không dùng làm final evidence vì oracle thiếu readiness wait.
+
+#### Real layered-window alpha/style/worker oracle
+
+Oracle mới chạy production `Win32OverlayHost` trong **native-only Sandbox**, không khởi động App, OBS hoặc WebView. `ReTranMenu` làm nền đen/trắng ngay dưới `ReTranOverlay`; chỉ đọc BGRA trong đúng bounds của overlay và không lưu ảnh. Union các pixel đổi giữa empty/style trên hai nền được so với toàn bộ expected alpha mask. `outsideChanges=0` và `missingChanges=0` là bắt buộc. Sau khi chờ đúng `_wallpaperCache.IsReady`, mỗi batch cũng đo 150 lần `host.Draw` → worker drain ngay sau `UpdateLayeredWindow`, target 15 fps.
+
+`native-window-ladder2-*`: **12/12 batches đạt alpha/style/native worker p95**, với response exit 0. Off/no-wallpaper giữ legacy (`styleLegacyDifferentPixels=0`); Off+wallpaper đổi 211.606 pixels so với legacy; Transparent/Frosted đổi 438.297 pixels. Mỗi batch đều có full outside-pill alpha mask sạch.
+
+| Blur | Off/no-wallpaper p95 (ms) | Off+wallpaper p95 (ms) | Transparent p95 (ms) | Frosted p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 10,8700 | 18,3615 | 18,0014 | 21,6727 |
+| 4 | 11,2173 | 28,0651 | 17,4930 | 25,7613 |
+| 2 | 10,4246 | 18,1938 | 18,7130 | 17,7230 |
+
+Đây là real layered worker/presentation evidence, thay cho kết luận native p95 từ off-screen `DrawFrame`. Các hashes style theo blur cũng khác nhau; không suy blur ladder từ cùng một bitmap.
+
+#### Cross-surface oracle và retention
+
+- `AppearanceCrossSurfaceGateTests` RED vì các oracle chưa tồn tại, sau đó GREEN: `allPassed` giờ phụ thuộc full alpha mask so với legacy, exact Core↔native 1280×720 pixel comparison, geometry/font-fit/tick equality và style-specific output; Off/no-wallpaper phải exact legacy pixels, các wallpaper modes phải khác legacy. Không còn pass từ corners hoặc JPEG/file size.
+- `AppearanceRetentionSmokeTests` RED vì smoke chưa tồn tại, sau đó GREEN. Real `AppWallpaperStore` + `OverlayState` + `OverlayFeedServer` chạy A→B→C với replace/remove và raw stalled HTTP response: late A bytes giữ exact sau replace/remove, chỉ B/C còn readable sau eviction, A vẫn tồn tại khi start+scene leases đã release nhưng OBS còn lease, physical copies **3→2** sau đóng OBS socket. Các unit tests được cite đúng phạm vi: `SessionCopies_RetainOnlyCurrentAndPrevious_AndRejectEvictedReads`, `SessionCopyEviction_DefersDeleteUntilSceneSessionAndObsReferencesFinish`, `Wallpaper_CompletedResponse_ReleasesStreamForDeferredDelete` và `Wallpaper_StalledResponse_ReleasesRetiredCopyWithoutBlockingPublisherOrCleanup`; smoke mới nối chúng thành một integration sequence thay vì chỉ gọi store riêng lẻ.
+
+#### Memory instrumentation và gate chưa đạt
+
+- Off/no-wallpaper không còn dùng hằng claims: harness đếm thật `sessionCopiesCreated=0` và `wallpaperCacheRequests=0` tại filesystem/cache-call boundaries, `assetAndCacheWorkPassed=true`. Renderer có ba matched legacy/current windows sau GC trong cùng process, nhưng vẫn đánh dấu `actualAppCoreRetainedMemoryProven=false` và `noSteadyGrowthProven=false`.
+- `appcore-memory-fix1` đo ba matched actual App+Core windows/mode ở 10 fps. Raw RSS chỉ là diagnostic; process private deltas (bytes) như sau:
+
+| Mode | Window 1 | Window 2 | Window 3 | Matched private gate |
+| --- | ---: | ---: | ---: | --- |
+| Off/no-wallpaper | 2.932.736 | 12.771.328 | -7.393.280 | ≤64 MiB, nhưng post-GC unproven |
+| Off+wallpaper | **113.008.640** | 27.516.928 | **65.363.968** | **FAIL: 2/3 windows >64 MiB** |
+| Transparent | 25.755.648 | 48.578.560 | 54.095.872 | ≤64 MiB, nhưng post-GC unproven |
+| Frosted | 43.343.872 | 2.195.456 | 52.326.400 | ≤64 MiB, nhưng post-GC unproven |
+
+Không có full-GC/steady-retained proof trong actual App process nên mọi post-GC acceptance vẫn `unproven`; riêng Off+wallpaper còn có matched private delta vượt ngưỡng. **Không chốt blur 8 px vượt toàn bộ gates và không đánh dấu T016 hoàn thành.** Native ladder không bù được memory failure.
+
+OBS giữ ngưỡng **100 ms** và kết quả steady-state script+layout trước đó. Không mở rộng thành end-to-end OBS gate: **GPU paint/raster và async wallpaper decode/onload render vẫn nằm ngoài probe**. Không có game + streaming, total-system-memory/VRAM, real OCR sidecar hoặc total App+Core+OBS memory acceptance claim.
+
+Raw fix-round JSON/text evidence nằm trong `%LOCALAPPDATA%\Temp\opencode\appearance-task16\runtime`: `result-native-parity{1,2,3,4,5,6}.json`, `native-window-*.json`, `response-native-window-*.json`, `appcore-memory-appcore-memory-fix1.json` và `perf-sample-appcore-memory-fix1-*.json`; cùng `%LOCALAPPDATA%\Temp\opencode\appearance-task16-fix1\cross-surface.json`, `retention-smoke.json` và `renderer-off-nowall-blur0.json`.
+
+### T016 memory follow-up (2026-12-12): post-GC oracle hợp lệ, blur 8 đạt
+
+Phần này **thay thế trạng thái BLOCKED ở fix round đầu** nhưng không xóa `appcore-memory-fix1` hay các batch lỗi sau đó. Hai mẫu Off+wallpaper >64 MiB trong `appcore-memory-fix1` không còn được diễn giải là production regression: oracle cũ đo cả import/normalize/decode và GC settling, đồng thời có predicate baseline sai.
+
+#### Accounting và harness root causes
+
+- Raw `appcore-memory-fix1` xác nhận `currentPrivateStart - baselinePrivateEnd` của Off+wallpaper là **89.067.520 / 4.558.848 / 40.890.368 bytes**, và growth trong chính current windows là **23.941.120 / 22.958.080 / 24.473.600 bytes**. Như vậy delta 113.008.640 và 65.363.968 bytes bao gồm import/normalize/decode và GC settling, không chỉ steady Appearance cache/retained memory. Không xóa hoặc hạ các con số này thành “noise”.
+- `gc8-1` fail `EBUSY` vì probe đọc command bằng `FileShare.Read`; probe đã đổi sang `FileShare.ReadWrite|Delete`.
+- `gc8-2` chứng minh Off/no-wallpaper post-GC pass rồi dừng ở Off+wallpaper. Các batch `gc8-3`…`gc8-6` là debug timeouts, không phải production memory failures: predicate dùng `mode=off-wall` cho cả **baseline Off/no-wallpaper**, nên chờ `wallpaperUrl` không bao giờ tồn tại. `effectiveMode = side === 'baseline' ? 'off-nowall' : mode` sửa đúng boundary. Upload cũng chờ busy/disabled kết thúc và appearance settings ổn định năm lần đọc, thay vì assetId+delay.
+
+#### Cơ chế post-GC thật, compiled out ở default/Release
+
+`AppearanceMemoryProbe` chỉ được compile khi `RetranAppearanceMemoryProbe=true`, trong output probe riêng. Nó phản hồi command `collect` bằng full `GC.Collect` + `WaitForPendingFinalizers` + `GC.Collect`, rồi ghi managed retained, `PrivateBytes64`, `WorkingSet64`, allocated bytes và generation counts của chính App/Core process. Không có hot-path logging. Core fixture dùng cùng probe trong assembly test-only. Default App unit test xác nhận type vắng mặt; Release reflection sau solution build trả `probeType=null`, `probeSample=null`.
+
+Mỗi window chờ effective SSE revision, rồi lấy các cặp mẫu cho tới khi **hai post-GC managed totals liên tiếp chênh ≤1 MiB**, có một SSE frame mới giữa hai lần đo. Chỉ khi cả start và end đều stable mới đặt `postGcRetainedMemoryProven=true`. Private/WorkingSet được đọc ngay sau cùng full-GC point nên unmanaged cache cũng nằm trong số đo; acceptance không dựa vào process-private delta một chiều. Ba matched baseline/current windows/mode vẫn bắt buộc và ngưỡng **64 MiB không đổi**.
+
+#### Blur 8 — `appcore-memory-gc8-8`, response exit 0
+
+| Mode | Window | Managed delta (bytes) | Post-GC private delta (bytes) | Proven/stable |
+| --- | ---: | ---: | ---: | --- |
+| Off/no-wallpaper | 1 | 8.771.440 | 2.818.048 | yes |
+| Off/no-wallpaper | 2 | -1.392 | -282.624 | yes |
+| Off/no-wallpaper | 3 | 142.928 | -458.752 | yes |
+| Off+wallpaper | 1 | 10.238.816 | 23.285.760 | yes |
+| Off+wallpaper | 2 | -82.584 | 10.665.984 | yes |
+| Off+wallpaper | 3 | -40.960 | 6.578.176 | yes |
+| Transparent | 1 | -341.504 | 1.961.984 | yes |
+| Transparent | 2 | -46.304 | 5.537.792 | yes |
+| Transparent | 3 | -442.960 | -2.830.336 | yes |
+| Frosted | 1 | 2.098.040 | 6.492.160 | yes |
+| Frosted | 2 | -2.477.120 | 2.707.456 | yes |
+| Frosted | 3 | 1.906.232 | 12.660.736 | yes |
+
+Cả bốn mode đều `memoryGateStatus=pass`, mọi start/end `stable=true`, mọi post-GC private delta đều dưới 64 MiB. `gc8-7-offwall` là focused GREEN trước đó với private deltas 38.825.984 / -7.716.864 / 4.313.088 bytes. Vì blur 8 đạt, **không chạy hạ 4/2 theo ladder rule**. Native ladder 8→4→2 trước đó vẫn giữ nguyên.
+
+`gc8-8` không phải long-run leak proof hay game + streaming admission. Số đo có thể chứa overhead của probe được opt-in, không chứng minh mọi unmanaged allocation ngoài process hoặc total system RAM/VRAM. OBS vẫn chỉ có steady-state script+layout với GPU paint/raster và async wallpaper decode/onload exclusions. Raw original `appcore-memory-fix1`, debug batches `gc8-1`…`gc8-6`, focused `gc8-7` và full `gc8-8` đều được giữ trong `%LOCALAPPDATA%\Temp\opencode\appearance-task16\runtime`.
 
 ### Full verification và self-contained publish
 

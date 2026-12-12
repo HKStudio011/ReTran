@@ -1,5 +1,18 @@
 $ErrorActionPreference = 'Stop'
 $evidence = 'C:\Evidence'
+$settingsPath = 'C:\Users\WDAGUtilityAccount\AppData\Local\ReTran\settings.json'
+if (Test-Path $settingsPath) { Copy-Item $settingsPath (Join-Path $evidence 'settings-current.json') -Force }
+$appearanceRoot = 'C:\Users\WDAGUtilityAccount\AppData\Local\ReTran\appearance'
+foreach ($kind in @('sources','prepared','sessions')) {
+    $path = Join-Path $appearanceRoot $kind
+    $files = if (Test-Path $path) { @(Get-ChildItem $path -Filter '*.png' | Select-Object Name,Length,LastWriteTime) } else { @() }
+    $files | ConvertTo-Json -Depth 3 | Set-Content (Join-Path $evidence "appearance-$kind-current.json") -Encoding UTF8
+}
+$appLogs = 'C:\Users\WDAGUtilityAccount\AppData\Local\ReTran\logs'
+if (Test-Path $appLogs) {
+    New-Item -ItemType Directory -Force (Join-Path $evidence 'logs') | Out-Null
+    Copy-Item (Join-Path $appLogs '*') (Join-Path $evidence 'logs') -Recurse -Force -ErrorAction SilentlyContinue
+}
 $request = Get-Content (Join-Path $evidence 'request.json') -Raw | ConvertFrom-Json
 $result = [ordered]@{
     RequestId = $request.id

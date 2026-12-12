@@ -18,7 +18,7 @@ using ReTran.UI.Platform;
 
 namespace ReTran_App
 {
-    public static class MauiProgram
+    public static partial class MauiProgram
     {
         public static MauiApp CreateMauiApp()
         {
@@ -271,8 +271,11 @@ namespace ReTran_App
 
             MauiApp app = builder.Build();
             MigrateDatabase(app.Services, dbPath);
+            StartAppearanceMemoryProbeIfCompiled(app);
             return app;
         }
+
+        static partial void StartAppearanceMemoryProbeIfCompiled(MauiApp app);
 
         /// <summary>
         /// Registers the App-owned profile store and file adapter, forwarding the UI contract to the same store singleton.

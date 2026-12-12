@@ -1,15 +1,19 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using ReTran.Core.Capture;
 using ReTran.Core.Serve;
 using CaptureFrame = ReTran.Core.Capture.Frame;
 using Color = System.Drawing.Color;
+using Point = System.Drawing.Point;
 using ImageFormat = System.Drawing.Imaging.ImageFormat;
 using ReTran_App.Core;
 using ReTran_App.Services.OverlayWindow;
 using CoreAppearance = ReTran.Core.Serve.OverlayAppearance;
 using AppAppearance = ReTran_App.Services.Appearance.OverlayAppearanceSnapshot;
+using CoreStyle = ReTran.Core.Serve.BoxAnnotationStyle;
+using AppStyle = ReTran_App.Services.OverlayWindow.BoxAnnotationStyle;
 
 namespace ReTran.Tests.Perf;
 
@@ -50,19 +54,56 @@ public static partial class AppearanceVerificationHarness
             string nativePath = Path.Combine(modeRoot, "native-60-transparent.png");
             nativeBitmap.Save(nativePath, ImageFormat.Png);
 
+            using var nativeGoldenSurface = appearance.App.HasWallpaper
+                ? await appearance.Cache.GetOrCreateAsync(appearance.App, 1280, 720, CancellationToken.None)
+                : null;
+            using var nativeGolden = new Bitmap(1280, 720, PixelFormat.Format32bppArgb);
+            using (Graphics graphics = Graphics.FromImage(nativeGolden))
+            {
+                graphics.Clear(Color.Transparent);
+                Win32OverlayHost.DrawFrame(graphics, frame, 1280, 720, nativeGoldenSurface?.Bitmap);
+            }
+            string nativeGoldenPath = Path.Combine(modeRoot, "native-60-1280-transparent.png");
+            nativeGolden.Save(nativeGoldenPath, ImageFormat.Png);
+
+            using var coreLegacy = new Bitmap(1280, 720, PixelFormat.Format32bppArgb);
+            using (Graphics graphics = Graphics.FromImage(coreLegacy))
+            {
+                graphics.Clear(Color.Transparent);
+                FrameAnnotator.DrawBoxes(graphics, snapshot with { Appearance = null },
+                    1280f / FrameWidth, 1280, 720, wallpaper: null);
+            }
+            using var nativeLegacy = new Bitmap(1280, 720, PixelFormat.Format32bppArgb);
+            using (Graphics graphics = Graphics.FromImage(nativeLegacy))
+            {
+                graphics.Clear(Color.Transparent);
+                Win32OverlayHost.DrawFrame(graphics, frame with { Appearance = null }, 1280, 720, null);
+            }
+
             using var capture = CaptureFrame.FromBgra(FrameWidth, FrameHeight, CreateScenePixels());
             AnnotatedFrame jpeg = new FrameAnnotator().Annotate(capture, snapshot);
             string jpegPath = Path.Combine(modeRoot, "core-60-preview.jpg");
             await File.WriteAllBytesAsync(jpegPath, jpeg.Jpeg);
 
-            bool alphaOutside = coreBitmap.GetPixel(0, 0).A == 0
-                && coreBitmap.GetPixel(coreBitmap.Width - 1, coreBitmap.Height - 1).A == 0
-                && nativeBitmap.GetPixel(0, 0).A == 0
-                && nativeBitmap.GetPixel(nativeBitmap.Width - 1, nativeBitmap.Height - 1).A == 0;
+            PixelDifference coreNativeDifference = ComparePixels(coreBitmap, nativeGolden);
+            AlphaMaskDifference coreAlpha = CompareAlphaMask(coreLegacy, coreBitmap);
+            AlphaMaskDifference nativeAlpha = CompareAlphaMask(nativeLegacy, nativeGolden);
+            long coreChangedFromLegacy = CountDifferentPixels(coreLegacy, coreBitmap);
+            long nativeChangedFromLegacy = CountDifferentPixels(nativeLegacy, nativeGolden);
+            bool fullOutsidePillAlphaPassed = coreAlpha.Passed && nativeAlpha.Passed;
+            bool coreNativePixelParityPassed = coreNativeDifference.DifferentPixels == 0;
+            bool legacyGeometryTextTickPassed = fullOutsidePillAlphaPassed
+                && TextLayoutAndTicksMatch(snapshot, frame, coreBitmap, nativeGolden);
+            bool styleSpecificOutputPassed = mode == "off-nowall"
+                ? coreChangedFromLegacy == 0 && nativeChangedFromLegacy == 0 && coreNativePixelParityPassed
+                : coreChangedFromLegacy > 0 && nativeChangedFromLegacy > 0 && coreNativePixelParityPassed;
+            bool alphaOutside = fullOutsidePillAlphaPassed; // Retained as a compatibility summary field.
             int nativeLayoutCount = OverlayLayout.Render(frame, FrameWidth, FrameHeight).Count;
             bool mainPassed = appearance.Core.Revision == appearance.App.Revision
                 && appearance.Core.Revision == FixtureRevision
-                && boxes.Count == 60 && nativeLayoutCount == 60 && alphaOutside
+                && boxes.Count == 60 && nativeLayoutCount == 60
+                && fullOutsidePillAlphaPassed && coreNativePixelParityPassed
+                && legacyGeometryTextTickPassed && styleSpecificOutputPassed
                 && jpeg.Width == 1280 && jpeg.Height == 720;
 
             var edgeBoxes = new[]
@@ -148,6 +189,16 @@ public static partial class AppearanceVerificationHarness
                 boxes = boxes.Count,
                 nativeLayoutCount,
                 alphaOutside,
+                fullOutsidePillAlphaPassed,
+                coreNativePixelParityPassed,
+                legacyGeometryTextTickPassed,
+                styleSpecificOutputPassed,
+                coreNativeDifferentPixels = coreNativeDifference.DifferentPixels,
+                coreNativeFirstDifference = coreNativeDifference.FirstDifference,
+                coreAlphaMask = coreAlpha,
+                nativeAlphaMask = nativeAlpha,
+                coreChangedFromLegacyPixels = coreChangedFromLegacy,
+                nativeChangedFromLegacyPixels = nativeChangedFromLegacy,
                 mainPassed,
                 squareContent = new { x = squareX, y = squareY, width = squareW, height = squareH },
                 squarePassed,
@@ -157,7 +208,7 @@ public static partial class AppearanceVerificationHarness
                 previewJpegSha256 = Convert.ToHexString(SHA256.HashData(jpeg.Jpeg)),
                 files = new[]
                 {
-                    corePath, nativePath, jpegPath, coreEdgePath, nativeEdgePath, squarePath, fallbackPath,
+                    corePath, nativePath, nativeGoldenPath, jpegPath, coreEdgePath, nativeEdgePath, squarePath, fallbackPath,
                 },
                 paragraphFixture = "box 58; long paragraph exercises unchanged font-fit and pill-grow",
                 tinyFixture = "box 59 plus dedicated empty/tiny fixture; corner ticks retained by renderer golden",
@@ -178,5 +229,129 @@ public static partial class AppearanceVerificationHarness
         });
         Console.WriteLine(output);
         return allPassed ? 0 : 2;
+    }
+
+    private static bool TextLayoutAndTicksMatch(
+        AnnotSnapshot snapshot,
+        OverlayFrame frame,
+        Bitmap coreBitmap,
+        Bitmap nativeBitmap)
+    {
+        IReadOnlyList<DrawBox> nativeBoxes = OverlayLayout.Render(frame, 1280, 720);
+        if (nativeBoxes.Count != snapshot.Boxes.Count) return false;
+        using Graphics coreGraphics = Graphics.FromImage(coreBitmap);
+        using Graphics nativeGraphics = Graphics.FromImage(nativeBitmap);
+        using var coreFormat = CoreStyle.CreateTextFormat();
+        using var nativeFormat = AppStyle.CreateTextFormat();
+        float scale = 1280f / FrameWidth;
+        for (int index = 0; index < snapshot.Boxes.Count; index++)
+        {
+            AnnotBox coreBox = snapshot.Boxes[index];
+            DrawBox nativeBox = nativeBoxes[index];
+            string label = string.IsNullOrEmpty(coreBox.Translated) ? coreBox.Text : coreBox.Translated;
+            var coreRect = new RectangleF(
+                (float)(coreBox.X * snapshot.FrameWidth) * scale,
+                (float)(coreBox.Y * snapshot.FrameHeight) * scale,
+                (float)(coreBox.W * snapshot.FrameWidth) * scale,
+                (float)(coreBox.H * snapshot.FrameHeight) * scale);
+            if (nativeBox.Text != label || nativeBox.CornerTicks != snapshot.CornerTicks
+                || !Near(nativeBox.X, coreRect.X) || !Near(nativeBox.Y, coreRect.Y)
+                || !Near(nativeBox.W, coreRect.Width) || !Near(nativeBox.H, coreRect.Height))
+            {
+                return false;
+            }
+
+            RectangleF coreInner = CoreStyle.InnerRect(coreRect);
+            RectangleF appInner = AppStyle.InnerRect(coreRect);
+            CoreStyle.TextFit coreFit = CoreStyle.Fit(
+                coreGraphics, label, coreInner.Width, coreInner.Height, coreRect.Height, coreFormat);
+            AppStyle.TextFit appFit = AppStyle.Fit(
+                nativeGraphics, label, appInner.Width, appInner.Height, coreRect.Height, nativeFormat,
+                maxFontSize: AppStyle.MaxFontSize * AppStyle.DecorationScale(1280));
+            if (coreFit.Size != appFit.Size
+                || !Near(coreFit.Block.Width, appFit.Block.Width, 0.01)
+                || !Near(coreFit.Block.Height, appFit.Block.Height, 0.01))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool Near(double left, double right, double tolerance = 0.001) =>
+        Math.Abs(left - right) <= tolerance;
+
+    private static PixelDifference ComparePixels(Bitmap expected, Bitmap actual)
+    {
+        if (expected.Width != actual.Width || expected.Height != actual.Height)
+            return new PixelDifference(-1, null);
+        byte[] expectedPixels = ReadPixels(expected);
+        byte[] actualPixels = ReadPixels(actual);
+        long differences = 0;
+        Point? first = null;
+        for (int index = 0; index < expectedPixels.Length; index += 4)
+        {
+            if (expectedPixels.AsSpan(index, 4).SequenceEqual(actualPixels.AsSpan(index, 4))) continue;
+            differences++;
+            if (first is null)
+            {
+                int pixel = index / 4;
+                first = new Point(pixel % expected.Width, pixel / expected.Width);
+            }
+        }
+        return new PixelDifference(differences, first);
+    }
+
+    private static long CountDifferentPixels(Bitmap expected, Bitmap actual) =>
+        ComparePixels(expected, actual).DifferentPixels;
+
+    private static AlphaMaskDifference CompareAlphaMask(Bitmap legacy, Bitmap actual)
+    {
+        if (legacy.Width != actual.Width || legacy.Height != actual.Height)
+            return new AlphaMaskDifference(-1, -1, 0);
+        byte[] legacyPixels = ReadPixels(legacy);
+        byte[] actualPixels = ReadPixels(actual);
+        long outside = 0;
+        long missing = 0;
+        long transparent = 0;
+        for (int index = 3; index < legacyPixels.Length; index += 4)
+        {
+            bool legacyOpaque = legacyPixels[index] != 0;
+            bool actualOpaque = actualPixels[index] != 0;
+            if (!legacyOpaque) transparent++;
+            if (!legacyOpaque && actualOpaque) outside++;
+            if (legacyOpaque && !actualOpaque) missing++;
+        }
+        return new AlphaMaskDifference(outside, missing, transparent);
+    }
+
+    private static byte[] ReadPixels(Bitmap bitmap)
+    {
+        BitmapData data = bitmap.LockBits(
+            new Rectangle(0, 0, bitmap.Width, bitmap.Height),
+            ImageLockMode.ReadOnly,
+            PixelFormat.Format32bppArgb);
+        try
+        {
+            int length = checked(Math.Abs(data.Stride) * bitmap.Height);
+            byte[] pixels = new byte[length];
+            Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+            return pixels;
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+    }
+
+    private sealed record PixelDifference(long DifferentPixels, Point? FirstDifference);
+
+    private sealed record AlphaMaskDifference(
+        long ActualOutsideLegacyPixels,
+        long MissingActualPixels,
+        long LegacyTransparentPixels)
+    {
+        internal bool Passed => ActualOutsideLegacyPixels == 0
+            && MissingActualPixels == 0 && LegacyTransparentPixels > 0;
     }
 }

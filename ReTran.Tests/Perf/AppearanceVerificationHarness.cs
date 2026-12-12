@@ -156,7 +156,7 @@ public static partial class AppearanceVerificationHarness
         var app = new AppAppearance(
             effective.Glass, effective.Strength, effective.Fit, effective.Opacity,
             effective.Blur, effective.Fade, effective.Revision, effective.HasWallpaper);
-        return new FixtureAppearanceContext(store, copy, effective, app, assetId);
+        return new FixtureAppearanceContext(store, copy, effective, app, assetId, root);
     }
 
     private static object EnvironmentEvidence() => new
@@ -212,6 +212,9 @@ public static partial class AppearanceVerificationHarness
         Console.InputEncoding = Encoding.UTF8;
         Console.OutputEncoding = Encoding.UTF8;
         Trace("encodings configured");
+        string? memoryControl = Environment.GetEnvironmentVariable("RETRAN_APPEARANCE_CORE_MEMORY_CONTROL");
+        if (!string.IsNullOrWhiteSpace(memoryControl))
+            _ = AppearanceMemoryProbe.RunAsync(memoryControl, CancellationToken.None);
         var writeGate = new object();
         FixtureCoreSession? session = null;
         try
@@ -465,13 +468,16 @@ public static partial class AppearanceVerificationHarness
         SessionWallpaperCopy? copy,
         CoreAppearance core,
         AppAppearance app,
-        string? assetId) : IDisposable
+        string? assetId,
+        string rootPath) : IDisposable
     {
         internal AppWallpaperStore Store { get; } = store;
         internal SessionWallpaperCopy? Copy { get; } = copy;
         internal CoreAppearance Core { get; } = core;
         internal AppAppearance App { get; } = app;
         internal string? AssetId { get; } = assetId;
+        internal string RootPath { get; } = rootPath;
+        internal long WallpaperCacheRequests { get; set; }
         internal WallpaperRenderCache Cache { get; } = new(store, NullLogger<WallpaperRenderCache>.Instance);
 
         public void Dispose()

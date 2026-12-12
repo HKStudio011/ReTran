@@ -42,6 +42,8 @@ $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9223'
 $env:RETRAN_CORE_EXE = 'C:\Harness\appearancebench.exe'
 $env:RETRAN_APPEARANCE_EVIDENCE = 'C:\Evidence\core'
 $env:RETRAN_APPEARANCE_CONTROL = 'C:\Evidence\control.json'
+$env:RETRAN_APPEARANCE_MEMORY_CONTROL = 'C:\Evidence\app-memory-control.json'
+$env:RETRAN_APPEARANCE_CORE_MEMORY_CONTROL = 'C:\Evidence\core-memory-control.json'
 $env:DOTNET_EnableWriteXorExecute = '0'
 '{"shape":"wide","legacy":false,"empty":false}' | Set-Content (Join-Path $evidence 'control.json') -Encoding UTF8
 

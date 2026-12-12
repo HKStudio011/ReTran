@@ -110,6 +110,8 @@ public static partial class AppearanceVerificationHarness
             ? await MeasureOffNoWallpaperDeltaAsync(appearance, capture, snapshot, frame, nativeGraphics)
             : null;
         MemorySample memoryFinal = CaptureMemory(process, collect: true);
+        IReadOnlyList<object> matchedMemoryWindows = await MeasureMatchedMemoryWindowsAsync(
+            mode, blur, evidenceRoot, process, pixels, boxes);
 
         string output = Path.Combine(evidenceRoot, $"renderer-{mode}-blur{blur}.json");
         await WriteJsonAsync(output, new
@@ -131,7 +133,8 @@ public static partial class AppearanceVerificationHarness
             coreStats = Stats(coreTimes),
             nativeStats = Stats(nativeTimes),
             threeConsecutiveCoreBatchesPassed = consecutiveCorePasses >= 3,
-            nativeP95Passed = (double)Stats(nativeTimes)["p95Ms"] <= 66.7,
+            offscreenNativeDrawP95Passed = (double)Stats(nativeTimes)["p95Ms"] <= 66.7,
+            nativePresentationEvidence = "Measured separately by real native-window worker + UpdateLayeredWindow batches, not by this off-screen fixture.",
             scriptedCpu = cpu,
             offNoWallpaperDelta = offDelta,
             memory = new
@@ -146,6 +149,11 @@ public static partial class AppearanceVerificationHarness
                 appearancePrivateDeltaBytes = ComputeBaselineAdjustedDelta(
                     baselineWarm.PrivateBytes64, memoryWarm.PrivateBytes64),
                 steadyWorkingSetGrowthBytes = memoryFinal.WorkingSet64 - memoryWarm.WorkingSet64,
+                steadyWorkingSetGrowthIsDiagnostic = true,
+                matchedWindows = matchedMemoryWindows,
+                scope = "Same-process renderer microbenchmark only; actual App+Core lifecycle and cross-process post-GC retained memory require separate evidence.",
+                actualAppCoreRetainedMemoryProven = false,
+                noSteadyGrowthProven = false,
                 cacheBounds = new
                 {
                     appContentRgbaBytes = (long)FrameWidth * FrameHeight * 4,
@@ -173,6 +181,7 @@ public static partial class AppearanceVerificationHarness
     private static async Task DrawNativeFrame(
         FixtureAppearanceContext appearance, OverlayFrame frame, Graphics graphics)
     {
+        if (appearance.App.HasWallpaper) appearance.WallpaperCacheRequests++;
         using var lease = appearance.App.HasWallpaper
             ? await appearance.Cache.GetOrCreateAsync(
                 appearance.App, FrameWidth, FrameHeight, CancellationToken.None)
@@ -263,6 +272,70 @@ public static partial class AppearanceVerificationHarness
             deadlineMisses);
     }
 
+    private static async Task<IReadOnlyList<object>> MeasureMatchedMemoryWindowsAsync(
+        string mode,
+        int blur,
+        string evidenceRoot,
+        Process process,
+        byte[] pixels,
+        IReadOnlyList<AnnotBox> boxes)
+    {
+        var windows = new List<object>(3);
+        for (int index = 0; index < 3; index++)
+        {
+            MemoryLifecycleWindow baseline = await RunMemoryLifecycleWindowAsync(
+                "off-nowall", 0, evidenceRoot, process, pixels, boxes);
+            MemoryLifecycleWindow current = await RunMemoryLifecycleWindowAsync(
+                mode, blur, evidenceRoot, process, pixels, boxes);
+            long privateDelta = current.Memory.PrivateBytes64 - baseline.Memory.PrivateBytes64;
+            windows.Add(new
+            {
+                window = index + 1,
+                baseline,
+                current,
+                workingSetDeltaBytes = current.Memory.WorkingSet64 - baseline.Memory.WorkingSet64,
+                privateDeltaBytes = privateDelta,
+                managedDeltaBytes = current.Memory.ManagedBytes - baseline.Memory.ManagedBytes,
+                matchedPrivateDeltaWithin64MiB = Math.Max(0, privateDelta) <= 64L * 1024 * 1024,
+            });
+        }
+        return windows;
+    }
+
+    private static async Task<MemoryLifecycleWindow> RunMemoryLifecycleWindowAsync(
+        string mode,
+        int blur,
+        string evidenceRoot,
+        Process process,
+        byte[] pixels,
+        IReadOnlyList<AnnotBox> boxes)
+    {
+        using var appearance = await CreateAppearanceAsync(evidenceRoot, mode, blur);
+        using var capture = CaptureFrame.FromBgra(FrameWidth, FrameHeight, pixels);
+        using var bitmap = new Bitmap(FrameWidth, FrameHeight, PixelFormat.Format32bppArgb);
+        using var graphics = Graphics.FromImage(bitmap);
+        var snapshot = new AnnotSnapshot(FrameWidth, FrameHeight, boxes, true, appearance.Core);
+        var frame = new OverlayFrame(
+            FrameWidth, FrameHeight, DateTime.UtcNow, ToAppBoxes(boxes), true, appearance.App);
+        var annotator = new FrameAnnotator();
+        for (int index = 0; index < 30; index++)
+        {
+            annotator.Annotate(capture, snapshot);
+            await DrawNativeFrame(appearance, frame, graphics);
+            await Task.Delay(100);
+        }
+        MemorySample steady = CaptureMemory(process, collect: true);
+        return new MemoryLifecycleWindow(
+            steady,
+            CountFiles(Path.Combine(appearance.RootPath, "sessions")),
+            appearance.WallpaperCacheRequests);
+    }
+
+    private sealed record MemoryLifecycleWindow(
+        MemorySample Memory,
+        int SessionCopies,
+        long WallpaperCacheRequests);
+
     private static async Task<object> MeasureOffNoWallpaperDeltaAsync(
         FixtureAppearanceContext appearance,
         CaptureFrame capture,
@@ -271,6 +344,9 @@ public static partial class AppearanceVerificationHarness
         Graphics nativeGraphics)
     {
         const int pairs = 200;
+        string sessionRoot = Path.Combine(appearance.RootPath, "sessions");
+        int sessionCopiesBefore = CountFiles(sessionRoot);
+        long wallpaperRequestsBefore = appearance.WallpaperCacheRequests;
         var legacySnapshot = currentSnapshot with { Appearance = null };
         var legacyFrame = currentFrame with { Appearance = null };
         var legacyCore = new FrameAnnotator();
@@ -311,6 +387,8 @@ public static partial class AppearanceVerificationHarness
 
         double coreDelta = PercentDelta(legacyCoreTimes, currentCoreTimes);
         double nativeDelta = PercentDelta(legacyNativeTimes, currentNativeTimes);
+        int sessionCopiesCreated = CountFiles(sessionRoot) - sessionCopiesBefore;
+        long wallpaperCacheRequests = appearance.WallpaperCacheRequests - wallpaperRequestsBefore;
         return new
         {
             pairs,
@@ -323,11 +401,15 @@ public static partial class AppearanceVerificationHarness
             nativeDeltaPercent = nativeDelta,
             corePassed = coreDelta <= 5.0,
             nativePassed = nativeDelta <= 5.0,
-            sessionCopiesCreated = 0,
-            wallpaperRequestsExpected = 0,
-            cacheGrowthEvidence = "No session copy or wallpaper surface is eligible in this mode; raw steady RSS is recorded separately.",
+            sessionCopiesCreated,
+            wallpaperCacheRequests,
+            assetAndCacheWorkPassed = sessionCopiesCreated == 0 && wallpaperCacheRequests == 0,
+            cacheGrowthEvidence = "Session files and native cache calls are measured at their real boundaries; RSS remains diagnostic.",
         };
     }
+
+    private static int CountFiles(string path) =>
+        Directory.Exists(path) ? Directory.GetFiles(path, "*.png", SearchOption.TopDirectoryOnly).Length : 0;
 
     private static double Time(Action action)
     {

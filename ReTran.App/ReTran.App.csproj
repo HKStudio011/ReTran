@@ -80,6 +80,15 @@
     </ItemGroup>
 
     <ItemGroup>
+        <Compile Remove="Services\Appearance\AppearanceMemoryProbe.cs" />
+        <Compile Remove="Services\Appearance\AppearanceMemoryProbeStartup.cs" />
+    </ItemGroup>
+    <ItemGroup Condition="'$(RetranAppearanceMemoryProbe)' == 'true'">
+        <Compile Include="Services\Appearance\AppearanceMemoryProbe.cs" />
+        <Compile Include="Services\Appearance\AppearanceMemoryProbeStartup.cs" />
+    </ItemGroup>
+
+    <ItemGroup>
         <ProjectReference Include="..\ReTran.UI\ReTran.UI.csproj" />
         <ProjectReference Include="..\ReTran.Updater\ReTran.Updater.csproj">
             <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
