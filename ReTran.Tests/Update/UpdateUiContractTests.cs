@@ -15,14 +15,30 @@ using ReTran.UI;
 
 namespace ReTran.Tests.Update;
 
-public class UpdateUiContractTests
+public class UpdateUiContractTests : IDisposable
 {
+    private readonly string _settingsDirectory = Path.Combine(
+        Path.GetTempPath(),
+        $"retran-whats-new-ui-{Guid.NewGuid():N}");
+
+    private string SettingsPath => Path.Combine(_settingsDirectory, "settings.json");
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_settingsDirectory, recursive: true); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private AppSettingsService CreateSettingsService() => new(SettingsPath);
+
     [Fact]
     public void UpdateContractAndComponents_AreProvidedByUiAssembly()
     {
         Assembly uiAssembly = typeof(UiAssembly).Assembly;
 
         Assert.Equal(uiAssembly, typeof(IUpdateUi).Assembly);
+        Assert.Equal(uiAssembly, typeof(IWhatsNewUi).Assembly);
         Assert.Equal(uiAssembly, typeof(UpdateReleaseInfo).Assembly);
         Assert.Equal(uiAssembly, typeof(UpdateModal).Assembly);
         Assert.Equal(uiAssembly, typeof(LoggingErrorBoundary).Assembly);
@@ -46,6 +62,24 @@ public class UpdateUiContractTests
         Assert.Equal(["CancelUpdate", "CheckOnceAsync", "StartAvailableUpdate"], methods);
         Assert.Equal(["TagName"], typeof(UpdateReleaseInfo).GetProperties().Select(property => property.Name).ToArray());
         Assert.Equal(typeof(Task<UpdateCheckResult>), typeof(IUpdateUi).GetMethod("CheckOnceAsync")?.ReturnType);
+    }
+
+    [Fact]
+    public void WhatsNewContract_ExposesOnlyVersionStateAndMarkSeenAction()
+    {
+        string[] properties = typeof(IWhatsNewUi).GetProperties()
+            .Select(property => property.Name)
+            .Order()
+            .ToArray();
+        string[] methods = typeof(IWhatsNewUi).GetMethods()
+            .Where(method => !method.IsSpecialName)
+            .Select(method => method.Name)
+            .ToArray();
+
+        Assert.Equal(["CurrentVersion", "LastSeenVersion"], properties);
+        Assert.Empty(typeof(IWhatsNewUi).GetEvents());
+        Assert.Equal(["MarkCurrentSeen"], methods);
+        Assert.Equal(typeof(void), typeof(IWhatsNewUi).GetMethod("MarkCurrentSeen")?.ReturnType);
     }
 
     [Fact]
@@ -171,6 +205,170 @@ public class UpdateUiContractTests
         fx.Updates.DownloadTcs.TrySetResult(null);
         await update;
         Assert.False(coordinator.UpdateInProgress);
+    }
+
+    [Fact]
+    public async Task WhatsNewUi_CurrentVersion_RemainsFullWhileUpdateUiVersionIsShort()
+    {
+        await using var fx = UpdateUiTestHarness.Create();
+        fx.Updates.CurrentVersion = "12.34.0.0";
+        var ui = new AppWhatsNewUi(fx.Updates, CreateSettingsService());
+
+        Assert.Equal("12.34.0.0", ui.CurrentVersion);
+        Assert.Equal("12.34", fx.Ui.Version);
+        Assert.Equal(0, fx.Updates.CheckCalls);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("9.0.0.0")]
+    [InlineData("11.0.0.0")]
+    public async Task WhatsNewUi_LastSeenVersion_ForwardsFreshUpgradeAndDowngradeWithoutNetwork(
+        string? lastSeenVersion)
+    {
+        await using var fx = UpdateUiTestHarness.Create();
+        fx.Updates.CurrentVersion = "10.0.0.0";
+        AppSettingsService settings = CreateSettingsService();
+        settings.Save(AppSettings.Default with { LastSeenWhatsNewVersion = lastSeenVersion });
+        var ui = new AppWhatsNewUi(fx.Updates, settings);
+
+        Assert.Equal("10.0.0.0", ui.CurrentVersion);
+        Assert.Equal(lastSeenVersion, ui.LastSeenVersion);
+        Assert.Equal(lastSeenVersion, settings.Load().LastSeenWhatsNewVersion);
+        Assert.Equal(0, fx.Updates.CheckCalls);
+    }
+
+    [Fact]
+    public async Task WhatsNewUi_LegacyLastSeen_LoadsNullWithoutRewritingSettings()
+    {
+        await using var fx = UpdateUiTestHarness.Create();
+        fx.Updates.CurrentVersion = "10.0.0.0";
+        Directory.CreateDirectory(_settingsDirectory);
+        byte[] original = """{"provider":"google","src":"auto","dst":"vi","appearanceRevision":7}"""u8.ToArray();
+        File.WriteAllBytes(SettingsPath, original);
+        var ui = new AppWhatsNewUi(fx.Updates, CreateSettingsService());
+
+        Assert.Null(ui.LastSeenVersion);
+        Assert.Equal(original, File.ReadAllBytes(SettingsPath));
+        Assert.Empty(Directory.GetFiles(_settingsDirectory, "*.tmp"));
+        Assert.Equal(0, fx.Updates.CheckCalls);
+    }
+
+    [Fact]
+    public async Task WhatsNewUi_LastSeenFullVersion_RoundTripsThroughSettings()
+    {
+        await using var fx = UpdateUiTestHarness.Create();
+        fx.Updates.CurrentVersion = "11.0.0.0";
+        AppSettingsService settings = CreateSettingsService();
+        settings.Save(AppSettings.Default with { LastSeenWhatsNewVersion = "10.20.30.40" });
+        var ui = new AppWhatsNewUi(fx.Updates, new AppSettingsService(SettingsPath));
+
+        Assert.Equal("10.20.30.40", ui.LastSeenVersion);
+        Assert.Equal("10.20.30.40", settings.Load().LastSeenWhatsNewVersion);
+        Assert.Contains("\"lastSeenWhatsNewVersion\": \"10.20.30.40\"",
+            File.ReadAllText(SettingsPath), StringComparison.Ordinal);
+        Assert.Equal(0, fx.Updates.CheckCalls);
+    }
+
+    [Fact]
+    public async Task WhatsNewUi_MarkCurrentSeen_PersistsFullVersionPreservesFieldsAndIsIdempotent()
+    {
+        await using var fx = UpdateUiTestHarness.Create();
+        fx.Updates.CurrentVersion = "9.8.7.6";
+        AppSettingsService settings = CreateSettingsService();
+        var initial = new AppSettings("deepl", "en", "ja", "secret-key") with
+        {
+            OverlayOnGame = true,
+            OcrFps = 7,
+            CaptureFps = 19,
+            OcrMergeLines = false,
+            OverlayCornerTicks = false,
+            AppearanceGlass = "frosted",
+            AppearanceGlassStrength = 73,
+            WallpaperAssetId = "0123456789abcdef0123456789ABCDEF",
+            WallpaperFit = "fit",
+            WallpaperOpacity = 62,
+            WallpaperBlur = 13,
+            WallpaperFade = false,
+            AppearanceRevision = 41,
+            LastSeenWhatsNewVersion = "1.0.0.0",
+        };
+        settings.Save(initial);
+        var expected = initial with { LastSeenWhatsNewVersion = "9.8.7.6" };
+        var ui = new AppWhatsNewUi(fx.Updates, settings);
+
+        ui.MarkCurrentSeen();
+        AppSettings first = settings.Load();
+        byte[] firstBytes = File.ReadAllBytes(SettingsPath);
+        ui.MarkCurrentSeen();
+        AppSettings second = settings.Load();
+
+        Assert.Equal(expected, first);
+        Assert.Equal(expected, second);
+        Assert.Equal(firstBytes, File.ReadAllBytes(SettingsPath));
+        Assert.Equal(41, first.AppearanceRevision);
+        Assert.Equal(41, second.AppearanceRevision);
+        Assert.Equal("deepl", second.Provider);
+        Assert.Equal("secret-key", second.ApiKey);
+        Assert.Equal("frosted", second.AppearanceGlass);
+        Assert.Equal(0, fx.Updates.CheckCalls);
+    }
+
+    [Fact]
+    public async Task WhatsNewUi_MarkCurrentSeen_PersistenceExceptionPropagates()
+    {
+        await using var fx = UpdateUiTestHarness.Create();
+        fx.Updates.CurrentVersion = "5.4.3.2";
+        var persistenceFailure = new IOException("expected settings persistence failure");
+        var settings = new AppSettingsService(
+            SettingsPath,
+            fileExists: _ => true,
+            readText: _ => throw persistenceFailure);
+        var ui = new AppWhatsNewUi(fx.Updates, settings);
+
+        IOException thrown = Assert.Throws<IOException>(new Action(() => ui.MarkCurrentSeen()));
+
+        Assert.Same(persistenceFailure, thrown);
+        Assert.False(File.Exists(SettingsPath));
+        Assert.Equal(0, fx.Updates.CheckCalls);
+    }
+
+    [Fact]
+    public async Task MauiWhatsNewRegistrations_UseSameFacadeUpdateAndSettingsSingletons()
+    {
+        await using var fx = UpdateUiTestHarness.Create();
+        fx.Updates.CurrentVersion = "6.7.8.9";
+        AppSettingsService settings = CreateSettingsService();
+        settings.Save(AppSettings.Default with { AppearanceRevision = 12 });
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(settings);
+        MauiProgram.AddUpdateServices(services);
+        MauiProgram.AddHomeUiServices(services);
+        services.AddSingleton<IAppUpdateService>(fx.Updates);
+        services.AddSingleton<IUpdateStopper>(fx.Stopper);
+        services.AddSingleton<IAppShutdown>(fx.Shutdown);
+        services.AddSingleton<IAppRecovery>(fx.Recovery);
+        await using var provider = services.BuildServiceProvider();
+
+        var concrete = provider.GetRequiredService<AppWhatsNewUi>();
+        var ui = provider.GetRequiredService<IWhatsNewUi>();
+        Assert.Same(concrete, ui);
+        Assert.Same(ui, provider.GetRequiredService<IWhatsNewUi>());
+        Assert.Same(fx.Updates, provider.GetRequiredService<IAppUpdateService>());
+        Assert.Same(settings, provider.GetRequiredService<AppSettingsService>());
+        Assert.Same(settings, provider.GetRequiredService<IAppSettingsStore>());
+        Assert.Same(provider.GetRequiredService<AppUpdateUi>(), provider.GetRequiredService<IUpdateUi>());
+        Assert.Same(provider.GetRequiredService<UpdateCheckService>(),
+            provider.GetRequiredService<UpdateCheckService>());
+        Assert.Same(provider.GetRequiredService<UpdateCoordinator>(),
+            provider.GetRequiredService<UpdateCoordinator>());
+
+        Assert.Equal("6.7.8.9", ui.CurrentVersion);
+        ui.MarkCurrentSeen();
+        Assert.Equal("6.7.8.9", settings.Load().LastSeenWhatsNewVersion);
+        Assert.Equal(12, settings.Load().AppearanceRevision);
+        Assert.Equal(0, fx.Updates.CheckCalls);
     }
 
     private static async Task<string> RenderAsync<TComponent>(
@@ -305,7 +503,7 @@ internal sealed class UpdateUiTestHarness : IAsyncDisposable
 
         public bool VerifyResult { get; set; } = true;
 
-        public string CurrentVersion => "9.9.8.0";
+        public string CurrentVersion { get; set; } = "9.9.8.0";
 
         public string? DownloadedZipPath { get; set; }
 

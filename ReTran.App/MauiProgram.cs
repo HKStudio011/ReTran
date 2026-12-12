@@ -347,6 +347,8 @@ namespace ReTran_App
             services.AddSingleton<IAppShutdown, MauiAppShutdown>();
             services.AddSingleton<AppUpdateUi>();
             services.AddSingleton<IUpdateUi>(sp => sp.GetRequiredService<AppUpdateUi>());
+            services.AddSingleton<AppWhatsNewUi>();
+            services.AddSingleton<IWhatsNewUi>(sp => sp.GetRequiredService<AppWhatsNewUi>());
         }
 
         /// <summary>

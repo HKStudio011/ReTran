@@ -7,12 +7,12 @@ namespace ReTran_App.Services;
 /// optional API key for providers that need one, plus game-overlay display options, the OCR
 /// model pair and engine parameter overrides requested on start, the pipeline rhythm, the
 /// merge-lines toggle and its thresholds, the floating desktop menu state, the last capture
-/// source, and glass/wallpaper preferences with their revision.
+/// source, glass/wallpaper preferences with their revision, and the last-seen What's New version.
 /// Cài đặt dịch thuật lưu trong <c>settings.json</c>: nhà cung cấp, cặp ngôn ngữ và API key tùy
 /// chọn cho các nhà cung cấp cần key, kèm tùy chọn hiển thị overlay trên game, cặp model OCR,
 /// các tham số engine ghi đè yêu cầu khi start, nhịp pipeline, công tắc gộp dòng cùng các ngưỡng
-/// gộp, trạng thái menu nổi trên desktop, nguồn capture đã dùng lần cuối, và các tùy chọn
-/// glass/wallpaper cùng revision của chúng.
+/// gộp, trạng thái menu nổi trên desktop, nguồn capture đã dùng lần cuối, các tùy chọn
+/// glass/wallpaper cùng revision của chúng, và phiên bản What's New đã xem lần cuối.
 /// </summary>
 /// <param name="Provider">Provider name, e.g. <c>google</c>. Tên nhà cung cấp, ví dụ <c>google</c>.</param>
 /// <param name="Src">Source language code, or <c>auto</c>. Mã ngôn ngữ nguồn, hoặc <c>auto</c>.</param>
@@ -75,6 +75,7 @@ namespace ReTran_App.Services;
 /// <param name="WallpaperBlur">Wallpaper blur in pixels from 0 to 24, defaulting to the performance-gate candidate value 8; <see cref="AppearanceRules"/> clamps out-of-range values. Độ blur wallpaper tính bằng pixel từ 0 đến 24, mặc định giá trị candidate chờ performance gate là 8; <see cref="AppearanceRules"/> kẹp giá trị ngoài phạm vi.</param>
 /// <param name="WallpaperFade">Whether wallpaper fades into the base surface at its edges; defaults to <see langword="true"/> when omitted. Có làm wallpaper nhạt dần vào nền ở các cạnh hay không; mặc định <see langword="true"/> khi bị bỏ qua.</param>
 /// <param name="AppearanceRevision">Revision of effective appearance changes, defaulting to 0; negative values become 0 when sanitized. Revision của các thay đổi appearance hiệu lực, mặc định 0; giá trị âm trở thành 0 khi chuẩn hóa.</param>
+/// <param name="LastSeenWhatsNewVersion">Full assembly version explicitly marked as seen in What's New, or <see langword="null"/> when unseen; loading legacy settings does not persist this default. Full assembly version được đánh dấu đã xem trong What's New, hoặc <see langword="null"/> khi chưa xem; load settings legacy không lưu giá trị mặc định này.</param>
 public sealed record AppSettings(
     string Provider, string Src, string Dst, string? ApiKey,
     bool OverlayOnGame = false,
@@ -109,7 +110,8 @@ public sealed record AppSettings(
     int WallpaperOpacity = 25,
     int WallpaperBlur = 8,
     bool WallpaperFade = true,
-    int AppearanceRevision = 0)
+    int AppearanceRevision = 0,
+    string? LastSeenWhatsNewVersion = null)
 {
     /// <summary>
     /// Factory default: Google Translate, auto source, Vietnamese target, no API key, glass Off and no wallpaper.
