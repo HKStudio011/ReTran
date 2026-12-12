@@ -1524,6 +1524,23 @@ Cả bốn mode đều `memoryGateStatus=pass`, mọi start/end `stable=true`, m
 
 `gc8-8` không phải long-run leak proof hay game + streaming admission. Số đo có thể chứa overhead của probe được opt-in, không chứng minh mọi unmanaged allocation ngoài process hoặc total system RAM/VRAM. OBS vẫn chỉ có steady-state script+layout với GPU paint/raster và async wallpaper decode/onload exclusions. Raw original `appcore-memory-fix1`, debug batches `gc8-1`…`gc8-6`, focused `gc8-7` và full `gc8-8` đều được giữ trong `%LOCALAPPDATA%\Temp\opencode\appearance-task16\runtime`.
 
+### T016 fix round 2 (2026-12-12): native gate đúng fixture 1920×1080
+
+Các p95 10,8700–21,6727 ms ở 1280×720 từ fix round trước **không còn được dùng làm SC-008 acceptance**; chúng chỉ là diagnostic history. `NativeBenchmarkViewport` giờ trỏ trực tiếp `FrameWidth/FrameHeight = 1920×1080`. Regression `NativeWindowBenchmark_UsesSc008Required1920x1080Fixture` ban đầu fail `CS0117` vì chưa có contract này, sau đó pass. Regression `NativeCaptureTiles_Cover1080pWhenDesktopIs1536x864` được thêm khi batch 1080p đầu cho thấy capture vượt display.
+
+Batch `native-window-1080p8-*` đầu là **capture-oracle failure**, không phải production alpha failure: cả bốn có `outsideChanges=0`, `missingChanges=200337`, style đúng và p95 16,7187 / 30,8148 / 36,4434 / 35,7005 ms. Missing samples có x>1520 và các hàng y≥864 ngoài display. Bốn response exit 2 được giữ; metrics cũng được lưu trong `native-window-1080p8-offscreen-failures.json`, ghi rõ đây là preservation summary chứ không phải raw file gốc sau khi tiled evidence thay tên output.
+
+Oracle không bỏ pixel hoặc nới full-mask assertion: cả overlay và backdrop được di chuyển qua bốn tile 960×540, `DwmFlush` giữa các tile, ghép đủ BGRA 1920×1080 rồi mới so `outsideChanges=0` và `missingChanges=0`. Worker timing vẫn 150 samples/mode ở 15 fps và không chạy trong capture path. `native-window-1080p8-tiled2-*` có response exit 0 cho cả bốn modes; desktop metadata lúc đo là 1520×823 nên tiling vẫn bắt buộc.
+
+| Mode | Viewport / samples | Outside / missing | Style delta vs legacy (pixels) | Worker+`UpdateLayeredWindow` p95 (ms) | Max (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Off/no-wallpaper | 1920×1080 / 150 | 0 / 0 | 0 | **25,3542** | 35,5296 |
+| Off+wallpaper, blur 8 | 1920×1080 / 150 | 0 / 0 | 914.258 | **39,5005** | 46,5794 |
+| Transparent+wallpaper, blur 8 | 1920×1080 / 150 | 0 / 0 | 1.063.636 | **37,1224** | 47,8036 |
+| Frosted+wallpaper, blur 8 | 1920×1080 / 150 | 0 / 0 | 1.063.636 | **35,7284** | 43,0510 |
+
+Tất cả đều `allPassed=true`, full-alpha/style đạt và p95 dưới ngưỡng **66,7 ms**. Vì blur 8 đạt toàn bộ native gates ở 1080p, **không chạy hạ 4/2 theo ladder rule**. Raw final files là `runtime/native-window-{mode}-blur8-1920x1080.json`; chúng chứa tile metadata. Focused test cuối là **3/3** (`AppearanceNativeWindowOracleTests`). Đây là evidence riêng cho fixture correction, không phải tuyên bố full-suite mới.
+
 ### Full verification và self-contained publish
 
 - C# isolated TEMP/TMP: **1507 total, 0 errors/failed, 2 OCR environment skips**. Hai real-sidecar tests bị skip vì Paddle/venv/model unavailable; `ServeM4IntegrationTests` pass qua environment fallback và không được tính là real-sidecar coverage.

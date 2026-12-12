@@ -25,14 +25,15 @@ public static partial class AppearanceVerificationHarness
         "_wallpaperCache", BindingFlags.Instance | BindingFlags.NonPublic)
         ?? throw new InvalidOperationException("Win32OverlayHost._wallpaperCache was not found.");
 
+    internal static (int Width, int Height) NativeBenchmarkViewport => (FrameWidth, FrameHeight);
+
     /// <summary>
     /// Validates a real layered native window over two controlled backgrounds and measures its worker presentation path.
     /// Kiểm tra cửa sổ native layered thật trên hai nền xác định và đo đường trình bày trên worker.
     /// </summary>
     public static async Task<int> RunNativeWindowBenchmarkAsync(string mode, int blur, string evidenceRoot)
     {
-        const int width = 1280;
-        const int height = 720;
+        (int width, int height) = NativeBenchmarkViewport;
         Directory.CreateDirectory(evidenceRoot);
         using var appearance = await CreateAppearanceAsync(evidenceRoot, mode, blur);
         IReadOnlyList<AnnotBox> coreBoxes = CreateCoreBoxes();
@@ -59,19 +60,20 @@ public static partial class AppearanceVerificationHarness
 
         await DrawBackdrop(host, width, height, Color.Black);
         await DrawAndDrain(host, empty, width, height);
-        byte[] emptyBlack = CaptureNativeOverlay(host, width, height);
+        byte[] emptyBlack = await CaptureNativeOverlay(host, width, height);
         await DrawAndDrain(host, frame, width, height);
-        byte[] styleBlack = CaptureNativeOverlay(host, width, height);
+        byte[] styleBlack = await CaptureNativeOverlay(host, width, height);
         await DrawAndDrain(host, frame with { Appearance = null }, width, height);
-        byte[] legacyBlack = CaptureNativeOverlay(host, width, height);
+        byte[] legacyBlack = await CaptureNativeOverlay(host, width, height);
 
         await DrawAndDrain(host, empty, width, height);
         await DrawBackdrop(host, width, height, Color.White);
-        byte[] emptyWhite = CaptureNativeOverlay(host, width, height);
+        byte[] emptyWhite = await CaptureNativeOverlay(host, width, height);
         await DrawAndDrain(host, frame, width, height);
-        byte[] styleWhite = CaptureNativeOverlay(host, width, height);
+        byte[] styleWhite = await CaptureNativeOverlay(host, width, height);
         await DrawAndDrain(host, frame with { Appearance = null }, width, height);
-        byte[] legacyWhite = CaptureNativeOverlay(host, width, height);
+        byte[] legacyWhite = await CaptureNativeOverlay(host, width, height);
+        await PositionNativeWindow(host, 0, 0, width, height);
 
         bool fullOutsidePillAlphaPassed = EvaluatePresentationAlphaMask(
             expected, emptyBlack, styleBlack, emptyWhite, styleWhite,
@@ -109,7 +111,7 @@ public static partial class AppearanceVerificationHarness
         Dictionary<string, object> workerStats = Stats(workerPresentationMs);
         bool nativeP95Passed = (double)workerStats["p95Ms"] <= 66.7;
         bool allPassed = fullOutsidePillAlphaPassed && styleSpecificOutputPassed && nativeP95Passed;
-        string output = Path.Combine(evidenceRoot, $"native-window-{mode}-blur{blur}.json");
+        string output = Path.Combine(evidenceRoot, $"native-window-{mode}-blur{blur}-{width}x{height}.json");
         await WriteJsonAsync(output, new
         {
             kind = "real Win32OverlayHost ReTranOverlay over controlled ReTranMenu black/white backgrounds; overlay bounds only; no capture images persisted",
@@ -122,7 +124,16 @@ public static partial class AppearanceVerificationHarness
             viewport = new { width, height },
             captureOracle = new
             {
-                method = "union of changed BGRA pixels against empty overlay on black and white backgrounds, compared with the full expected per-pixel alpha mask",
+                method = "union of changed BGRA pixels against empty overlay on black and white backgrounds over four visible 960x540 capture tiles, compared with the full expected per-pixel alpha mask",
+                captureTiles = new
+                {
+                    columns = 2,
+                    rows = 2,
+                    tileWidth = 960,
+                    tileHeight = 540,
+                    desktopWidth = NativeCaptureMethods.GetSystemMetrics(0),
+                    desktopHeight = NativeCaptureMethods.GetSystemMetrics(1),
+                },
                 outsideChanges,
                 missingChanges,
                 missingEvidence,
@@ -291,29 +302,89 @@ public static partial class AppearanceVerificationHarness
         graphics.Clear(Color.Transparent);
     }
 
-    private static byte[] CaptureNativeOverlay(
+    private static async Task<byte[]> CaptureNativeOverlay(
         Win32OverlayHost host, int expectedWidth, int expectedHeight)
     {
         nint hwnd = (nint)(NativeHwnd.GetValue(host) ?? 0);
         if (hwnd == 0) throw new InvalidOperationException("The harness ReTranOverlay was not created.");
-        if (!NativeCaptureMethods.GetWindowRect(hwnd, out NativeCaptureMethods.Rect rect))
-            throw new InvalidOperationException("GetWindowRect failed for ReTranOverlay.");
-        int width = rect.Right - rect.Left;
-        int height = rect.Bottom - rect.Top;
-        if (width != expectedWidth || height != expectedHeight)
-            throw new InvalidOperationException($"Unexpected ReTranOverlay bounds {width}x{height}.");
-        var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        try
+        int screenWidth = NativeCaptureMethods.GetSystemMetrics(0);
+        int screenHeight = NativeCaptureMethods.GetSystemMetrics(1);
+        IReadOnlyList<NativeCaptureTile> tiles = GetNativeCaptureTiles(
+            expectedWidth, expectedHeight, screenWidth, screenHeight);
+        var full = new byte[expectedWidth * expectedHeight * 4];
+        foreach (NativeCaptureTile tile in tiles)
         {
+            await PositionNativeWindow(host, tile.WindowX, tile.WindowY, expectedWidth, expectedHeight);
+            if (!NativeCaptureMethods.GetWindowRect(hwnd, out NativeCaptureMethods.Rect rect))
+                throw new InvalidOperationException("GetWindowRect failed for ReTranOverlay.");
+            if (rect.Right - rect.Left != expectedWidth || rect.Bottom - rect.Top != expectedHeight
+                || rect.Left != tile.WindowX || rect.Top != tile.WindowY)
+            {
+                throw new InvalidOperationException("ReTranOverlay did not reach its requested capture-tile position.");
+            }
+            using var bitmap = new Bitmap(tile.Width, tile.Height, PixelFormat.Format32bppArgb);
             using (Graphics graphics = Graphics.FromImage(bitmap))
-                graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, bitmap.Size);
-            return ReadPixels(bitmap);
+                graphics.CopyFromScreen(0, 0, 0, 0, bitmap.Size);
+            byte[] captured = ReadPixels(bitmap);
+            for (int y = 0; y < tile.Height; y++)
+            {
+                Buffer.BlockCopy(
+                    captured,
+                    y * tile.Width * 4,
+                    full,
+                    ((tile.SourceY + y) * expectedWidth + tile.SourceX) * 4,
+                    tile.Width * 4);
+            }
         }
-        finally
-        {
-            bitmap.Dispose();
-        }
+        return full;
     }
+
+    internal static IReadOnlyList<NativeCaptureTile> GetNativeCaptureTiles(
+        int width, int height, int screenWidth, int screenHeight)
+    {
+        int halfWidth = (width + 1) / 2;
+        int halfHeight = (height + 1) / 2;
+        var tiles = new List<NativeCaptureTile>(4);
+        for (int sourceY = 0; sourceY < height; sourceY += halfHeight)
+        for (int sourceX = 0; sourceX < width; sourceX += halfWidth)
+        {
+            int tileWidth = Math.Min(halfWidth, width - sourceX);
+            int tileHeight = Math.Min(halfHeight, height - sourceY);
+            if (tileWidth > screenWidth || tileHeight > screenHeight)
+                throw new InvalidOperationException("The desktop is too small for a native capture tile.");
+            tiles.Add(new NativeCaptureTile(
+                sourceX, sourceY, -sourceX, -sourceY, tileWidth, tileHeight));
+        }
+        return tiles;
+    }
+
+    private static async Task PositionNativeWindow(
+        Win32OverlayHost host, int x, int y, int width, int height)
+    {
+        host.ShowMenu(x, y, width, height);
+        host.Show(x, y, width, height);
+        await DrainNativeWorker(host);
+        nint hwnd = (nint)(NativeHwnd.GetValue(host) ?? 0);
+        if (!NativeCaptureMethods.SetWindowPos(hwnd, NativeCaptureMethods.HwndTopmost,
+            0, 0, 0, 0, NativeCaptureMethods.SwpNoMove | NativeCaptureMethods.SwpNoSize
+                | NativeCaptureMethods.SwpNoActivate)
+            || !NativeCaptureMethods.SetWindowPos(host.MenuHwnd, hwnd,
+                0, 0, 0, 0, NativeCaptureMethods.SwpNoMove | NativeCaptureMethods.SwpNoSize
+                    | NativeCaptureMethods.SwpNoActivate))
+        {
+            throw new InvalidOperationException("Could not position ReTranOverlay above its controlled backdrop.");
+        }
+        int result = NativeCaptureMethods.DwmFlush();
+        if (result < 0) throw new InvalidOperationException($"DwmFlush failed with HRESULT 0x{result:X8}.");
+    }
+
+    internal sealed record NativeCaptureTile(
+        int SourceX,
+        int SourceY,
+        int WindowX,
+        int WindowY,
+        int Width,
+        int Height);
 
     private static long CountDifferentPixelBytes(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
     {
@@ -348,6 +419,12 @@ public static partial class AppearanceVerificationHarness
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool SetWindowPos(
             nint hwnd, nint insertAfter, int x, int y, int width, int height, uint flags);
+
+        [DllImport("user32.dll")]
+        internal static extern int GetSystemMetrics(int index);
+
+        [DllImport("dwmapi.dll")]
+        internal static extern int DwmFlush();
 
         [StructLayout(LayoutKind.Sequential)]
         internal struct Rect

@@ -26,7 +26,7 @@ while (-not (Test-Path (Join-Path $evidence 'stop'))) {
                     -RedirectStandardOutput $output -RedirectStandardError ($output + '.err')
                 $completed = $process.WaitForExit(240000)
                 if (-not $completed) { $process.Kill(); $process.WaitForExit() }
-                $resultPath = Join-Path $evidence "native-window-$mode-blur$blur.json"
+                $resultPath = Join-Path $evidence "native-window-$mode-blur$blur-1920x1080.json"
                 $exit = $(if (-not $completed) { 124 } elseif (Test-Path $resultPath) {
                     $runResult = Get-Content $resultPath -Raw | ConvertFrom-Json
                     $(if ($runResult.allPassed) { 0 } else { 2 })

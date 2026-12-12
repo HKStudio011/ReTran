@@ -374,7 +374,7 @@ async function runUploadProbe(cdp) {
 async function runNativeWindow() {
   const mode = request.mode || 'frosted';
   const blur = Number.isInteger(request.blur) ? request.blur : 8;
-  const output = `${evidence}\\native-window-${mode}-blur${blur}.json`;
+  const output = `${evidence}\\native-window-${mode}-blur${blur}-1920x1080.json`;
   let executionError = null;
   try {
     await execFileAsync('C:\\Harness\\appearancebench.exe',
