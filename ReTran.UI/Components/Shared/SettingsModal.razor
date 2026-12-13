@@ -101,7 +101,7 @@
 
     private async Task EnsureActiveSectionAvailableAsync()
     {
-        if (SystemAvailable || ActiveSection != SettingsSection.System) return;
+        if (!Open || SystemAvailable || ActiveSection != SettingsSection.System) return;
         await ActiveSectionChanged.InvokeAsync(SettingsSection.Translation);
     }
 

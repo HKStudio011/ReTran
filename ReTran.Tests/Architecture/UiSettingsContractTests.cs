@@ -863,6 +863,7 @@ public class UiSettingsContractTests
         SettingsModalContract.TrySetInjected<ISetupWizardUi>(modal, fx.Setup);
         SettingsModalContract.TrySetInjected<IUpdateUi>(modal, fx.Updates);
         object? selected = null;
+        modalType.GetProperty("Open")!.SetValue(modal, true);
         modalType.GetProperty("ActiveSection")!.SetValue(modal, SettingsSection.System);
         PropertyInfo changed = modalType.GetProperty("ActiveSectionChanged")!;
         changed.SetValue(modal, SettingsModalContract.CreateEventCallback(

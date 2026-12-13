@@ -166,6 +166,7 @@ namespace ReTran_App
                 logger: sp.GetRequiredService<ILogger<SetupCoordinator>>(),
                 listLlmModels: sp.GetRequiredService<PipelineController>().ListLlmModelsAsync));
             AddHomeUiServices(builder.Services);
+            ConfigureWhatsNewRuntimeSmokeIfCompiled(builder.Services);
 
 #if DEBUG
     		builder.Services.AddBlazorWebViewDeveloperTools();
@@ -272,10 +273,13 @@ namespace ReTran_App
             MauiApp app = builder.Build();
             MigrateDatabase(app.Services, dbPath);
             StartAppearanceMemoryProbeIfCompiled(app);
+            StartWhatsNewRuntimeSmokeIfCompiled(app);
             return app;
         }
 
         static partial void StartAppearanceMemoryProbeIfCompiled(MauiApp app);
+        static partial void ConfigureWhatsNewRuntimeSmokeIfCompiled(IServiceCollection services);
+        static partial void StartWhatsNewRuntimeSmokeIfCompiled(MauiApp app);
 
         /// <summary>
         /// Registers the App-owned profile store and file adapter, forwarding the UI contract to the same store singleton.

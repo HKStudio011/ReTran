@@ -88,6 +88,14 @@
         <Compile Include="Services\Appearance\AppearanceMemoryProbeStartup.cs" />
     </ItemGroup>
 
+    <!-- Real-WebView What's New fixture: tests link the state providers directly; normal App builds omit them. -->
+    <ItemGroup>
+        <Compile Remove="Services\WhatsNewRuntimeSmoke\**\*.cs" />
+    </ItemGroup>
+    <ItemGroup Condition="'$(RetranWhatsNewRuntimeSmoke)' == 'true' And '$(Configuration)' == 'Debug'">
+        <Compile Include="Services\WhatsNewRuntimeSmoke\**\*.cs" />
+    </ItemGroup>
+
     <ItemGroup>
         <ProjectReference Include="..\ReTran.UI\ReTran.UI.csproj" />
         <ProjectReference Include="..\ReTran.Updater\ReTran.Updater.csproj">

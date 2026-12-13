@@ -37,6 +37,10 @@
     <Compile Include="..\ReTran.Updater\UpdateStager.cs" Link="Update\UpdateStager.cs" />
     <!-- Unit coverage for the opt-in memory probe; the default App assembly excludes it. -->
     <Compile Include="..\ReTran.App\Services\Appearance\AppearanceMemoryProbe.cs" Link="Appearance\AppearanceMemoryProbe.cs" />
+    <!-- Unit coverage for the opt-in What's New runtime fixture; the default App assembly excludes it. -->
+    <Compile Include="..\ReTran.App\Services\WhatsNewRuntimeSmoke\RuntimeSmoke*.cs"
+             Exclude="..\ReTran.App\Services\WhatsNewRuntimeSmoke\RuntimeSmokeStartup.cs"
+             Link="WhatsNewRuntimeSmoke\%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>

@@ -6,6 +6,10 @@ using Microsoft.AspNetCore.Components.RenderTree;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.JSInterop;
 using ReTran_App.Services;
+using ReTran_App.Services.Setup;
+using ReTran_App.Services.Update;
+using ReTran_App.Services.WhatsNewRuntimeSmoke;
+using ReTran.Tests.Update;
 
 #pragma warning disable BL0006 // Test-only render-tree inspection.
 public class SettingsModalStateTests
@@ -206,6 +210,37 @@ public class SettingsModalStateTests
                 Equals(argument, "old-settings-trigger") || Equals(argument, "new-settings-trigger") ||
                 argument is ElementReference element &&
                 (element.Id == "old-settings-trigger" || element.Id == "new-settings-trigger")));
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 1)]
+    public async Task SettingsModal_SystemUnavailable_EmitsSectionChangeOnlyWhileOpen(
+        bool open, int expectedChanges)
+    {
+        Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
+        IComponent modal = SettingsModalContract.CreateComponent(modalType);
+        using var control = new RuntimeSmokeControl();
+        control.SetState(setup: "active");
+        var setup = new RuntimeSmokeSetup(control);
+        await using var updates = UpdateUiTestHarness.Create();
+        SettingsModalContract.SetInjected<ISetupWizardUi>(modal, setup);
+        SettingsModalContract.SetInjected<IUpdateUi>(modal, updates.Ui);
+        object? selected = null;
+        var changes = 0;
+        modalType.GetProperty("Open")!.SetValue(modal, open);
+        modalType.GetProperty("ActiveSection")!.SetValue(
+            modal, Enum.Parse(SettingsModalContract.SectionType, "System"));
+        PropertyInfo changed = modalType.GetProperty("ActiveSectionChanged")!;
+        changed.SetValue(modal, SettingsModalContract.CreateEventCallback(
+            changed.PropertyType,
+            SettingsModalContract.SectionType,
+            value => { selected = value; changes++; }));
+
+        await SettingsModalContract.InvokeMethodAsync(modal, "OnParametersSetAsync");
+
+        Assert.Equal(expectedChanges, changes);
+        if (open) Assert.Equal(Enum.Parse(SettingsModalContract.SectionType, "Translation"), selected);
     }
 
     private static JsInteropService CreateDeferredFocusService(
