@@ -90,7 +90,7 @@ description: "Task list for Settings modal, Appearance và What’s New"
 
 ## Phase 7: Polish & Cross-Cutting Concerns
 
-- [ ] T021 Chạy full verification theo `specs/004-settings-appearance/quickstart.md`: isolated TEMP/TMP full C# suite, toàn bộ Node tests, `npm ci && npm run build`, Release solution build, clean self-contained publish/runtime smoke cho RCL/What’s New/overlay wallpaper assets; ghi OCR environment skips và mọi manual/game + streaming/UpdateModal exclusions.
+- [x] T021 Chạy full verification theo `specs/004-settings-appearance/quickstart.md`: isolated TEMP/TMP full C# suite, toàn bộ Node tests, `npm ci && npm run build`, Release solution build, clean self-contained publish/runtime smoke cho RCL/What’s New/overlay wallpaper assets; ghi OCR environment skips và mọi manual/game + streaming/UpdateModal exclusions.
 - [ ] T022 Chạy scoped independent code/security review cho wallpaper path/HTTP/cache và toàn branch, xử lý hết Critical/Important; hoàn tất `Docs/performance.md`, `/speckit.converge` cho `specs/004-settings-appearance` và final acceptance trước khi trình bày integration options, không push mà chưa có user approval.
 
 ---
