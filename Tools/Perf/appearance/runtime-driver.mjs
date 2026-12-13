@@ -5,7 +5,12 @@ import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-import { isEmptyObsScene, isLegacyObsScene, isWallpaperObsScene, readObsScene } from './obs-dom-probe.mjs';
+import net from 'node:net';
+import {
+  hasOnlyExpectedHttpOrigin, isEmptyObsScene, isExpectedWallpaperDecode, isLegacyObsScene,
+  isWallpaperNetworkComplete, isWallpaperObsScene, readObsScene,
+} from './obs-dom-probe.mjs';
+import { isLanguageState, isNativeMenuState, isThemeState } from './published-acceptance-oracle.mjs';
 
 const execFileAsync = promisify(execFile);
 const evidence = 'C:\\Evidence';
@@ -118,11 +123,22 @@ async function skipSetupForFixture(cdp, waitForSetup = false) {
 }
 
 async function openAppearance(cdp) {
+  if (await cdp.eval(`!!document.querySelector('.rt-setup-modal') && !!document.querySelector('.rt-settings-modal')`)) {
+    await closeAppearance(cdp);
+  }
   await skipSetupForFixture(cdp);
+  if (await cdp.eval(`document.querySelector('#profiles-sheet')?.classList.contains('open')`)) {
+    await click(cdp, `document.querySelector('#profiles-sheet .rt-sheet-head button')`);
+    await waitFor(() => cdp.eval(`!document.querySelector('#profiles-sheet')?.classList.contains('open')`), 'Profiles close before Settings');
+  }
   const whatsNewLater = `document.querySelector('[data-whats-new-action="later"]')`;
   if (await cdp.eval(`!!(${whatsNewLater})`)) {
-    await click(cdp, whatsNewLater);
-    await waitFor(() => cdp.eval(`!document.querySelector('.rt-whats-new')`), 'auto What\'s New dismissed');
+    await waitFor(async () => {
+      if (!await cdp.eval(`!!document.querySelector('.rt-whats-new')`)) return true;
+      if (await cdp.eval(`!!(${whatsNewLater})`)) await click(cdp, whatsNewLater);
+      await delay(500);
+      return null;
+    }, 'auto What\'s New dismissed', 45000);
   }
   if (!await cdp.eval(`!!document.querySelector('.rt-settings-modal')`)) {
     await waitFor(() => cdp.eval(`[...document.querySelectorAll('button')].some(e => ['Settings','Cài đặt'].includes(e.innerText.trim()))`), 'Settings trigger', 45000);
@@ -467,6 +483,123 @@ async function runNativeParity(cdp) {
   await stopPipeline(cdp); await sse.stop();
 }
 
+async function reloadAppearance(cdp) {
+  await cdp.send('Page.reload', { ignoreCache: true });
+  await waitFor(() => cdp.eval(`!!document.querySelector('.rt-app')`), 'shell restored after WebView reload', 45000);
+  // The disposable fixture deliberately has no network: Setup returns after every full WebView reload.
+  // Wait for that delayed modal before interacting with the shell instead of letting it cover later clicks.
+  await waitFor(() => cdp.eval(`!!document.querySelector('.rt-setup-modal')`), 'fixture Setup after WebView reload', 45000);
+  await closeAppearance(cdp);
+  await skipSetupForFixture(cdp);
+  await openAppearance(cdp);
+  await waitFor(() => cdp.eval(`document.querySelector('#settings-tab-appearance')?.getAttribute('aria-selected') === 'true'
+    && !!document.querySelector('.rt-settings-modal')`), 'Appearance restored after WebView reload', 45000);
+}
+
+async function themeState(cdp, theme) {
+  return cdp.eval(`({
+    preference:localStorage.getItem('retran-theme'),
+    resolved:document.documentElement.getAttribute('data-theme'),
+    pressed:document.querySelector('#appearance-theme-${theme}')?.getAttribute('aria-pressed'),
+    background:getComputedStyle(document.body).backgroundColor,
+    color:getComputedStyle(document.body).color,
+  })`);
+}
+
+async function verifyTheme(cdp, theme) {
+  await click(cdp, `document.querySelector('#appearance-theme-${theme}')`);
+  const resolved = theme === 'system'
+    ? await cdp.eval(`window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'`)
+    : theme;
+  let before;
+  await waitFor(async () => {
+    before = await themeState(cdp, theme);
+    return isThemeState(before, theme, resolved) ? true : null;
+  }, `theme ${theme} applied`);
+  await reloadAppearance(cdp);
+  let after;
+  await waitFor(async () => {
+    after = await themeState(cdp, theme);
+    return isThemeState(after, theme, resolved) ? true : null;
+  }, `theme ${theme} restored after reload`);
+  check(`published theme ${theme} persists with resolved palette after real WebView reload`,
+    isThemeState(after, theme, resolved), { before, after });
+  return after;
+}
+
+async function languageState(cdp, lang) {
+  return cdp.eval(`({
+    preference:localStorage.getItem('retran.lang'),
+    settingsLabel:[...document.querySelectorAll('.rt-top-right .rt-btn-ghost')].at(-1)?.innerText.trim(),
+    pressed:document.querySelector('#appearance-lang-${lang}')?.getAttribute('aria-pressed'),
+  })`);
+}
+
+async function verifyLanguage(cdp, lang, expectedLabel) {
+  let before;
+  try {
+    await waitFor(async () => {
+      before = await languageState(cdp, lang);
+      if (isLanguageState(before, lang, expectedLabel)) return true;
+      await click(cdp, `document.querySelector('#appearance-lang-${lang}')`);
+      await delay(500);
+      return null;
+    }, `language ${lang} applied`, 45000);
+  } catch (error) {
+    await writeJson(`language-failure-${request.id}-${lang}.json`, { error: String(error), state: before });
+    throw error;
+  }
+  await reloadAppearance(cdp);
+  let after;
+  await waitFor(async () => {
+    after = await languageState(cdp, lang);
+    return isLanguageState(after, lang, expectedLabel) ? true : null;
+  }, `language ${lang} restored after reload`);
+  check(`published UI language ${lang} persists with ${expectedLabel} shell text after real WebView reload`,
+    isLanguageState(after, lang, expectedLabel), { before, after });
+  return after;
+}
+
+async function nativeMenuProbe(action) {
+  const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass',
+    '-File', 'C:\\Task16\\native-menu-probe.ps1', '-Action', action], { timeout: 30000 });
+  return JSON.parse(stdout);
+}
+
+async function waitNativeMenu(collapsed) {
+  const expectedProcessId = Number.parseInt(await fs.readFile(`${evidence}\\app.pid`, 'utf8'), 10);
+  let snapshot;
+  await waitFor(async () => {
+    try {
+      const probe = await nativeMenuProbe('Inspect');
+      const settings = await readSettings();
+      snapshot = { ...probe, collapsed: settings.floatingMenuCollapsed, expectedProcessId };
+      return isNativeMenuState(snapshot, collapsed) ? snapshot : null;
+    } catch { return null; }
+  }, `native menu ${collapsed ? 'collapsed' : 'expanded'} Win32 state`, 15000);
+  return snapshot;
+}
+
+async function runNativeMenuAcceptance(cdp) {
+  const hidden = await nativeMenuProbe('Inspect').catch(error => ({ error: String(error) }));
+  check('native menu is absent or hidden before the published UI enables it',
+    !!hidden.error || hidden.visible === false, hidden);
+  await click(cdp, `document.querySelector('button[role="switch"][aria-label="Floating menu"]')`);
+  await waitFor(async () => (await readSettings()).floatingMenuOn === true, 'floating menu enabled');
+  const collapsed = await waitNativeMenu(true);
+  check('published native menu opens collapsed with HTCLIENT and 60x60 geometry',
+    isNativeMenuState(collapsed, true), collapsed);
+  await nativeMenuProbe('Expand');
+  const expanded = await waitNativeMenu(false);
+  check('native WM_LBUTTON expand changes published settings and window geometry',
+    isNativeMenuState(expanded, false), expanded);
+  await nativeMenuProbe('Collapse');
+  const collapsedAgain = await waitNativeMenu(true);
+  check('native WM_LBUTTON collapse restores published settings and 60x60 geometry',
+    isNativeMenuState(collapsedAgain, true), collapsedAgain);
+  await writeJson(`native-menu-${request.id}.json`, { hidden, collapsed, expanded, collapsedAgain });
+}
+
 async function runShellRestart() {
   await stopPipeline(cdp);
   await closeAppearance(cdp);
@@ -482,7 +615,50 @@ async function runShellRestart() {
     && svg.url === 'https://0.0.0.1/_content/ReTran.UI/whats-new/settings-appearance.svg'
     && svg.mime?.toLowerCase().startsWith('image/svg+xml'), svg);
 
+  const lightTheme = await verifyTheme(cdp, 'light');
+  const darkTheme = await verifyTheme(cdp, 'dark');
+  check('published Light and Dark apply distinct computed palettes',
+    lightTheme.background !== darkTheme.background, { lightTheme, darkTheme });
+  const systemTheme = await verifyTheme(cdp, 'system');
+  await verifyLanguage(cdp, 'vi', 'Cài đặt');
+  await verifyLanguage(cdp, 'en', 'Settings');
+
   await closeAppearance(cdp);
+  const settingsClosed = await cdp.eval(`!document.querySelector('.rt-settings-modal')`);
+  await waitFor(() => cdp.eval(`!document.querySelector('.rt-topbar')?.hasAttribute('inert')`), 'topbar active after Settings close');
+  const profilesTrigger = `document.querySelectorAll('.rt-top-right .rt-btn-ghost')[0]`;
+  try {
+    await waitFor(async () => {
+      if (await cdp.eval(`document.querySelector('#profiles-sheet')?.classList.contains('open')`)) return true;
+      if (await cdp.eval(`!!(${profilesTrigger})`)) await click(cdp, profilesTrigger);
+      await delay(500);
+      return null;
+    }, 'Profiles drawer open', 45000);
+  } catch (error) {
+    const diagnostic = await cdp.eval(`(() => {
+      const trigger=${profilesTrigger};
+      const r=trigger?.getBoundingClientRect();
+      const hit=r?document.elementFromPoint(r.x+r.width/2,r.y+r.height/2):null;
+      return {topbarInert:document.querySelector('.rt-topbar')?.hasAttribute('inert'),
+        triggerText:trigger?.innerText,hit:hit?.outerHTML?.slice(0,500),
+        profiles:document.querySelector('#profiles-sheet')?.outerHTML?.slice(0,500),
+        bodyText:document.body.innerText.slice(0,2000)};
+    })()`);
+    await writeJson(`profiles-open-failure-${request.id}.json`, { error: String(error), diagnostic });
+    throw error;
+  }
+  await waitFor(() => cdp.eval(`(() => { const sheet=document.querySelector('#profiles-sheet'); return sheet?.classList.contains('open')
+    && !sheet.hasAttribute('aria-hidden') && sheet.contains(document.activeElement); })()`), 'Profiles drawer focus');
+  const profilesOpen = await cdp.eval(`(() => { const sheet=document.querySelector('#profiles-sheet'); return {open:sheet.classList.contains('open'),hidden:sheet.hasAttribute('aria-hidden'),ariaHidden:sheet.getAttribute('aria-hidden'),title:document.querySelector('#profiles-sheet-title')?.innerText,activeInside:sheet.contains(document.activeElement),setup:!!document.querySelector('.rt-setup-modal')}; })()`);
+  await click(cdp, `document.querySelector('#profiles-sheet .rt-sheet-head button')`);
+  await waitFor(() => cdp.eval(`!document.querySelector('#profiles-sheet')?.classList.contains('open')`), 'Profiles drawer close');
+  const profilesClosed = await cdp.eval(`(() => { const sheet=document.querySelector('#profiles-sheet'); return {open:sheet.classList.contains('open'),hidden:sheet.hasAttribute('aria-hidden'),ariaHidden:sheet.getAttribute('aria-hidden')}; })()`);
+  check('published Settings modal and Profiles drawer open and close interactively',
+    settingsClosed && profilesOpen.open && !profilesOpen.hidden && profilesOpen.title === 'Cache profiles'
+      && profilesOpen.activeInside && !profilesOpen.setup && !profilesClosed.open && profilesClosed.hidden,
+    { settingsClosed, profilesOpen, profilesClosed });
+  await runNativeMenuAcceptance(cdp);
+
   await skipSetupForFixture(cdp);
   await ensureMode(cdp, 'frosted', 8);
   const before = await readSettings();
@@ -512,6 +688,12 @@ async function runShellRestart() {
   await skipSetupForFixture(cdp, true);
   await openAppearance(cdp);
   const after = await readSettings();
+  const restartedTheme = await themeState(cdp, 'system');
+  const restartedLanguage = await languageState(cdp, 'en');
+  check('published System theme and English UI language survive the real App restart',
+    isThemeState(restartedTheme, 'system', systemTheme.resolved)
+      && isLanguageState(restartedLanguage, 'en', 'Settings'),
+    { systemTheme, restartedTheme, restartedLanguage });
   await waitFor(() => cdp.eval(`document.documentElement.dataset.wallpaper === 'true'
     && getComputedStyle(document.body,'::before').backgroundImage.startsWith('url(')`), 'wallpaper preview after restart');
   const afterPreview = await cdp.eval(`({wallpaper:document.documentElement.dataset.wallpaper,image:getComputedStyle(document.body,'::before').backgroundImage,opacity:getComputedStyle(document.body,'::before').opacity})`);
@@ -523,8 +705,8 @@ async function runShellRestart() {
     && afterPreview.image.startsWith('url('), afterPreview);
 }
 
-async function runCorrectness(cdp) {
-  console.log('STEP correctness: stop stale session and open OBS');
+async function runCorrectness(cdp, obsOnly = false) {
+  console.log(`STEP correctness: stop stale session and open OBS (obsOnly=${obsOnly})`);
   await stopPipeline(cdp);
   const obs = await openObs(); await obs.ensureSource();
   const version = await obs.request('GetVersion');
@@ -540,9 +722,11 @@ async function runCorrectness(cdp) {
   check('legacy wallpaper endpoint rejects read', (await fetch(`${origin}/appearance/wallpaper?revision=0`)).status === 404);
   const legacyObs = await readObsDom('OBS legacy DOM scene', scene => isLegacyObsScene(scene));
   check('actual OBS fallback source renders the complete legacy DOM scene', isLegacyObsScene(legacyObs), legacyObs);
-  const legacyNative = await nativeCapture(`${request.id}-legacy-native`);
-  check('actual native legacy overlay renders through validated style-only PrintWindow oracle',
-    legacyNative.PrintWindow && legacyNative.Visible && legacyNative.NonTransparentSamples > 0, legacyNative);
+  if (!obsOnly) {
+    const legacyNative = await nativeCapture(`${request.id}-legacy-native`);
+    check('actual native legacy overlay renders through validated style-only PrintWindow oracle',
+      legacyNative.PrintWindow && legacyNative.Visible && legacyNative.NonTransparentSamples > 0, legacyNative);
+  }
   await stopPipeline(cdp);
   const emptyObs = await readObsDom('OBS empty DOM scene', scene => isEmptyObsScene(scene));
   check('actual OBS empty payload clears every DOM scene element', isEmptyObsScene(emptyObs), emptyObs);
@@ -564,14 +748,13 @@ async function runCorrectness(cdp) {
   check('SSE appearance whitelist excludes blur/path/asset/image bytes', !('blur' in active.appearance)
     && !serialized.includes('wallpaperPath') && !serialized.includes('assetId') && !serialized.includes('data:image')
     && active.appearance.wallpaperUrl === `/appearance/wallpaper?revision=${revision}`);
-  const native = await nativeCapture(`${request.id}-frosted-native`);
-  check('actual native frosted wallpaper differs from legacy through validated style-only PrintWindow oracle',
-    native.PrintWindow && native.Visible && native.Sha256 !== legacyNative.Sha256 && native.ColoredSamples > 0,
-    { native, legacySha256: legacyNative.Sha256, revision });
-  const frostedObs = await readObsDom('OBS frosted wallpaper DOM scene',
-    scene => isWallpaperObsScene(scene, revision));
-  check('actual OBS frosted wallpaper decodes into every material pill without text filters',
-    isWallpaperObsScene(frostedObs, revision), frostedObs);
+  if (!obsOnly) {
+    const native = await nativeCapture(`${request.id}-frosted-native`);
+    check('actual native frosted wallpaper differs from legacy through validated style-only PrintWindow oracle',
+      native.PrintWindow && native.Visible && native.Sha256 !== legacyNative.Sha256 && native.ColoredSamples > 0,
+      { native, legacySha256: legacyNative.Sha256, revision });
+  }
+  await readObsWallpaperEvidence(revision, 'initial-load');
 
   const originalRevision = revision;
   await openAppearance(cdp); await upload(cdp, `${evidence}\\wallpaper-b.png`); await closeAppearance(cdp);
@@ -584,10 +767,7 @@ async function runCorrectness(cdp) {
   check('late request after source replace returns original bytes', lateReplace.status === 200
     && sha(Buffer.from(await lateReplace.arrayBuffer())) === sha(sessionBytes));
   await obs.reloadSource();
-  const reloadedReplace = await readObsDom('OBS late reload after source replace',
-    scene => isWallpaperObsScene(scene, originalRevision));
-  check('actual OBS late reload after source replace still renders the active revision',
-    isWallpaperObsScene(reloadedReplace, originalRevision), reloadedReplace);
+  await readObsWallpaperEvidence(originalRevision, 'late-replace-reload');
 
   await openAppearance(cdp);
   await click(cdp, `document.querySelector('#appearance-wallpaper-remove')`);
@@ -600,10 +780,7 @@ async function runCorrectness(cdp) {
   check('late request after source remove returns original bytes', lateRemove.status === 200
     && sha(Buffer.from(await lateRemove.arrayBuffer())) === sha(sessionBytes));
   await obs.reloadSource();
-  const reloadedRemove = await readObsDom('OBS late reload after source remove',
-    scene => isWallpaperObsScene(scene, originalRevision), 10000);
-  check('actual OBS late reload after source remove still renders the active revision',
-    isWallpaperObsScene(reloadedRemove, originalRevision), reloadedRemove);
+  await readObsWallpaperEvidence(originalRevision, 'late-remove-reload');
   await stopPipeline(cdp);
   const clearedActiveObs = await readObsDom('OBS cleared active DOM scene', scene => isEmptyObsScene(scene));
   check('OBS clears wallpaper and boxes on empty frame', isEmptyObsScene(clearedActiveObs), clearedActiveObs);
@@ -624,12 +801,17 @@ async function runCorrectness(cdp) {
   const squareFrame = sse.latest(frame => frame.boxes?.length === 60 && frame.frameWidth === 1080 && frame.frameHeight === 1080);
   check('square frame keeps same effective appearance and 60 boxes', !!squareFrame);
   await obs.request('SetInputSettings', { inputName: 'Appearance', inputSettings: { width: 1080, height: 1080 } });
+  const squareStyle = {
+    opacity: '0.25', backgroundSize: '1920px 1080px', backgroundPosition: '-420px 0px',
+    maskImage: 'linear-gradient(to right, rgba(0, 0, 0, 0) 0%, rgb(0, 0, 0) 12%, rgb(0, 0, 0) 88%, rgba(0, 0, 0, 0) 100%)',
+    x: 0, y: 0, width: 1080, height: 1080,
+  };
   const squareObs = await readObsDom('OBS square wallpaper DOM scene', scene =>
     scene.viewport?.width === 1080 && scene.viewport?.height === 1080
-      && isWallpaperObsScene(scene, squareFrame.appearance.revision));
+      && isWallpaperObsScene(scene, squareFrame.appearance.revision, 60, 59, squareStyle));
   check('square frame renders the same effective wallpaper revision in actual OBS',
     squareObs.viewport?.width === 1080 && squareObs.viewport?.height === 1080
-      && isWallpaperObsScene(squareObs, squareFrame.appearance.revision), squareObs);
+      && isWallpaperObsScene(squareObs, squareFrame.appearance.revision, 60, 59, squareStyle), squareObs);
   await stopPipeline(cdp);
 
   // Missing and corrupt source fixtures run stopped so the prepared variant must be rebuilt and fail before Start.
@@ -657,6 +839,188 @@ async function runCorrectness(cdp) {
   await writeJson(`correctness-${request.id}.json`, { obsVersion: version,
     sseFrameCount: sse.frames.length, sseErrors: sse.errors, checks: results });
   await sse.stop(); obs.close();
+}
+
+async function sessionInfo(revision) {
+  const path = `${appearanceRoot}\\sessions\\${revision}.png`;
+  const bytes = await fs.readFile(path);
+  return { revision, path, length: bytes.length, sha256: sha(bytes) };
+}
+
+async function wallpaperHttpInfo(revision) {
+  const response = await fetch(`${origin}/appearance/wallpaper?revision=${revision}`);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  return { revision, status: response.status, length: bytes.length,
+    sha256: response.status === 200 ? sha(bytes) : null };
+}
+
+async function physicalSessionCount() {
+  return (await fs.readdir(`${appearanceRoot}\\sessions`)).filter(name => name.endsWith('.png')).length;
+}
+
+async function openRawWallpaperResponse(revision) {
+  const socket = new net.Socket();
+  return new Promise((resolve, reject) => {
+    let received = Buffer.alloc(0);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(new Error('Raw wallpaper response headers timed out'));
+    }, 10000);
+    socket.on('error', error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    socket.on('data', chunk => {
+      if (settled) return;
+      received = Buffer.concat([received, chunk]);
+      const end = received.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      settled = true;
+      clearTimeout(timer);
+      const headers = received.subarray(0, end + 4).toString('latin1');
+      const initialBodyBytes = received.length - (end + 4);
+      socket.pause();
+      const contentLength = Number.parseInt(headers.match(/Content-Length:\s*(\d+)/i)?.[1] ?? '0', 10);
+      resolve({ socket, headers, initialBodyBytes, contentLength });
+    });
+    socket.connect(17863, '127.0.0.1', () => {
+      socket.write(`GET /appearance/wallpaper?revision=${revision} HTTP/1.1\r\nHost: 127.0.0.1:17863\r\n\r\n`);
+    });
+  });
+}
+
+async function runRetention(cdp) {
+  let raw;
+  const sse = new SseRecorder();
+  const stages = {};
+  try {
+    await stopPipeline(cdp);
+    await ensureMode(cdp, 'frosted', 0);
+    await sse.start();
+    const startSession = async label => {
+      await startPipeline(cdp, { fps: 10 });
+      const expectedRevision = (await readSettings()).appearanceRevision;
+      const frame = await waitFor(() => sse.latest(candidate => candidate.boxes?.length === 60
+        && candidate.appearance?.wallpaperUrl && candidate.appearance.revision === expectedRevision),
+      `${label} active wallpaper frame at settings revision ${expectedRevision}`);
+      const revision = frame.appearance.revision;
+      return { frame, revision, expectedRevision, session: await sessionInfo(revision) };
+    };
+    const replace = async file => {
+      await openAppearance(cdp);
+      await upload(cdp, file);
+      await closeAppearance(cdp);
+    };
+    const selectStaged = async (assetId, stagedSource) => {
+      await fs.copyFile(stagedSource, `${appearanceRoot}\\sources\\${assetId}.png`);
+      const settings = await readSettings();
+      settings.wallpaperAssetId = assetId;
+      settings.appearanceRevision++;
+      settings.appearanceGlass = 'frosted';
+      settings.wallpaperBlur = 0;
+      await writeSettings(settings);
+    };
+
+    // Import every source before opening the raw response: its real server deadline is five seconds.
+    // Replacement deletes old assets, so preserve the importer's normalized bytes for staged selection.
+    // Every session/lease still runs in the published App; no session copy is manufactured by the harness.
+    await replace(`${evidence}\\wallpaper-b.png`);
+    const assetB = (await readSettings()).wallpaperAssetId;
+    const stagedSourceB = `${evidence}\\retention-b-source.png`;
+    await fs.copyFile(`${appearanceRoot}\\sources\\${assetB}.png`, stagedSourceB);
+    await replace(`${evidence}\\wallpaper-a.png`);
+    const assetC = (await readSettings()).wallpaperAssetId;
+    const stagedSourceC = `${evidence}\\retention-c-source.png`;
+    await fs.copyFile(`${appearanceRoot}\\sources\\${assetC}.png`, stagedSourceC);
+    stages.staging = { method: 'published-UI imports before raw lease; normalized-byte restore and settings-file selection after raw lease' };
+    await replace(`${evidence}\\wallpaper-retention.png`);
+    const a = await startSession('A');
+    const revisionA = a.revision;
+    await replace(`${evidence}\\wallpaper-a.png`);
+    await openAppearance(cdp);
+    await click(cdp, `document.querySelector('#appearance-wallpaper-remove')`);
+    await waitFor(async () => !(await readSettings()).wallpaperAssetId, 'A source removal');
+    await closeAppearance(cdp);
+    const activeEndpointA = await wallpaperHttpInfo(revisionA);
+    stages.activeSceneAndSessionA = {
+      settingsRevision: (await readSettings()).appearanceRevision,
+      activeRevision: a.frame.appearance.revision,
+      endpoint: activeEndpointA,
+      file: await sessionInfo(revisionA),
+    };
+    check('A active scene/current-session lease survives source replace/remove',
+      stages.activeSceneAndSessionA.activeRevision === revisionA
+        && activeEndpointA.status === 200 && activeEndpointA.sha256 === a.session.sha256,
+      stages.activeSceneAndSessionA);
+
+    raw = await openRawWallpaperResponse(revisionA);
+    stages.rawA = { headers: raw.headers, initialBodyBytes: raw.initialBodyBytes,
+      contentLength: raw.contentLength, paused: raw.socket.isPaused() };
+    check('raw A response is 200 and paused before its full body completes',
+      raw.headers.startsWith('HTTP/1.1 200') && raw.contentLength === a.session.length
+        && raw.socket.isPaused() && raw.initialBodyBytes < raw.contentLength, stages.rawA);
+
+    await stopPipeline(cdp);
+    const stoppedA = await sessionInfo(revisionA);
+    stages.stoppedSceneA = { file: stoppedA, rawResponseOpen: true };
+    check('A session copy and paused raw response remain readable after scene clear',
+      stoppedA.sha256 === a.session.sha256, stages.stoppedSceneA);
+
+    await selectStaged(assetB, stagedSourceB);
+    const b = await startSession('B');
+    const revisionB = b.revision;
+    const previousA = await sessionInfo(revisionA);
+    const currentEndpointB = await wallpaperHttpInfo(revisionB);
+    stages.bCurrentAPrevious = { previousA, currentB: currentEndpointB, revisions: { A: revisionA, B: revisionB } };
+    check('B current and A previous session copies are readable before the third start',
+      revisionB !== revisionA && previousA.sha256 === a.session.sha256 && currentEndpointB.status === 200
+        && currentEndpointB.sha256 === b.session.sha256, stages.bCurrentAPrevious);
+
+    await stopPipeline(cdp);
+    await selectStaged(assetC, stagedSourceC);
+    const c = await startSession('C');
+    const revisionC = c.revision;
+    const rejectedA = await wallpaperHttpInfo(revisionA);
+    const rejectedB = await wallpaperHttpInfo(revisionB);
+    const previousB = await sessionInfo(revisionB);
+    const currentC = await wallpaperHttpInfo(revisionC);
+    const pinnedA = await sessionInfo(revisionA);
+    const beforeReleaseCount = await physicalSessionCount();
+    const rawOpen = !raw.socket.destroyed;
+    stages.cEvictedA = { rejectedA, rejectedB, previousB, currentC, pinnedA, beforeReleaseCount, rawOpen,
+      revisions: { A: revisionA, B: revisionB, C: revisionC } };
+    check('C evicts A for new leases while raw response pins A and B/C remain current+previous',
+      new Set([revisionA, revisionB, revisionC]).size === 3 && rawOpen
+        && rejectedA.status === 404 && rejectedB.status === 404
+        && previousB.sha256 === b.session.sha256 && currentC.status === 200
+        && currentC.sha256 === c.session.sha256 && pinnedA.sha256 === a.session.sha256
+        && beforeReleaseCount === 3, stages.cEvictedA);
+
+    raw.socket.destroy();
+    raw = null;
+    await waitFor(async () => {
+      try { await fs.access(a.session.path); return null; } catch { return true; }
+    }, 'A physical deletion after raw response release', 10000);
+    const afterReleaseCount = await physicalSessionCount();
+    const remainingB = await sessionInfo(revisionB);
+    const remainingC = await sessionInfo(revisionC);
+    stages.releasedA = { deletedA: true, afterReleaseCount, remainingB, remainingC };
+    check('raw response release physically deletes only evicted A and retains B/C',
+      afterReleaseCount === 2 && remainingB.sha256 === b.session.sha256
+        && remainingC.sha256 === c.session.sha256, stages.releasedA);
+    await writeJson(`retention-${request.id}.json`, {
+      revisions: { A: revisionA, B: revisionB, C: revisionC }, stages,
+    });
+  } finally {
+    raw?.socket.destroy();
+    await stopPipeline(cdp).catch(() => {});
+    await sse.stop();
+  }
 }
 
 async function measureObs(obs, label, frames = 100) {
@@ -1016,6 +1380,59 @@ async function readObsDom(description, predicate, timeout = 20000) {
   }
 }
 
+async function readObsWallpaperEvidence(revision, label, boxCount = 60, materialBoxCount = 59, style) {
+  const probe = await waitFor(async () => {
+    const candidate = await openObsCef();
+    return candidate.cef ? candidate : null;
+  }, `OBS CDP target for ${label}`, 30000);
+  const cef = probe.cef;
+  const url = `${origin}/appearance/wallpaper?revision=${revision}`;
+  let scene, decode, phase = 'network-enable';
+  try {
+    await cef.send('Network.enable');
+    await cef.send('Network.setCacheDisabled', { cacheDisabled: true });
+    phase = 'page-reload';
+    await cef.send('Page.reload', { ignoreCache: true });
+    phase = 'style-and-crop';
+    await waitFor(async () => {
+      scene = await readObsScene(cef);
+      return isWallpaperObsScene(scene, revision, boxCount, materialBoxCount, style) ? true : null;
+    }, `OBS ${label} wallpaper style/crop`, 30000);
+    phase = 'scene-network';
+    await waitFor(() => isWallpaperNetworkComplete(cef.events, url) ? true : null,
+      `OBS ${label} scene request network completion`, 15000);
+    const sceneNetworkComplete = isWallpaperNetworkComplete(cef.events, url);
+    phase = 'independent-decode';
+    decode = await cef.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(url)}, {cache:'no-store'});
+      const blob = await response.blob();
+      const bitmap = await createImageBitmap(blob);
+      let result;
+      try { result = {status:response.status,type:blob.type,width:bitmap.width,height:bitmap.height}; }
+      finally { bitmap.close(); }
+      return {...result,closed:true};
+    })()`);
+    const network = cef.events.filter(event => event.method.startsWith('Network.'));
+    const onlyExpectedOrigin = hasOnlyExpectedHttpOrigin(network, origin);
+    const pass = isWallpaperObsScene(scene, revision, boxCount, materialBoxCount, style)
+      && sceneNetworkComplete && onlyExpectedOrigin && isExpectedWallpaperDecode(decode, 1920, 1080);
+    const evidence = { revision, url, sceneNetworkComplete, onlyExpectedOrigin, scene, decode, network, pass,
+      boxes: boxCount, materialPills: materialBoxCount, excludedTinyBoxes: boxCount - materialBoxCount };
+    await writeJson(`obs-wallpaper-${request.id}-${label}.json`, evidence);
+    check(`actual OBS ${label} scene network, independent natural decode, style/crop and loopback-only requests`, pass,
+      { revision, sceneNetworkComplete, onlyExpectedOrigin, decode,
+        boxes: boxCount, materialPills: materialBoxCount, excludedTinyBoxes: boxCount - materialBoxCount });
+  } catch (error) {
+    await writeJson(`obs-wallpaper-${request.id}-${label}-failure.json`, {
+      revision, url, phase, error: String(error), scene, decode,
+      network: cef.events.filter(event => event.method.startsWith('Network.')),
+    });
+    throw error;
+  } finally {
+    cef.close();
+  }
+}
+
 function metricMap(metrics) {
   return Object.fromEntries((metrics || []).map(metric => [metric.name, metric.value]));
 }
@@ -1176,6 +1593,8 @@ try {
   else if (request.action === 'appcore-memory') await runAppCoreMemory(cdp);
   else if (request.action === 'appcore-memory-gc') await runAppCoreMemoryGc(cdp);
   else if (request.action === 'shell-restart') await runShellRestart();
+  else if (request.action === 'retention') await runRetention(cdp);
+  else if (request.action === 'obs-correctness') await runCorrectness(cdp, true);
   else if (request.action === 'correctness') await runCorrectness(cdp);
   else if (request.action === 'perf') await runPerformance(cdp);
   else if (request.action === 'obs-latency') await runObsLatency(cdp);

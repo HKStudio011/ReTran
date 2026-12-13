@@ -71,6 +71,27 @@ foreach ($kind in @('a','b')) {
     $font.Dispose(); $graphics.Dispose(); $bitmap.Dispose()
 }
 
+# High-entropy retention input: the raw HTTP client can pause after headers while the server still
+# owns the response lease. This is a new fixture; wallpaper-a/b and their existing uses are unchanged.
+$noiseBitmap = [System.Drawing.Bitmap]::new(1800,1800,[System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+$noiseData = $noiseBitmap.LockBits(
+    [System.Drawing.Rectangle]::new(0,0,1800,1800),
+    [System.Drawing.Imaging.ImageLockMode]::WriteOnly,
+    [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+try {
+    $noiseBytes = New-Object byte[] ([Math]::Abs($noiseData.Stride) * 1800)
+    [System.Random]::new(16016).NextBytes($noiseBytes)
+    [System.Runtime.InteropServices.Marshal]::Copy($noiseBytes,0,$noiseData.Scan0,$noiseBytes.Length)
+}
+finally {
+    $noiseBitmap.UnlockBits($noiseData)
+}
+$noiseBitmap.Save((Join-Path $evidence 'wallpaper-retention.png'),[System.Drawing.Imaging.ImageFormat]::Png)
+$noiseBitmap.Dispose()
+if (-not (Test-Path (Join-Path $evidence 'wallpaper-retention.png'))) {
+    throw 'The retention wallpaper fixture was not created.'
+}
+
 $machine = [ordered]@{
     computer = $env:COMPUTERNAME; user = $env:USERNAME
     os = (Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber)
