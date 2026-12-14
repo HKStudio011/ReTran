@@ -34,7 +34,7 @@ Nguồn: spec `Docs/superpowers/specs/2026-10-14-version-update-design.md` (§ l
 | Ngày | Phiên bản | Mục 1 | Mục 2 | Mục 3 | Mục 4 | Ghi chú |
 |---|---|---|---|---|---|---|
 | 2026-11-26 | 0.1.0 / local `b72ec20` | chưa chạy — USER | chưa chạy live release; local clean-package PASS | chưa chạy A→B | chưa chạy trên live release | Không dùng secret/tag/push; chi tiết local ở §2.1, automated fail-closed tests PASS nhưng không thay negative E2E. |
-| 2026-12-14 | 0.4.0 / local prep | chưa chạy — USER | local clean-package PASS | chưa chạy A→B | chưa chạy trên live release | Không push/tag; chi tiết local ở §2.2. Cần dùng v0.3.0 → v0.4.0 cho live E2E. |
+| 2026-12-14 | 0.4.0 / local prep | `release` + `UPDATE_SIGNING_KEY` confirmed | local clean-package + signed workflow PASS | **PASS v0.3.0 → v0.4.0** | missing-signature + tampered zip + installer recovery PASS | Release `v0.4.0` published; chi tiết local ở §2.2 và live E2E ở §2.3. |
 
 ### 2.1 Verification local Task 5 — 2026-11-26
 
@@ -52,9 +52,18 @@ Nguồn: spec `Docs/superpowers/specs/2026-10-14-version-update-design.md` (§ l
 - **Node/frontend/Release:** **120/120 Node tests pass**; `npm run build` pass; Release solution **0 errors**, 360 warnings hiện hữu. Không đổi dependency manifests hoặc chạy `npm audit fix`.
 - **Clean package:** `Test-ReleasePackage.ps1 -ExpectedTag v0.4.0` pass, giữ nguyên **719 App payload hashes** sau Core merge. Core `capture list-monitors` exit 0, Updater no-args usage exit 1. What’s New SVG có cùng SHA-256 với source; `overlay.html`, `overlay.js`, `overlay.css` đều có trong published layout.
 - **Real WebView fake-version smoke:** **7/7 scenarios, 101 assertions, 179 requests, 0 external/release-note URLs, 0 cleanup failures**. Đây là controlled Debug providers, không phải live update/install/finalize.
-- **Chưa chạy:** push/tag/publish, GitHub Actions, secret/environment verification, live A→B từ `v0.3.0` lên `v0.4.0`, missing-signature/tampered zip và terminal recovery trên release thật. Các mục này vẫn là blocker trước khi đánh dấu E2E hoàn tất.
+- **Đã hoàn tất sau đó:** PR #9 CI pass/merge, push branch, publish release `v0.4.0`, environment/secret confirmation, signed workflow, live A→B, missing-signature, tampered zip và installer recovery. Các phần còn lại ngoài acceptance này là game + streaming, real OCR sidecar, OBS GPU raster, total RAM <500 MB và pristine Setup/UpdateModal acceptance trên môi trường khác.
 
-### 2.3 Phần chưa verify / blocker trước release thật
+### 2.3 Live E2E v0.4.0 — 2026-12-14
+
+- **PR/workflow/release:** PR #9 CI pass và merge; release `v0.4.0` được tạo tại `8498110`, workflow Build Release `49262965391` **success** sau required deployment approval. Signed assets gồm zip, `.sig`, `SHA256SUMS.txt`; zip digest `9bd0eb472f61f24c140c533d12f2e87f85fb08cea888cc7f867b2c955cb53a47` khớp SHA256SUMS.
+- **Happy path A→B:** package A `v0.3.0` từ GitHub Releases được cài rồi update trực tiếp lên `v0.4.0` qua flow thật. App cũ thoát cho updater, bản B mở lại đúng `v0.4`; What’s New `0.4.0.0` tự mở và Appearance controls hoạt động. Evidence: `%LOCALAPPDATA%\Temp\opencode\retran-v040-live-e2e\live-result.json` (`ok=true`, 6 checks).
+- **Missing signature:** tạm xóa `.sig` trên release, client báo `Update failed: download error`, App `v0.3.0` tiếp tục chạy và Updater không launch. Asset `.sig` đã được upload khôi phục.
+- **Tampered zip:** đổi một byte của zip trên release, client báo đúng `Update failed: package verification error`, App `v0.3.0` tiếp tục chạy và Updater không launch. Zip gốc và digest đã được khôi phục.
+- **Installer launch recovery — PASS:** `ReTran.Updater.exe` bị vô hiệu chỉ trong fixture A. Log xác nhận `Update aborted: installer launch failed`; process cũ thoát và App mở lại đúng `v0.3.0`. Error mapping trên UI được unit tests kiểm chứng; không claim rằng toast sau restart đã được live-capture. Các lần harness chờ lỗi trên App mới bị timeout được ghi nhận là điểm assert sai, không phải product failure.
+- **Fixture boundaries:** reuse venv/models thật có sẵn, `isComplete=true` để tách setup khỏi update smoke; không tải OCR hay tạo artifact giả. Negative asset changes đều được khôi phục. Không dùng screenshot/external assets ngoài GitHub Releases thật.
+
+### 2.4 Phần chưa verify / blocker trước release thật
 
 - Chưa tạo/xác minh GitHub environment `release` và `UPDATE_SIGNING_KEY`; không ký bằng secret thật, không chạy GitHub Actions release, upload hoặc attestation.
 - Chưa chạy hai build/release A→B cho happy path, cũng chưa xoá `.sig`/tamper zip trên release thật cho negative E2E. Các kịch bản terminal recovery ở mục 1 cũng mới chỉ có automated regression, chưa chạy live E2E. Các mục này vẫn **chưa chạy**, không được suy ra PASS từ local package smoke hoặc unit tests.
