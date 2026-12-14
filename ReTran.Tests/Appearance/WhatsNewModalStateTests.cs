@@ -275,8 +275,8 @@ public class WhatsNewModalStateTests
     }
 
     [Theory]
-    [InlineData("vi", "Có gì mới trong ReTran 0.3.0.0", "Khám phá Appearance", "Để sau")]
-    [InlineData("en", "What's new in ReTran 0.3.0.0", "Explore Appearance", "Later")]
+    [InlineData("vi", "Có gì mới trong ReTran 0.4.0.0", "Khám phá Appearance", "Để sau")]
+    [InlineData("en", "What's new in ReTran 0.4.0.0", "Explore Appearance", "Later")]
     public void WhatsNewModal_LocalContent_HasLocalizedDialogHeroFeaturesAndActions(
         string language,
         string versionTitle,

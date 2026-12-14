@@ -14,9 +14,9 @@ public sealed class WhatsNewRuntimeSmokeTests
     {
         using var control = new RuntimeSmokeControl();
         var updates = new RuntimeSmokeUpdateService(control);
-        control.SetState(currentVersion: "0.3.0.0", updateAvailable: true);
+        control.SetState(currentVersion: "0.4.0.0", updateAvailable: true);
 
-        Assert.Equal("0.3.0.0", updates.CurrentVersion);
+        Assert.Equal("0.4.0.0", updates.CurrentVersion);
         ReleaseInfo? release = await updates.CheckForUpdatesAsync();
         Assert.NotNull(release);
         Assert.Equal("v99.0.0", release.TagName);

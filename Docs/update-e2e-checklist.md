@@ -34,6 +34,7 @@ Nguồn: spec `Docs/superpowers/specs/2026-10-14-version-update-design.md` (§ l
 | Ngày | Phiên bản | Mục 1 | Mục 2 | Mục 3 | Mục 4 | Ghi chú |
 |---|---|---|---|---|---|---|
 | 2026-11-26 | 0.1.0 / local `b72ec20` | chưa chạy — USER | chưa chạy live release; local clean-package PASS | chưa chạy A→B | chưa chạy trên live release | Không dùng secret/tag/push; chi tiết local ở §2.1, automated fail-closed tests PASS nhưng không thay negative E2E. |
+| 2026-12-14 | 0.4.0 / local prep | chưa chạy — USER | local clean-package PASS | chưa chạy A→B | chưa chạy trên live release | Không push/tag; chi tiết local ở §2.2. Cần dùng v0.3.0 → v0.4.0 cho live E2E. |
 
 ### 2.1 Verification local Task 5 — 2026-11-26
 
@@ -44,7 +45,16 @@ Nguồn: spec `Docs/superpowers/specs/2026-10-14-version-update-design.md` (§ l
 - **OCR delegate + host review:** review toàn diff `d1d11b7..b72ec20` theo update/release background; không tìm thấy Critical/Important. Preview bỏ qua script vì `.gitignore` `[Rr]elease/`, nên script được truyền explicit vào `ocr delegate rule` và host review cùng 15 file còn lại.
 - **Bốn environment skips, không tính là pass:** `Ocr_RealSidecar_EndToEnd_PrintsSpotsJson`, `OcrLoop_RealSidecar_FakeSource_EmitsTwoJsonLines`, `DisplayCatalog_MatchesPythonCatalog`, `Sidecar_Device_ReturnsGpuDeviceAndCapability`; worktree thiếu `ReTran.OCR/.venv/Scripts/python.exe`.
 
-### 2.2 Phần chưa verify / blocker trước release thật
+### 2.2 Verification local v0.4.0 — 2026-12-14
+
+- **Version/catalog:** `Version=0.4.0.0`, `ApplicationDisplayVersion=0.4.0`, `ApplicationVersion=4`; What’s New manifest cũng `0.4.0.0`. RED trước cập nhật catalog: 24/149 focused cases fail vì content cũ `0.3.0.0`; GREEN sau đồng bộ: **149/149**.
+- **Full suite:** **1653 total, 0 errors/failed, 2 OCR environment skips**. Hai real-sidecar tests bị skip vì Paddle/venv/model unavailable; `ServeM4IntegrationTests` dùng environment fallback và không được tính là real-sidecar coverage.
+- **Node/frontend/Release:** **120/120 Node tests pass**; `npm run build` pass; Release solution **0 errors**, 360 warnings hiện hữu. Không đổi dependency manifests hoặc chạy `npm audit fix`.
+- **Clean package:** `Test-ReleasePackage.ps1 -ExpectedTag v0.4.0` pass, giữ nguyên **719 App payload hashes** sau Core merge. Core `capture list-monitors` exit 0, Updater no-args usage exit 1. What’s New SVG có cùng SHA-256 với source; `overlay.html`, `overlay.js`, `overlay.css` đều có trong published layout.
+- **Real WebView fake-version smoke:** **7/7 scenarios, 101 assertions, 179 requests, 0 external/release-note URLs, 0 cleanup failures**. Đây là controlled Debug providers, không phải live update/install/finalize.
+- **Chưa chạy:** push/tag/publish, GitHub Actions, secret/environment verification, live A→B từ `v0.3.0` lên `v0.4.0`, missing-signature/tampered zip và terminal recovery trên release thật. Các mục này vẫn là blocker trước khi đánh dấu E2E hoàn tất.
+
+### 2.3 Phần chưa verify / blocker trước release thật
 
 - Chưa tạo/xác minh GitHub environment `release` và `UPDATE_SIGNING_KEY`; không ký bằng secret thật, không chạy GitHub Actions release, upload hoặc attestation.
 - Chưa chạy hai build/release A→B cho happy path, cũng chưa xoá `.sig`/tamper zip trên release thật cho negative E2E. Các kịch bản terminal recovery ở mục 1 cũng mới chỉ có automated regression, chưa chạy live E2E. Các mục này vẫn **chưa chạy**, không được suy ra PASS từ local package smoke hoặc unit tests.

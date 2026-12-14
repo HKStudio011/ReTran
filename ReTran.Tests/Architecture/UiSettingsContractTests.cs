@@ -28,7 +28,7 @@ using OcrModelInfo = ReTran_App.Core.OcrModelInfo;
 #pragma warning disable BL0006 // Test-only renderer lifecycle and display batch handling.
 public class UiSettingsContractTests
 {
-    private const string FakeCurrentVersion = "0.3.0.0";
+    private const string FakeCurrentVersion = "0.4.0.0";
     private const string WhatsNewComponentName = "ReTran_App.Components.Shared.WhatsNewModal";
 
     private static readonly string[] SettingsPipelineMethods =
@@ -2382,7 +2382,7 @@ public class UiSettingsContractTests
 
     private sealed class FakeUpdateUi : IUpdateUi
     {
-        public string Version => "0.3.0";
+        public string Version => "0.4.0";
         public bool FeatureEnabled { get; set; } = true;
         public UpdateReleaseInfo? AvailableRelease { get; } = new("v9.9.9");
         public bool UpdateInProgress { get; set; }

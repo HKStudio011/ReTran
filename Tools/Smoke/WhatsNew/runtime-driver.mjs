@@ -187,7 +187,7 @@ async function startSession(name, initialControl, initialSettings = {}) {
   await writeJson(settingsPath, settings);
 
   const controlPath = path.join(directory, 'control.json');
-  await writeJson(controlPath, { currentVersion: '0.3.0.0', setup: 'complete', ...initialControl });
+  await writeJson(controlPath, { currentVersion: '0.4.0.0', setup: 'complete', ...initialControl });
   const webViewProfile = path.join('C:\\Users\\WDAGUtilityAccount\\AppData\\Local\\ReTranTask20', `WebView2-${name}`);
   await fs.rm(webViewProfile, { recursive: true, force: true });
   const stdout = await fs.open(path.join(directory, 'app-stdout.log'), 'w');
@@ -296,7 +296,7 @@ function check(session, name, condition, details = null) {
   console.log(`[${session.name}] PASS ${name}`);
 }
 
-async function expectWhatsNew(session, version = '0.3.0.0') {
+async function expectWhatsNew(session, version = '0.4.0.0') {
   await waitFor(async () => (await dom(session.cdp)).whatsNew, `${session.name} What's New visible`);
   await waitFor(async () => (await dom(session.cdp)).active?.action === 'later', `${session.name} What's New focus`);
   const state = await dom(session.cdp);
@@ -369,7 +369,7 @@ async function freshComplete(session) {
   check(session, 'render does not mark seen', (await session.settings()).lastSeenWhatsNewVersion == null);
   await click(session.cdp, selector('[data-whats-new-action="later"]'));
   await expectNoWhatsNew(session, 'Later closes auto');
-  check(session, 'Later persists current full version', (await session.settings()).lastSeenWhatsNewVersion === '0.3.0.0');
+  check(session, 'Later persists current full version', (await session.settings()).lastSeenWhatsNewVersion === '0.4.0.0');
   await session.control('pulse');
   await delay(400);
   await expectNoWhatsNew(session, 'already-seen version does not auto-show twice');
@@ -384,7 +384,7 @@ async function freshSkip(session) {
   check(session, 'skip-for-session render remains unseen', (await session.settings()).lastSeenWhatsNewVersion == null);
   await click(session.cdp, selector('[data-whats-new-action="later"]'));
   await expectNoWhatsNew(session, 'Later after Setup skip');
-  check(session, 'skip then Later persists seen', (await session.settings()).lastSeenWhatsNewVersion === '0.3.0.0');
+  check(session, 'skip then Later persists seen', (await session.settings()).lastSeenWhatsNewVersion === '0.4.0.0');
 }
 
 async function upgradeCta(session) {
@@ -396,7 +396,7 @@ async function upgradeCta(session) {
   await waitFor(async () => (await dom(session.cdp)).settingsSection === 'settings-tab-appearance', 'CTA Appearance');
   const after = await dom(session.cdp);
   check(session, 'CTA closes dialog and owns Appearance', !after.whatsNew && after.settings, after);
-  check(session, 'CTA marks current seen', (await session.settings()).lastSeenWhatsNewVersion === '0.3.0.0');
+  check(session, 'CTA marks current seen', (await session.settings()).lastSeenWhatsNewVersion === '0.4.0.0');
   await closeSettings(session);
   check(session, 'Settings close restores connected trigger', (await dom(session.cdp)).active?.runtimeFocus === 'settings-trigger', (await dom(session.cdp)).active);
 }
@@ -417,7 +417,7 @@ async function versionGates(session) {
   check(session, 'no-content does not write seen', (await session.settings()).lastSeenWhatsNewVersion == null);
   settings.lastSeenWhatsNewVersion = '0.1.0.0';
   await writeJson(settingsPath, settings);
-  await session.control('set', { currentVersion: '0.3.0.0' });
+  await session.control('set', { currentVersion: '0.4.0.0' });
   await expectWhatsNew(session);
 }
 
@@ -494,7 +494,7 @@ async function manualDuringCapture(session) {
   await expectWhatsNew(session);
   let state = await dom(session.cdp);
   check(session, 'manual opens from System despite capture', !state.settings && state.whatsNew, state);
-  check(session, 'manual render does not rewrite seen', (await session.settings()).lastSeenWhatsNewVersion === '0.3.0.0');
+  check(session, 'manual render does not rewrite seen', (await session.settings()).lastSeenWhatsNewVersion === '0.4.0.0');
   await session.control('set', { captureRunning: false });
   await expectWhatsNew(session);
   await session.control('set', { captureRunning: true });
@@ -527,7 +527,7 @@ async function markSeenFailure(session) {
   await expectWhatsNew(session);
   await click(session.cdp, selector('[data-whats-new-action="later"]'));
   await expectNoWhatsNew(session, 'retry dismisses after settings repair');
-  check(session, 'retry persists current full version', (await session.settings()).lastSeenWhatsNewVersion === '0.3.0.0');
+  check(session, 'retry persists current full version', (await session.settings()).lastSeenWhatsNewVersion === '0.4.0.0');
   await session.control('pulse');
   await expectNoWhatsNew(session, 'successful retry prevents another auto-show');
 }
@@ -536,9 +536,9 @@ const scenarios = [
   ['fresh-complete', freshComplete, { setup: 'active' }, {}],
   ['fresh-skip', freshSkip, { setup: 'failed' }, {}],
   ['upgrade-cta', upgradeCta, {}, { lastSeenWhatsNewVersion: '0.1.0.0' }],
-  ['version-gates', versionGates, {}, { lastSeenWhatsNewVersion: '0.3.0.0' }],
+  ['version-gates', versionGates, {}, { lastSeenWhatsNewVersion: '0.4.0.0' }],
   ['suppression', suppression, { captureRunning: true }, {}],
-  ['manual-capture', manualDuringCapture, { captureRunning: true }, { lastSeenWhatsNewVersion: '0.3.0.0' }],
+  ['manual-capture', manualDuringCapture, { captureRunning: true }, { lastSeenWhatsNewVersion: '0.4.0.0' }],
   ['mark-seen-retry', markSeenFailure, {}, {}],
 ];
 

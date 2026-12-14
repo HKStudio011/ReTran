@@ -9,7 +9,7 @@ public static class WhatsNewCatalog
     private static readonly WhatsNewContent[] Manifest =
     [
         new(
-            "0.3.0.0",
+            "0.4.0.0",
             "whatsNew.settingsAppearance.title",
             "_content/ReTran.UI/whats-new/settings-appearance.svg",
             [

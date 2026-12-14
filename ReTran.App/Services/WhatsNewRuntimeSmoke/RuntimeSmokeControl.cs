@@ -32,7 +32,7 @@ internal sealed class RuntimeSmokeControl : IDisposable
         }
     }
 
-    internal string CurrentVersion { get; private set; } = "0.3.0.0";
+    internal string CurrentVersion { get; private set; } = "0.4.0.0";
     internal string SetupState { get; private set; } = "complete";
     internal bool CaptureRunning { get; private set; }
     internal bool LlmStartupVisible { get; private set; }
