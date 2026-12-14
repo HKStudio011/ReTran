@@ -1,3 +1,4 @@
+using System.Text.Json;
 using ReTran_App.Services;
 
 public class AppSettingsServiceTests : IDisposable
@@ -39,6 +40,163 @@ public class AppSettingsServiceTests : IDisposable
     }
 
     [Fact]
+    public void OverlayCornerTicks_DefaultAndOldPositionalCall_DefaultTrue()
+    {
+        var positional = new AppSettings("deepl", "en", "ja", "secret-key");
+
+        Assert.True(AppSettings.Default.OverlayCornerTicks);
+        Assert.True(positional.OverlayCornerTicks);
+    }
+
+    [Fact]
+    public void AppearanceDefaults_OldPositionalCall_MatchesCompatibilityDefault()
+    {
+        var positional = new AppSettings("deepl", "en", "ja", "secret-key");
+
+        Assert.Equal("off", AppSettings.Default.AppearanceGlass);
+        Assert.Equal(60, AppSettings.Default.AppearanceGlassStrength);
+        Assert.Null(AppSettings.Default.WallpaperAssetId);
+        Assert.Equal("fill", AppSettings.Default.WallpaperFit);
+        Assert.Equal(25, AppSettings.Default.WallpaperOpacity);
+        Assert.Equal(8, AppSettings.Default.WallpaperBlur);
+        Assert.True(AppSettings.Default.WallpaperFade);
+        Assert.Equal(0, AppSettings.Default.AppearanceRevision);
+
+        Assert.Equal("off", positional.AppearanceGlass);
+        Assert.Equal(60, positional.AppearanceGlassStrength);
+        Assert.Null(positional.WallpaperAssetId);
+        Assert.Equal("fill", positional.WallpaperFit);
+        Assert.Equal(25, positional.WallpaperOpacity);
+        Assert.Equal(8, positional.WallpaperBlur);
+        Assert.True(positional.WallpaperFade);
+        Assert.Equal(0, positional.AppearanceRevision);
+    }
+
+    [Fact]
+    public void LegacyFile_WithoutAppearanceFields_LoadsDefaultsWithoutRewrite()
+    {
+        Directory.CreateDirectory(_dir);
+        byte[] original = """{"provider":"google","src":"auto","dst":"vi"}"""u8.ToArray();
+        File.WriteAllBytes(_path, original);
+        var service = new AppSettingsService(_path);
+
+        AppSettings settings = service.Load();
+
+        Assert.Equal("off", settings.AppearanceGlass);
+        Assert.Equal(60, settings.AppearanceGlassStrength);
+        Assert.Null(settings.WallpaperAssetId);
+        Assert.Equal("fill", settings.WallpaperFit);
+        Assert.Equal(25, settings.WallpaperOpacity);
+        Assert.Equal(8, settings.WallpaperBlur);
+        Assert.True(settings.WallpaperFade);
+        Assert.Equal(0, settings.AppearanceRevision);
+        Assert.Equal(original, File.ReadAllBytes(_path));
+        Assert.Empty(Directory.GetFiles(_dir, "*.tmp"));
+    }
+
+    [Fact]
+    public void AppearanceFields_SaveThenLoad_RoundTrip()
+    {
+        var service = new AppSettingsService(_path);
+        var saved = AppSettings.Default with
+        {
+            AppearanceGlass = "frosted",
+            AppearanceGlassStrength = 73,
+            WallpaperAssetId = "0123456789abcdef0123456789ABCDEF",
+            WallpaperFit = "fit",
+            WallpaperOpacity = 0,
+            WallpaperBlur = 24,
+            WallpaperFade = false,
+            AppearanceRevision = 17,
+        };
+
+        service.Save(saved);
+        AppSettings loaded = service.Load();
+
+        Assert.Equal("frosted", loaded.AppearanceGlass);
+        Assert.Equal(73, loaded.AppearanceGlassStrength);
+        Assert.Equal("0123456789abcdef0123456789ABCDEF", loaded.WallpaperAssetId);
+        Assert.Equal("fit", loaded.WallpaperFit);
+        Assert.Equal(0, loaded.WallpaperOpacity);
+        Assert.Equal(24, loaded.WallpaperBlur);
+        Assert.False(loaded.WallpaperFade);
+        Assert.Equal(17, loaded.AppearanceRevision);
+        Assert.Equal(saved, loaded);
+    }
+
+    [Fact]
+    public void UnrelatedWithUpdate_PreservesAppearanceFields()
+    {
+        var current = AppSettings.Default with
+        {
+            AppearanceGlass = "transparent",
+            AppearanceGlassStrength = 41,
+            WallpaperAssetId = "fedcba9876543210fedcba9876543210",
+            WallpaperFit = "stretch",
+            WallpaperOpacity = 62,
+            WallpaperBlur = 13,
+            WallpaperFade = false,
+            AppearanceRevision = 9,
+        };
+
+        AppSettings updated = current with { Dst = "en", OcrFps = 7 };
+
+        Assert.Equal("en", updated.Dst);
+        Assert.Equal(7, updated.OcrFps);
+        Assert.Equal("transparent", updated.AppearanceGlass);
+        Assert.Equal(41, updated.AppearanceGlassStrength);
+        Assert.Equal("fedcba9876543210fedcba9876543210", updated.WallpaperAssetId);
+        Assert.Equal("stretch", updated.WallpaperFit);
+        Assert.Equal(62, updated.WallpaperOpacity);
+        Assert.Equal(13, updated.WallpaperBlur);
+        Assert.False(updated.WallpaperFade);
+        Assert.Equal(9, updated.AppearanceRevision);
+    }
+
+    [Fact]
+    public void LoadAndSanitizeAppearance_InvalidPersistedValues_DoesNotRewriteFile()
+    {
+        Directory.CreateDirectory(_dir);
+        byte[] original = """
+            {"provider":"google","src":"auto","dst":"vi","appearanceGlass":"opaque","appearanceGlassStrength":120,"wallpaperAssetId":"../wallpaper","wallpaperFit":"cover","wallpaperOpacity":-1,"wallpaperBlur":99,"wallpaperFade":false,"appearanceRevision":-8}
+            """u8.ToArray();
+        File.WriteAllBytes(_path, original);
+        var service = new AppSettingsService(_path);
+
+        AppSettings loaded = service.Load();
+        AppSettings sanitized = AppearanceRules.SanitizeAppearance(loaded);
+
+        Assert.Equal("off", sanitized.AppearanceGlass);
+        Assert.Equal(100, sanitized.AppearanceGlassStrength);
+        Assert.Null(sanitized.WallpaperAssetId);
+        Assert.Equal("fill", sanitized.WallpaperFit);
+        Assert.Equal(0, sanitized.WallpaperOpacity);
+        Assert.Equal(24, sanitized.WallpaperBlur);
+        Assert.False(sanitized.WallpaperFade);
+        Assert.Equal(0, sanitized.AppearanceRevision);
+        Assert.Equal(original, File.ReadAllBytes(_path));
+        Assert.Empty(Directory.GetFiles(_dir, "*.tmp"));
+    }
+
+    [Fact]
+    public void Update_AppearanceRevisionOverflow_AbortsWithoutWrite()
+    {
+        var service = new AppSettingsService(_path);
+        service.Save(AppSettings.Default with { AppearanceRevision = int.MaxValue });
+        byte[] original = File.ReadAllBytes(_path);
+        var update = new AppearancePreferenceUpdate(
+            "frosted", 60, null, "fill", 25, 8, true);
+
+        Assert.Throws<OverflowException>(() =>
+            service.Update(current => AppearanceRules.ApplyAppearance(current, update)));
+
+        Assert.Equal(original, File.ReadAllBytes(_path));
+        Assert.Empty(Directory.GetFiles(_dir, "*.tmp"));
+        Assert.Equal(int.MaxValue, service.Load().AppearanceRevision);
+        Assert.Equal("off", service.Load().AppearanceGlass);
+    }
+
+    [Fact]
     public void SaveThenLoad_Roundtrips()
     {
         var service = new AppSettingsService(_path);
@@ -67,6 +225,18 @@ public class AppSettingsServiceTests : IDisposable
         // File cũ không có cặp model OCR → nhận cặp mặc định small.
         Assert.Equal("PP-OCRv6_small_det", settings.OcrDet);
         Assert.Equal("PP-OCRv6_small_rec", settings.OcrRec);
+    }
+
+    [Fact]
+    public void LegacyFile_WithoutOverlayCornerTicks_DefaultsTrue()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(_path, """{"provider":"google","src":"auto","dst":"vi"}""");
+        var service = new AppSettingsService(_path);
+
+        AppSettings settings = service.Load();
+
+        Assert.True(settings.OverlayCornerTicks);
     }
 
     [Fact]
@@ -107,6 +277,21 @@ public class AppSettingsServiceTests : IDisposable
         service.Save(saved);
 
         Assert.Equal(saved, service.Load());
+    }
+
+    [Fact]
+    public void OverlayCornerTicks_SaveThenLoad_RoundTripsFalse()
+    {
+        var service = new AppSettingsService(_path);
+        var saved = AppSettings.Default with { OverlayCornerTicks = false };
+
+        service.Save(saved);
+        AppSettings loaded = service.Load();
+
+        using JsonDocument json = JsonDocument.Parse(File.ReadAllText(_path));
+        Assert.False(json.RootElement.GetProperty("overlayCornerTicks").GetBoolean());
+        Assert.False(loaded.OverlayCornerTicks);
+        Assert.Equal(saved, loaded);
     }
 
     [Fact]

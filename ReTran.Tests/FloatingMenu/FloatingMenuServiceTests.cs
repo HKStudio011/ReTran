@@ -3,9 +3,11 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using ReTran_App.Core;
 using ReTran_App.Services;
+using ReTran_App.Services.Appearance;
 using ReTran_App.Services.FloatingMenu;
 using ReTran_App.Services.OverlayWindow;
 using ReTran_App.Services.Tray;
+using Color = System.Drawing.Color;
 
 public class FloatingMenuServiceTests
 {
@@ -20,6 +22,7 @@ public class FloatingMenuServiceTests
         public List<(int X, int Y, int W, int H)> ShowCalls { get; } = new();
         public int HideCalls { get; private set; }
         public List<Bitmap> DrawnBitmaps { get; } = new();
+        public Action<Bitmap>? OnDrawMenu { get; set; }
 
         public bool MenuCreated => CreateMenuCalls > 0 && !MenuCreationFails;
         public nint MenuHwnd => 0;
@@ -30,7 +33,11 @@ public class FloatingMenuServiceTests
         public void CreateMenu() => CreateMenuCalls++;
         public void ShowMenu(int x, int y, int width, int height) => ShowCalls.Add((x, y, width, height));
         public void HideMenu() => HideCalls++;
-        public void DrawMenu(Bitmap bitmap) => DrawnBitmaps.Add(bitmap);
+        public void DrawMenu(Bitmap bitmap)
+        {
+            DrawnBitmaps.Add(bitmap);
+            OnDrawMenu?.Invoke(bitmap);
+        }
 
         // Real accessors so the service's two host-event subscriptions are actually exercised: the
         // add/remove counts back the subscribe-at-ctor / unsubscribe-at-Dispose assertions, and the
@@ -189,10 +196,12 @@ public class FloatingMenuServiceTests
         public I18nService L { get; }
         public RecordingLogger<FloatingMenuService> Log { get; } = new();
         public FloatingMenuService Service { get; }
+        public IWallpaperStore? WallpaperStore { get; }
 
-        private Fixture(string dir, TimeSpan? redrawInterval)
+        private Fixture(string dir, TimeSpan? redrawInterval, IWallpaperStore? wallpaperStore)
         {
             _dir = dir;
+            WallpaperStore = wallpaperStore;
             Settings = new AppSettingsService(Path.Combine(dir, "settings.json"));
             // Pin vi: the default follows the machine's UI culture and tests must not depend on it — CI
             // runners are en-US, where an unpinned service would label monitors "Monitor N" and break
@@ -205,14 +214,19 @@ public class FloatingMenuServiceTests
             Stats = new RunStats(Preview, Overlay, Pipeline, now: () => _statsTick);
             Notifier = new AppNotifier(Toast, Tray, () => false, () => false, NullLogger<AppNotifier>.Instance);
             Service = new FloatingMenuService(Settings, OverlayToggle, Pipeline, Host, Notifier, Stats, L,
-                Log, redrawInterval);
+                Log, redrawInterval, wallpaperStore: wallpaperStore,
+                wallpaperLog: NullLogger<WallpaperRenderCache>.Instance);
             Service.DrawClock = () => DateTime.UnixEpoch.AddMilliseconds(_drawMs);
         }
 
-        public static Fixture Create(TimeSpan? redrawInterval = null)
+        public static Fixture Create(TimeSpan? redrawInterval = null, bool withWallpaperStore = false,
+            IWallpaperStore? wallpaperStore = null)
         {
             string dir = Path.Combine(Path.GetTempPath(), "retran-menu-tests", Guid.NewGuid().ToString("N"));
-            return new Fixture(dir, redrawInterval);
+            IWallpaperStore? store = wallpaperStore ?? (withWallpaperStore
+                ? new AppWallpaperStore(Path.Combine(dir, "appearance"))
+                : null);
+            return new Fixture(dir, redrawInterval, store);
         }
 
         /// <summary>Advances the virtual redraw clock past the default 66 ms window. Đẩy đồng hồ redraw ảo qua cửa sổ 66 ms mặc định.</summary>
@@ -766,6 +780,190 @@ public class FloatingMenuServiceTests
         Assert.Equal(draws + 1, fx.Host.DrawnBitmaps.Count); // nothing new was drawn
         Assert.Equal(shows, fx.Host.ShowCalls.Count);
         Assert.Equal(1, fx.Host.CreateMenuCalls);            // no re-create after dispose
+    }
+
+    [Fact]
+    public async Task AppearanceWallpaper_ServiceLoadsPreparedMaterialWithoutChangingGeometryOrThrottle()
+    {
+        using var fx = Fixture.Create(withWallpaperStore: true);
+        using (var bitmap = new Bitmap(8, 4))
+        using (var png = new MemoryStream())
+        {
+            using (Graphics g = Graphics.FromImage(bitmap)) g.Clear(Color.Red);
+            bitmap.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+            png.Position = 0;
+            WallpaperAssetInfo asset = await fx.WallpaperStore!.ImportAsync(png, "red.png",
+                TestContext.Current.CancellationToken);
+            fx.Save(AppSettings.Default with
+            {
+                FloatingMenuCollapsed = true,
+                WallpaperAssetId = asset.Id,
+                WallpaperFit = "stretch",
+                WallpaperOpacity = 50,
+                WallpaperBlur = 0,
+                WallpaperFade = false,
+                AppearanceRevision = 1,
+            });
+        }
+
+        fx.Service.Start();
+        Assert.Single(fx.Host.DrawnBitmaps); // immediate base paint; prepared wallpaper completes asynchronously
+        var (x, y, w, h) = fx.Host.ShowCalls.Single();
+        Assert.Equal(FloatingMenuLayout.ChipSize + 2 * FloatingMenuLayout.ShadowMargin, w);
+        Assert.Equal(h, w);
+
+        for (int attempt = 0; attempt < 100 && fx.Host.DrawnBitmaps.Count < 2; attempt++)
+        {
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+            fx.Advance();
+            fx.Pipeline.RaiseStateChanged();
+        }
+
+        Assert.Equal(2, fx.Host.DrawnBitmaps.Count);
+        Bitmap ready = fx.Host.DrawnBitmaps[^1];
+        Color blended = ready.GetPixel(FloatingMenuLayout.ShadowMargin + 2,
+            FloatingMenuLayout.ShadowMargin + 22);
+        Assert.True(blended.R > 100 && blended.G < 30 && blended.B < 30,
+            $"service did not push the prepared wallpaper material: {blended}");
+        Assert.Single(fx.Host.ShowCalls); // material readiness must not resize/reposition the chip
+
+        // Ready completion may open the throttle between loop iterations, so prime one revision first.
+        fx.Save(fx.Settings.Load() with { WallpaperOpacity = 80, AppearanceRevision = 2 });
+        int completedDraws = fx.Host.DrawnBitmaps.Count;
+        fx.Save(fx.Settings.Load() with { WallpaperOpacity = 90, AppearanceRevision = 3 });
+        await Task.Delay(20, TestContext.Current.CancellationToken);
+        Assert.Equal(completedDraws, fx.Host.DrawnBitmaps.Count); // same timestamp: leading edge stays closed
+    }
+
+    [Fact]
+    public async Task AppearanceWallpaper_NewerRevisionSupersedesBlockedPreparation()
+    {
+        var store = new DeferredWallpaperStore();
+        using var fx = Fixture.Create(wallpaperStore: store);
+        AppSettings first = AppSettings.Default with
+        {
+            FloatingMenuCollapsed = true,
+            WallpaperAssetId = Guid.NewGuid().ToString("N"),
+            WallpaperFit = "stretch",
+            WallpaperOpacity = 100,
+            WallpaperFade = false,
+            AppearanceRevision = 1,
+        };
+        fx.Save(first);
+        fx.Service.Start();
+        await store.FirstOpened.WaitAsync(TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken);
+
+        fx.Advance();
+        fx.Save(first with { AppearanceRevision = 2 });
+        Assert.Equal(2, fx.Host.DrawnBitmaps.Count); // base paint for each revision
+        Assert.Equal(1, store.OpenCalls); // the first prepared stream is still blocked
+
+        store.ReleaseFirst();
+        for (int attempt = 0; attempt < 100 &&
+            (store.OpenCalls < 2 || fx.Host.DrawnBitmaps.Count < 3); attempt++)
+        {
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+            fx.Advance();
+            fx.Pipeline.RaiseStateChanged();
+        }
+
+        Assert.Equal(2, store.OpenCalls);
+        Assert.True(fx.Host.DrawnBitmaps.Count >= 3,
+            $"newest revision never produced a ready frame; draws={fx.Host.DrawnBitmaps.Count}");
+        Color ready = fx.Host.DrawnBitmaps[^1].GetPixel(
+            FloatingMenuLayout.ShadowMargin + 5, FloatingMenuLayout.ShadowMargin + 22);
+        Assert.True(ready.B > 100 && ready.R < 30 && ready.G < 30,
+            $"stale revision-1 red surface won over revision-2 blue: {ready}");
+    }
+
+    [Fact]
+    public async Task SameKeyRedraws_DoNotStarveInflightWallpaperPreparation()
+    {
+        var store = new DeferredWallpaperStore();
+        using var fx = Fixture.Create(wallpaperStore: store);
+        var wallpaperFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Host.OnDrawMenu = bitmap =>
+        {
+            Color pixel = bitmap.GetPixel(FloatingMenuLayout.ShadowMargin + 5,
+                FloatingMenuLayout.ShadowMargin + 22);
+            if (pixel.R > 100 && pixel.G < 30 && pixel.B < 30) wallpaperFrame.TrySetResult();
+        };
+        fx.Save(AppSettings.Default with
+        {
+            FloatingMenuCollapsed = true,
+            WallpaperAssetId = Guid.NewGuid().ToString("N"),
+            WallpaperFit = "stretch",
+            WallpaperOpacity = 100,
+            WallpaperFade = false,
+            AppearanceRevision = 1,
+        });
+        fx.Service.Start();
+        await store.FirstOpened.WaitAsync(TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken);
+
+        // Ordinary state redraws keep B's revision/size key unchanged while its first stream is blocked.
+        for (int i = 0; i < 3; i++)
+        {
+            fx.Pipeline.IsRunning = i % 2 == 0;
+            fx.Advance();
+            fx.Pipeline.RaiseStateChanged();
+        }
+        Assert.True(fx.Host.DrawnBitmaps.Count >= 3);
+        Assert.Equal(1, store.OpenCalls);
+
+        store.ReleaseFirst();
+        fx.Advance();
+        fx.Pipeline.RaiseStateChanged(); // opens the existing throttle; does not change state or force a reload
+        await wallpaperFrame.Task.WaitAsync(TimeSpan.FromSeconds(2),
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, store.OpenCalls); // one publication, not a forced reload after starvation
+        Color ready = fx.Host.DrawnBitmaps[^1].GetPixel(
+            FloatingMenuLayout.ShadowMargin + 5, FloatingMenuLayout.ShadowMargin + 22);
+        Assert.True(ready.R > 100 && ready.G < 30 && ready.B < 30,
+            $"same-key load never produced wallpaper: {ready}");
+    }
+
+    private sealed class DeferredWallpaperStore : IWallpaperStore
+    {
+        private readonly TaskCompletionSource<Stream> _firstRelease =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _firstOpened =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _openCalls;
+
+        public Task FirstOpened => _firstOpened.Task;
+        public int OpenCalls => _openCalls;
+
+        public Task<Stream> OpenReadAsync(string assetId, int blur, CancellationToken cancellationToken)
+        {
+            int call = Interlocked.Increment(ref _openCalls);
+            if (call == 1)
+            {
+                _firstOpened.TrySetResult();
+                return _firstRelease.Task;
+            }
+            return Task.FromResult<Stream>(SolidPng(Color.Blue));
+        }
+
+        public void ReleaseFirst() => _firstRelease.TrySetResult(SolidPng(Color.Red));
+
+        public Task<WallpaperAssetInfo> ImportAsync(Stream input, string fileName,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task DeleteAsync(string assetId, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        private static MemoryStream SolidPng(Color color)
+        {
+            using var bitmap = new Bitmap(8, 4);
+            using (Graphics g = Graphics.FromImage(bitmap)) g.Clear(color);
+            var stream = new MemoryStream();
+            bitmap.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
+            stream.Position = 0;
+            return stream;
+        }
     }
 
     /// <summary>ILogger ghi lại message ≥ Warning để xác nhận Start() log khi window menu không được tạo. Records warning+ messages to confirm Start() logs when the menu window is not created.</summary>

@@ -1,24 +1,11 @@
 namespace ReTran_App.Core;
 
 /// <summary>
-/// One annotated frame ready for the preview pane: a base64 data-URL JPEG that the App assembled
-/// from the preview shared memory after Core's <c>frame.annotated {seq,w,h}</c> notification told it
-/// to read the section.
-/// Một khung đã ghi chú sẵn cho ô preview: JPEG data-URL base64 do App dựng từ shared memory
-/// preview sau khi thông báo <c>frame.annotated {seq,w,h}</c> của Core báo đọc vùng nhớ.
-/// </summary>
-/// <param name="Seq">Monotonic frame number from Core, restarts at 1 per session. Số khung tăng dần từ Core, bắt đầu lại từ 1 mỗi phiên.</param>
-/// <param name="W">Frame width in pixels. / Chiều rộng khung hình theo pixel.</param>
-/// <param name="H">Frame height in pixels. / Chiều cao khung hình theo pixel.</param>
-/// <param name="JpegBase64">Base64-encoded JPEG payload. Payload JPEG mã hoá base64.</param>
-public sealed record PreviewFrame(long Seq, int W, int H, string JpegBase64);
-
-/// <summary>
 /// Single source of truth for the preview pane: latest annotated frame plus a change event the
 /// page throttles before rendering. Nguồn sự thật duy nhất cho ô preview: khung ghi chú mới nhất
 /// cùng event thay đổi mà trang throttle trước khi render.
 /// </summary>
-public sealed class PreviewState
+public sealed class PreviewState : IPreviewState
 {
     private readonly object _gate = new();
     private PreviewFrame? _latest;

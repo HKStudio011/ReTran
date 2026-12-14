@@ -2,58 +2,9 @@ using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
+using ReTran_App.Core;
 
 namespace ReTran_App.Services.Setup;
-
-/// <summary>
-/// Wizard step the first-run Setup is in (spec §4). <see cref="ConfirmingFlavorSwitch"/> is an
-/// Amendment-A2 addition: the Syncing step pauses there when the installed paddle flavor differs from
-/// the one the system check decided, until the user explicitly confirms replacing it.
-/// Bước wizard chạy lần đầu (spec §4). <see cref="ConfirmingFlavorSwitch"/> là bước thêm theo
-/// Amendment A2: bước Syncing dừng ở đó khi flavor paddle đang cài khác flavor mà check system đã
-/// quyết định, cho tới khi user xác nhận thay thế.
-/// </summary>
-public enum SetupStep
-{
-    /// <summary>Running the hard system gates (arch, uv.exe, flavor, disk, network). Chạy các cổng hệ thống cứng (arch, uv.exe, flavor, đĩa, mạng).</summary>
-    Checking,
-
-    /// <summary>Waiting for the user to tick the OCR det/rec models (at least one of each). Chờ user tick model det/rec OCR (ít nhất 1 mỗi khối).</summary>
-    ChoosingOcrModels,
-
-    /// <summary>Waiting for the user to answer the language screen (tick any legacy rec, or none). Chờ user trả lời màn Ngôn ngữ (tick rec legacy bất kỳ, hoặc không).</summary>
-    ChoosingLanguages,
-
-    /// <summary>Waiting for the user to answer the LLM screen (tick any catalog model, or none). Chờ user trả lời màn LLM (tick model bất kỳ, hoặc không).</summary>
-    ChoosingLlmModels,
-
-    /// <summary>Re-verifying the bundled uv.exe on disk (the AV-quarantine window). Kiểm tra lại uv.exe đi kèm trên đĩa (cửa sổ cách ly AV).</summary>
-    VerifyingFiles,
-
-    /// <summary>Syncing the sidecar venv for the chosen flavor. Sync môi trường sidecar theo flavor đã chọn.</summary>
-    Syncing,
-
-    /// <summary>Paused: the installed flavor differs from the checked one and the user must confirm the switch. Dừng: flavor đang cài khác flavor đã check, user phải xác nhận đổi.</summary>
-    ConfirmingFlavorSwitch,
-
-    /// <summary>Restarting Core and verifying the sidecar (ping, catalog, GPU capability). Khởi động lại Core và xác minh sidecar (ping, catalog, capability GPU).</summary>
-    VerifyingSidecar,
-
-    /// <summary>Downloading the llama.cpp runtime for the LLM provider (spec 2026-11-14 D13 — never bundled with the zip). Tải runtime llama.cpp cho provider LLM (spec 2026-11-14 D13 — không bao giờ nằm trong zip).</summary>
-    DownloadingLlmRuntime,
-
-    /// <summary>Downloading the recommended OCR model pair. Tải cặp model OCR được recommend.</summary>
-    DownloadingModels,
-
-    /// <summary>Writing the model pair into settings.json. Ghi cặp model vào settings.json.</summary>
-    Applying,
-
-    /// <summary>The wizard finished and persisted its completion. Wizard hoàn tất và đã lưu trạng thái xong.</summary>
-    Done,
-
-    /// <summary>A step failed; <see cref="SetupCoordinator.Error"/> carries the message. Một bước thất bại; <see cref="SetupCoordinator.Error"/> mang thông điệp lỗi.</summary>
-    Failed,
-}
 
 /// <summary>
 /// The Core-process seam the wizard drives: JSON-RPC calls forwarded to the sidecar plus a
@@ -89,33 +40,6 @@ public interface ISetupCoreBridge
 }
 
 /// <summary>
-/// The pending flavor switch shown while the wizard sits in
-/// <see cref="SetupStep.ConfirmingFlavorSwitch"/>: what is installed on this machine and what the
-/// system check decided to install.
-/// Đổi flavor đang chờ trong khi wizard ở <see cref="SetupStep.ConfirmingFlavorSwitch"/>: bản đang
-/// cài trên máy và bản mà check system quyết định sẽ cài.
-/// </summary>
-/// <param name="Installed">Flavor currently in the venv (per <c>uv pip show</c>). Flavor đang có trong venv (theo <c>uv pip show</c>).</param>
-/// <param name="Target">Flavor the system check decided for this machine. Flavor mà check system quyết định cho máy này.</param>
-public sealed record FlavorSwitchInfo(OcrFlavor Installed, OcrFlavor Target);
-
-/// <summary>
-/// One in-flight download shown on the running download steps: model name, bytes received/total and
-/// the current speed (<see langword="null"/> when unknown).
-/// Một lượt tải đang chạy hiển thị ở bước tải: tên model, số byte đã nhận/tổng và tốc độ hiện tại
-/// (<see langword="null"/> khi chưa biết).
-/// </summary>
-/// <param name="Name">Model name. Tên model.</param>
-/// <param name="ReceivedBytes">Bytes received so far. Số byte đã nhận.</param>
-/// <param name="TotalBytes">Total bytes, or 0 when unknown. Tổng số byte, hoặc 0 khi chưa biết.</param>
-/// <param name="BytesPerSec">Current speed in bytes/second, or <see langword="null"/>. Tốc độ hiện tại (byte/giây), hoặc <see langword="null"/>.</param>
-/// <param name="Index">1-based position in the run's needed-model list (spec §9 "model 2/3"); 0 = outside the list (hide the counter). Vị trí 1-based trong danh sách model cần tải (spec §9 "model 2/3"); 0 = ngoài danh sách (ẩn bộ đếm).</param>
-/// <param name="Total">Count of the needed-model list; 0 = hide the counter. Tổng số model cần tải; 0 = ẩn bộ đếm.</param>
-public sealed record SetupDownloadInfo(
-    string Name, long ReceivedBytes, long TotalBytes, double? BytesPerSec,
-    int Index = 0, int Total = 0);
-
-/// <summary>
 /// First-run Setup wizard orchestration as a testable state machine (spec §3, §4): hard gates first,
 /// the det/rec, language and LLM answers once, then the pipeline VerifyingFiles → Syncing →
 /// VerifyingSidecar →
@@ -141,7 +65,7 @@ public sealed record SetupDownloadInfo(
 /// chuyển CPU thay vì đường cụt. R59: <c>uv sync</c> fail có thể để lại không còn venv, nên mỗi lần
 /// retry là full re-sync và màn hình lỗi trích <see cref="UvSyncRunner.LastOutputTail"/>.
 /// </summary>
-public sealed class SetupCoordinator
+public sealed class SetupCoordinator : ISetupWizardUi
 {
     /// <summary>
     /// Retries per soft step after the first attempt (4 attempts total). Hằng số theo spec §3.
@@ -161,6 +85,10 @@ public sealed class SetupCoordinator
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         PropertyNameCaseInsensitive = true,
         WriteIndented = true,
+    };
+    private static readonly JsonSerializerOptions LlmCatalogJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
     };
 
     // Pipeline steps in order; Checking and the pre-pipeline answers (det/rec models, languages, LLM)
@@ -190,6 +118,10 @@ public sealed class SetupCoordinator
     private readonly Func<string, bool> _modelDirExists;
     private readonly Func<string, string> _readText;
     private readonly string _llmRoot;
+    private readonly string _modelsDir;
+    private readonly string _venvPythonExe;
+    private readonly Func<string, HashSet<string>> _scanInstalledModels;
+    private readonly Func<CancellationToken, Task<IReadOnlyList<LlmModelInfo>>> _listLlmModels;
     private readonly string _deletionJournalPath;
     private readonly TimeSpan _modelPollInterval;
     private readonly TimeSpan _modelDownloadTimeout;
@@ -243,6 +175,10 @@ public sealed class SetupCoordinator
     /// <param name="modelPollInterval">Delay between <c>ocr.models.list</c> polls while models download; default 2 s. Khoảng cách giữa các lần poll <c>ocr.models.list</c> khi đang tải model; mặc định 2 s.</param>
     /// <param name="modelDownloadTimeout">Total window per download attempt; default 60 min. Cửa sổ tổng cho mỗi lượt tải; mặc định 60 phút.</param>
     /// <param name="logger">DI logger, or <see langword="null"/> to log nothing. Logger DI, hoặc <see langword="null"/> để không ghi log.</param>
+    /// <param name="scanInstalledModels">Fresh installed-OCR scan used for each question snapshot; defaults to the App filesystem scan. Lượt quét OCR đã cài mới cho mỗi snapshot câu hỏi; mặc định quét filesystem của App.</param>
+    /// <param name="listLlmModels">Fresh LLM catalog query used for each LLM question; defaults to the existing Core bridge. Truy vấn catalog LLM mới cho mỗi câu hỏi LLM; mặc định dùng Core bridge hiện có.</param>
+    /// <param name="modelsDir">OCR model cache root for artifact probes and preselection; defaults to <see cref="SetupPaths.ModelsDir"/>. Thư mục gốc cache OCR cho probe artifact và preselection; mặc định <see cref="SetupPaths.ModelsDir"/>.</param>
+    /// <param name="venvPythonExe">Sidecar interpreter path for cheap artifact probes; defaults to <see cref="SetupPaths.VenvPythonExe"/>. Đường dẫn interpreter sidecar cho probe artifact rẻ; mặc định <see cref="SetupPaths.VenvPythonExe"/>.</param>
     /// <exception cref="ArgumentNullException">A required dependency is null. Một dependency bắt buộc là null.</exception>
     public SetupCoordinator(
         IVideoAdapterSource adapterSource,
@@ -261,7 +197,11 @@ public sealed class SetupCoordinator
         string? deletionJournalPath = null,
         TimeSpan? modelPollInterval = null,
         TimeSpan? modelDownloadTimeout = null,
-        ILogger<SetupCoordinator>? logger = null)
+        ILogger<SetupCoordinator>? logger = null,
+        Func<string, HashSet<string>>? scanInstalledModels = null,
+        Func<CancellationToken, Task<IReadOnlyList<LlmModelInfo>>>? listLlmModels = null,
+        string? modelsDir = null,
+        string? venvPythonExe = null)
     {
         ArgumentNullException.ThrowIfNull(adapterSource);
         ArgumentNullException.ThrowIfNull(diskFreeBytes);
@@ -284,6 +224,10 @@ public sealed class SetupCoordinator
         _modelDirExists = modelDirExists ?? IsModelDirInstalled;
         _readText = readText ?? File.ReadAllText;
         _llmRoot = llmRoot ?? SetupPaths.LlmRoot;
+        _modelsDir = modelsDir ?? SetupPaths.ModelsDir;
+        _venvPythonExe = venvPythonExe ?? SetupPaths.VenvPythonExe;
+        _scanInstalledModels = scanInstalledModels ?? OcrModelChoices.ScanInstalledModels;
+        _listLlmModels = listLlmModels ?? ListLlmModelsFromBridgeAsync;
         _deletionJournalPath = deletionJournalPath ?? SetupPaths.ModelDeletionJsonPath;
         _modelPollInterval = modelPollInterval ?? DefaultModelPollInterval;
         _modelDownloadTimeout = modelDownloadTimeout ?? DefaultModelDownloadTimeout;
@@ -433,6 +377,80 @@ public sealed class SetupCoordinator
     /// <c>UpdateModal.OnChanged</c>.
     /// </summary>
     public event Action? Changed;
+
+    /// <inheritdoc/>
+    public bool NeedsSetup()
+    {
+        if (_selectionPersistenceFailed || _deletionIntent is not null || _deletionJournalUnreadable)
+            return true;
+
+        // The modal calls this on every mount. Reload setup.json and repeat only the cheap selected
+        // artifact probes; never reuse _state or start Core/Python just to answer the startup gate.
+        SetupState current = _stateFactory();
+        return !current.IsComplete
+            || !SetupModelSelection.HasCompleteAnswers(current)
+            || !ArtifactsPresent(current);
+    }
+
+    /// <inheritdoc/>
+    public SetupOcrQuestionSnapshot GetOcrQuestionSnapshot()
+    {
+        // No installed-state cache: every visit to either OCR question performs a fresh strict disk
+        // scan and reads the latest settings. Pure candidate/preselection rules remain UI-portable.
+        HashSet<string> installed = _scanInstalledModels(_modelsDir);
+        AppSettings settings = _settings.Load();
+        IReadOnlyList<string> dets = OcrModelChoices.DetModels();
+        IReadOnlyList<string> recs = OcrModelChoices.RecModels();
+        IReadOnlyList<LanguageChoice> languages = OcrModelChoices.LanguageChoices();
+        var sizes = new Dictionary<string, float>(StringComparer.Ordinal);
+        foreach (string name in dets.Concat(recs).Concat(languages.SelectMany(choice => choice.Variants))
+                     .Distinct(StringComparer.Ordinal))
+        {
+            sizes[name] = OcrModelChoices.SizeMbOf(name);
+        }
+        var variants = languages.ToDictionary(
+            choice => choice.PrimaryLang,
+            choice => SetupModelPreselection.DefaultVariant(choice, installed),
+            StringComparer.Ordinal);
+        return new SetupOcrQuestionSnapshot(
+            dets,
+            recs,
+            languages,
+            sizes,
+            [.. installed],
+            SetupModelPreselection.PreselectModels(installed, settings.OcrDet, dets),
+            SetupModelPreselection.PreselectModels(installed, settings.OcrRec, recs),
+            SetupModelPreselection.PreselectLanguages(languages, installed, settings.OcrRec),
+            variants);
+    }
+
+    /// <inheritdoc/>
+    public async Task<SetupLlmQuestionSnapshot> GetLlmQuestionSnapshotAsync(CancellationToken ct = default)
+    {
+        IReadOnlyList<LlmModelInfo> loaded = await _listLlmModels(ct).ConfigureAwait(false);
+        LlmModelInfo[] models = [.. loaded];
+        string[] names = [.. models.Select(model => model.Name)];
+        string[] installed = [.. models.Where(model => model.Installed).Select(model => model.Name)];
+        SetupOptionalModelPreselection selection = SetupModelPreselection.PreselectLlmModels(
+            installed, _settings.Load().LlmActiveModel, names);
+        return new SetupLlmQuestionSnapshot(models, selection);
+    }
+
+    private async Task<IReadOnlyList<LlmModelInfo>> ListLlmModelsFromBridgeAsync(CancellationToken ct)
+    {
+        await _bridge.EnsureStartedAsync(ct).ConfigureAwait(false);
+        JsonNode? result = await _bridge.CallAsync("llm.models.list", null, ct).ConfigureAwait(false);
+        if (result is not JsonArray catalog) return [];
+        var models = new List<LlmModelInfo>();
+        foreach (JsonNode? node in catalog)
+        {
+            if (node is null) continue;
+            LlmModelInfo? model = JsonSerializer.Deserialize<LlmModelInfo>(
+                node.ToJsonString(), LlmCatalogJsonOptions);
+            if (model is not null) models.Add(model);
+        }
+        return models;
+    }
 
     /// <summary>
     /// Starts the wizard: re-runs the system check (it is pure and cheap, and the flavor must follow
@@ -2264,7 +2282,7 @@ public sealed class SetupCoordinator
     /// không được coi là đã cài, nếu không lượt sửa lỗi sẽ bỏ qua không tải lại.
     /// </summary>
     private bool ModelInstalled(string modelName) =>
-        _modelDirExists(Path.Combine(SetupPaths.ModelsDir, SetupState.OfficialModelsSubdir, modelName));
+        _modelDirExists(Path.Combine(_modelsDir, SetupState.OfficialModelsSubdir, modelName));
 
     /// <summary>
     /// Whether every selected artifact is still on disk: the sidecar Python, all selected OCR/GGUF
@@ -2274,9 +2292,11 @@ public sealed class SetupCoordinator
     /// marker partial và runtime llama.cpp active khi có model LLM. Seam inject giữ preflight này chỉ
     /// đọc file/JSON rẻ trong production và test.
     /// </summary>
-    private bool ArtifactsPresent() =>
+    private bool ArtifactsPresent() => ArtifactsPresent(_state);
+
+    private bool ArtifactsPresent(SetupState state) =>
         SetupModelSelection.ArtifactsPresent(
-            _state, SetupPaths.VenvPythonExe, SetupPaths.ModelsDir, _llmRoot,
+            state, _venvPythonExe, _modelsDir, _llmRoot,
             _fileExists, _modelDirExists, _readText);
 
     /// <summary>

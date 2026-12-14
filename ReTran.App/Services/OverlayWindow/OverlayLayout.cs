@@ -12,7 +12,8 @@ namespace ReTran_App.Services.OverlayWindow;
 /// <param name="H">Height in pixels. Chiều cao theo pixel.</param>
 /// <param name="Text">Text to draw (the translation). Văn bản cần vẽ (bản dịch).</param>
 /// <param name="IsParagraph">True when the box is a merged multi-line paragraph block. Đúng khi hộp là khối đoạn văn gộp nhiều dòng.</param>
-public sealed record DrawBox(double X, double Y, double W, double H, string Text, bool IsParagraph = false);
+/// <param name="CornerTicks">Whether to draw four corner ticks around this box. Có vẽ bốn tick góc quanh hộp này hay không.</param>
+public sealed record DrawBox(double X, double Y, double W, double H, string Text, bool IsParagraph = false, bool CornerTicks = true);
 
 /// <summary>
 /// Pure layout engine that turns an overlay frame into drawable boxes in viewport pixels.
@@ -49,7 +50,7 @@ public static class OverlayLayout
             double h = Math.Min(b.H * contentH, contentY + contentH - y);
             if (w <= 0 || h <= 0) continue;
 
-            result.Add(new DrawBox(x, y, w, h, b.Translated, b.IsParagraph));
+            result.Add(new DrawBox(x, y, w, h, b.Translated, b.IsParagraph, frame.CornerTicks));
         }
         return result;
     }
@@ -58,7 +59,7 @@ public static class OverlayLayout
     /// Fits the captured frame inside the viewport with its aspect preserved (letterbox/pillarbox).
     /// Khớp khung chụp vào viewport giữ nguyên tỉ lệ (thêm viền trên/dưới hoặc trái/phải).
     /// </summary>
-    private static (double X, double Y, double W, double H) ContentRect(
+    internal static (double X, double Y, double W, double H) ContentRect(
         OverlayFrame frame, double vw, double vh)
     {
         if (frame.FrameWidth <= 0 || frame.FrameHeight <= 0)

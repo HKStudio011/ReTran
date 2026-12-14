@@ -1,11 +1,18 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using ReTran_App.Core;
 using ReTran_App.Data;
 using ReTran_App.Services;
+using ReTran_App.Services.Appearance;
 using ReTran_App.Services.Preview;
+using Color = System.Drawing.Color;
+using ImageFormat = System.Drawing.Imaging.ImageFormat;
 using CoreServe = ReTran.Core.Serve;
 
 public class PipelineControllerTests : IDisposable
@@ -13,6 +20,7 @@ public class PipelineControllerTests : IDisposable
     private readonly string _dbPath;
     private readonly string _settingsPath;
     private readonly DbContextOptions<RetranDbContext> _options;
+    private readonly List<string> _wallpaperRoots = new();
     private RetranDbContext? _controllerDb;
 
     public PipelineControllerTests()
@@ -38,6 +46,10 @@ public class PipelineControllerTests : IDisposable
                 catch (UnauthorizedAccessException) { }
             }
         }
+        foreach (string root in _wallpaperRoots)
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
     }
 
     /// <summary>Unique per-test preview section name so runs never touch the real channel. Tên vùng preview riêng cho mỗi test để không chạm channel thật.</summary>
@@ -47,7 +59,9 @@ public class PipelineControllerTests : IDisposable
         FakeCorePeer peer,
         OverlayState overlay,
         PreviewState? preview = null,
-        string? previewMapName = null)
+        string? previewMapName = null,
+        AppWallpaperStore? wallpaperStore = null,
+        ILogger<PipelineController>? logger = null)
     {
         _controllerDb = new RetranDbContext(_options);
         return new PipelineController(
@@ -55,9 +69,28 @@ public class PipelineControllerTests : IDisposable
             new AppSettingsService(_settingsPath),
             new TranslationCache(_controllerDb),
             overlay,
-            NullLogger<PipelineController>.Instance,
+            logger ?? NullLogger<PipelineController>.Instance,
             preview,
-            previewMapName ?? UniquePreviewName("controller"));
+            previewMapName ?? UniquePreviewName("controller"),
+            wallpaperStore);
+    }
+
+    private AppWallpaperStore CreateWallpaperStore()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"retran-pipeline-wallpaper-{Guid.NewGuid():N}");
+        _wallpaperRoots.Add(root);
+        return new AppWallpaperStore(root);
+    }
+
+    private static async Task<WallpaperAssetInfo> ImportWallpaperAsync(
+        AppWallpaperStore store, Color? color = null)
+    {
+        using var bitmap = new Bitmap(3, 2);
+        using (Graphics graphics = Graphics.FromImage(bitmap)) graphics.Clear(color ?? Color.DarkCyan);
+        using var input = new MemoryStream();
+        bitmap.Save(input, ImageFormat.Png);
+        input.Position = 0;
+        return await store.ImportAsync(input, "wallpaper.png", CancellationToken.None);
     }
 
     [Fact]
@@ -95,6 +128,35 @@ public class PipelineControllerTests : IDisposable
         // Nhịp pipeline đi kèm mọi core.start; mặc định 3/10 khung mỗi giây.
         Assert.Equal(3, call.Params["ocrFps"]!.GetValue<int>());
         Assert.Equal(10, call.Params["captureFps"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task Start_OverlayCornerTicksChange_AppliesOnlyToNextSession()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { OverlayCornerTicks = false });
+        PipelineController controller = CreateController(peer, new OverlayState());
+        var source = new SourceSelection(UseWindow: false, Monitor: 0, HwndHex: null);
+
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonObject firstStart = Assert.Single(peer.Calls).Params!.AsObject();
+        JsonNode? firstOverlay = firstStart["overlay"];
+        Assert.NotNull(firstOverlay);
+        Assert.False(firstOverlay!["cornerTicks"]!.GetValue<bool>());
+
+        // The RPC payload belongs to the active session; saving a newer preference cannot rewrite it.
+        settings.Save(settings.Load() with { OverlayCornerTicks = true });
+        Assert.Single(peer.Calls, call => call.Method == "core.start");
+        Assert.False(firstOverlay["cornerTicks"]!.GetValue<bool>());
+
+        await controller.StopAsync(CancellationToken.None);
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonObject nextStart = peer.Calls.Last(call => call.Method == "core.start").Params!.AsObject();
+        Assert.True(nextStart["overlay"]!["cornerTicks"]!.GetValue<bool>());
+        Assert.False(firstOverlay["cornerTicks"]!.GetValue<bool>());
     }
 
     [Fact]
@@ -305,6 +367,44 @@ public class PipelineControllerTests : IDisposable
         Assert.Equal("Xin chào", frame.Boxes[0].Translated);
         // translated:null keeps the source text so UI/OBS always have something to show.
         Assert.Equal("PENDING", frame.Boxes[1].Translated);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(null, true)]
+    public async Task FrameTranslated_CornerTicks_BecomesOverlayFrameOrDefaultsTrue(
+        bool? cornerTicks, bool expected)
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var overlay = new OverlayState();
+        PipelineController controller = CreateController(peer, overlay);
+        await controller.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+
+        RaiseTranslatedFrame(peer, cornerTicks);
+
+        Assert.NotNull(overlay.Latest);
+        Assert.Equal(expected, overlay.Latest!.CornerTicks);
+    }
+
+    [Fact]
+    public async Task FrameTranslated_SettingsChangeAfterPayload_DoesNotMutateCurrentSessionFrames()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { OverlayCornerTicks = false });
+        var overlay = new OverlayState();
+        PipelineController controller = CreateController(peer, overlay);
+        await controller.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+        RaiseTranslatedFrame(peer, cornerTicks: false);
+        Assert.NotNull(overlay.Latest);
+        OverlayFrame sessionFrame = overlay.Latest!;
+
+        settings.Save(settings.Load() with { OverlayCornerTicks = true });
+
+        Assert.Same(sessionFrame, overlay.Latest);
+        RaiseTranslatedFrame(peer, cornerTicks: false);
+        Assert.False(sessionFrame.CornerTicks);
+        Assert.False(overlay.Latest!.CornerTicks);
     }
 
     [Fact]
@@ -1205,6 +1305,63 @@ public class PipelineControllerTests : IDisposable
         Assert.False(controller.IsRunning);
     }
 
+    [Fact]
+    public async Task HomePipelineContract_ModelQueriesUseTheSameController()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        peer.Reply = method => method switch
+        {
+            "ocr.models.list" => new JsonObject
+            {
+                ["catalog"] = new JsonArray(new JsonObject
+                {
+                    ["name"] = "PP-OCRv6_small_det", ["kind"] = "det", ["langs"] = new JsonArray("en"),
+                    ["sizeMb"] = 9.6, ["installed"] = true, ["inUse"] = true,
+                }),
+            },
+            "llm.models.list" => new JsonArray(new JsonObject
+            {
+                ["name"] = "Hy-MT2-1.8B-UD-Q4_K_XL", ["quant"] = "UD-Q4_K_XL",
+                ["sizeClass"] = "1.8B", ["sizeBytes"] = 1170000000L,
+                ["installed"] = true, ["inUse"] = true, ["downloading"] = false,
+            }),
+            "llm.runtime.status" => new JsonObject
+            {
+                ["tag"] = "b7123", ["installed"] = true, ["serverPath"] = "llama-server.exe",
+            },
+            _ => null,
+        };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        IPipelineUi ui = controller;
+        IPipelineControl control = ui;
+
+        IReadOnlyList<OcrModelInfo> ocr = await ui.ListOcrModelsAsync(CancellationToken.None);
+        IReadOnlyList<LlmModelInfo> models = await ui.ListLlmModelsAsync(CancellationToken.None);
+        LlmRuntimeStatusInfo runtime = await ui.GetLlmRuntimeStatusAsync(CancellationToken.None);
+
+        Assert.Same(controller, control);
+        Assert.True(Assert.Single(ocr).Installed);
+        Assert.True(Assert.Single(models).Installed);
+        Assert.True(runtime.Installed);
+        Assert.Equal(
+            new[] { "ocr.models.list", "llm.models.list", "llm.runtime.status" },
+            peer.Calls.Select(call => call.Method));
+    }
+
+    [Fact]
+    public void HomePipelineContract_ErrorAliasesMatchTheExistingControllerClassification()
+    {
+        PipelineController controller = CreateController(new FakeCorePeer(), new OverlayState());
+        IPipelineUi ui = controller;
+        var ocrError = new RpcException(-32603, "ocr-model-missing: det/rec");
+        var llmError = new RpcException(-32603, "llm-runtime-missing: install llama.cpp");
+
+        Assert.Equal(IPipelineUi.CoreExitedReason, PipelineController.CoreExitedReason);
+        Assert.Equal(PipelineController.IsOcrModelMissing(ocrError), ui.IsOcrModelMissing(ocrError));
+        Assert.Equal(PipelineController.IsLlmComponentMissing(llmError), ui.IsLlmComponentMissing(llmError));
+        Assert.False(ui.IsOcrModelMissing(new InvalidOperationException("ocr-model-missing: det/rec")));
+    }
+
     private void UseLocalLlm() => new AppSettingsService(_settingsPath).Save(AppSettings.Default with
     {
         Provider = "llm",
@@ -1859,13 +2016,387 @@ public class PipelineControllerTests : IDisposable
         Assert.NotNull(overlay.Latest);
     }
 
+    [Fact]
+    public async Task Start_SendsSanitizedAppearanceAndImmutableSessionCopy()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        AppWallpaperStore store = CreateWallpaperStore();
+        WallpaperAssetInfo asset = await ImportWallpaperAsync(store);
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with
+        {
+            OverlayCornerTicks = false,
+            AppearanceGlass = "frosted",
+            AppearanceGlassStrength = 140,
+            WallpaperAssetId = asset.Id,
+            WallpaperFit = "cover",
+            WallpaperOpacity = -5,
+            WallpaperBlur = 40,
+            WallpaperFade = false,
+            AppearanceRevision = 9,
+        });
+        PipelineController controller = CreateController(
+            peer, new OverlayState(store), wallpaperStore: store);
+
+        await controller.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+
+        JsonObject start = Assert.Single(peer.Calls, call => call.Method == "core.start").Params!.AsObject();
+        JsonObject overlay = start["overlay"]!.AsObject();
+        Assert.False(overlay["cornerTicks"]!.GetValue<bool>());
+        JsonObject appearance = overlay["appearance"]!.AsObject();
+        Assert.Equal(9, appearance["revision"]!.GetValue<int>());
+        Assert.Equal("frosted", appearance["glass"]!.GetValue<string>());
+        Assert.Equal(100, appearance["strength"]!.GetValue<int>());
+        Assert.Equal("fill", appearance["fit"]!.GetValue<string>());
+        Assert.Equal(0, appearance["opacity"]!.GetValue<int>());
+        Assert.Equal(24, appearance["blur"]!.GetValue<int>());
+        Assert.False(appearance["fade"]!.GetValue<bool>());
+        string sessionPath = appearance["wallpaperPath"]!.GetValue<string>();
+        Assert.Equal("9.png", Path.GetFileName(sessionPath));
+        Assert.Contains("sessions", Path.GetDirectoryName(sessionPath), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(asset.Id, start.ToJsonString(), StringComparison.OrdinalIgnoreCase);
+        Assert.True(File.Exists(sessionPath));
+        await using Stream opened = await store.OpenSessionReadAsync(9, CancellationToken.None);
+        using var copyBytes = new MemoryStream();
+        await opened.CopyToAsync(copyBytes);
+        Assert.Equal(await File.ReadAllBytesAsync(sessionPath), copyBytes.ToArray());
+    }
+
+    [Fact]
+    public async Task Start_MissingWallpaper_StartsWithNullPathAndAppRejectsFabricatedCoreWallpaper()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        AppWallpaperStore store = CreateWallpaperStore();
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with
+        {
+            AppearanceGlass = "transparent",
+            WallpaperAssetId = "0123456789abcdef0123456789abcdef",
+            AppearanceRevision = 4,
+        });
+        var overlay = new OverlayState(store);
+        PipelineController controller = CreateController(peer, overlay, wallpaperStore: store);
+
+        await controller.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+
+        JsonObject appearance = Assert.Single(peer.Calls).Params!["overlay"]!["appearance"]!.AsObject();
+        Assert.True(appearance.ContainsKey("wallpaperPath"));
+        Assert.Null(appearance["wallpaperPath"]);
+        RaiseTranslatedFrame(peer, appearance: AppearancePayload(settings.Load(), hasWallpaper: true));
+        Assert.NotNull(overlay.Latest!.Appearance);
+        Assert.False(overlay.Latest.Appearance!.HasWallpaper);
+    }
+
+    [Fact]
+    public async Task FrameTranslated_EffectiveAppearance_SynchronizesCoreFallbackAndAppLeaseWithoutSecrets()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        AppWallpaperStore store = CreateWallpaperStore();
+        WallpaperAssetInfo asset = await ImportWallpaperAsync(store);
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with
+        {
+            AppearanceGlass = "frosted",
+            AppearanceGlassStrength = 72,
+            WallpaperAssetId = asset.Id,
+            WallpaperFit = "fit",
+            WallpaperOpacity = 31,
+            WallpaperBlur = 0,
+            WallpaperFade = false,
+            AppearanceRevision = 3,
+        });
+        var overlay = new OverlayState(store);
+        PipelineController controller = CreateController(peer, overlay, wallpaperStore: store);
+        await controller.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+        string sessionPath = peer.Calls.Single().Params!["overlay"]!["appearance"]!["wallpaperPath"]!.GetValue<string>();
+
+        RaiseTranslatedFrame(peer, appearance: AppearancePayload(settings.Load(), hasWallpaper: true));
+
+        OverlayAppearanceSnapshot? snapshot = overlay.Latest!.Appearance;
+        Assert.NotNull(snapshot);
+        Assert.Equal("frosted", snapshot.Glass);
+        Assert.Equal(72, snapshot.Strength);
+        Assert.Equal("fit", snapshot.Fit);
+        Assert.Equal(31, snapshot.Opacity);
+        Assert.Equal(0, snapshot.Blur);
+        Assert.False(snapshot.Fade);
+        Assert.Equal(3, snapshot.Revision);
+        Assert.True(snapshot.HasWallpaper);
+        string serialized = JsonSerializer.Serialize(overlay.Latest);
+        Assert.DoesNotContain(sessionPath, serialized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(asset.Id, serialized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("wallpaperPath", serialized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("assetId", serialized, StringComparison.OrdinalIgnoreCase);
+
+        RaiseTranslatedFrame(peer, appearance: AppearancePayload(settings.Load(), hasWallpaper: false));
+        Assert.False(overlay.Latest!.Appearance!.HasWallpaper);
+
+        File.Delete(sessionPath);
+        RaiseTranslatedFrame(peer, appearance: AppearancePayload(settings.Load(), hasWallpaper: true));
+        Assert.False(overlay.Latest!.Appearance!.HasWallpaper);
+    }
+
+    [Fact]
+    public async Task FrameTranslated_RevisionMismatch_UsesOffAndLogsOncePerSession()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var logger = new CaptureLogger<PipelineController>();
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { AppearanceGlass = "frosted", AppearanceRevision = 2 });
+        var overlay = new OverlayState();
+        PipelineController controller = CreateController(peer, overlay, logger: logger);
+        await controller.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+        JsonObject mismatch = AppearancePayload(settings.Load(), hasWallpaper: true);
+        mismatch["revision"] = 99;
+
+        RaiseTranslatedFrame(peer, appearance: mismatch);
+        RaiseTranslatedFrame(peer, appearance: mismatch.DeepClone().AsObject());
+
+        OverlayAppearanceSnapshot? off = overlay.Latest!.Appearance;
+        Assert.NotNull(off);
+        Assert.Equal("off", off.Glass);
+        Assert.Equal(60, off.Strength);
+        Assert.Equal("fill", off.Fit);
+        Assert.Equal(25, off.Opacity);
+        Assert.Equal(8, off.Blur);
+        Assert.True(off.Fade);
+        Assert.Equal(0, off.Revision);
+        Assert.False(off.HasWallpaper);
+        Assert.Equal(1, logger.Entries.Count(entry =>
+            entry.Level == LogLevel.Warning && entry.Message.Contains("revision", StringComparison.OrdinalIgnoreCase)));
+
+        RaiseTranslatedFrame(peer, appearance: AppearancePayload(settings.Load(), hasWallpaper: false));
+        Assert.Equal(2, overlay.Latest!.Appearance!.Revision);
+        Assert.Equal("frosted", overlay.Latest.Appearance.Glass);
+        Assert.Equal(1, logger.Entries.Count(entry => entry.Level == LogLevel.Warning));
+    }
+
+    [Fact]
+    public async Task FrameTranslated_MissingAppearance_UsesOffDefaults()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { AppearanceGlass = "frosted", AppearanceRevision = 5 });
+        var overlay = new OverlayState();
+        PipelineController controller = CreateController(peer, overlay);
+        await controller.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+
+        RaiseTranslatedFrame(peer);
+
+        OverlayAppearanceSnapshot? off = overlay.Latest!.Appearance;
+        Assert.NotNull(off);
+        Assert.Equal(new OverlayAppearanceSnapshot("off", 60, "fill", 25, 8, true, 0, false), off);
+    }
+
+    [Fact]
+    public async Task AppearanceSettingsChange_UsesOldSnapshotUntilNextStart()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { AppearanceRevision = 1 });
+        var overlay = new OverlayState();
+        PipelineController controller = CreateController(peer, overlay);
+        var source = new SourceSelection(false, 0, null);
+        await controller.StartAsync(source, CancellationToken.None);
+        AppSettings first = settings.Load();
+
+        settings.Save(first with
+        {
+            AppearanceGlass = "frosted",
+            AppearanceGlassStrength = 88,
+            AppearanceRevision = 2,
+        });
+        RaiseTranslatedFrame(peer, appearance: AppearancePayload(first, hasWallpaper: false));
+        Assert.Equal(1, overlay.Latest!.Appearance!.Revision);
+        Assert.Equal("off", overlay.Latest.Appearance.Glass);
+
+        await controller.StopAsync(CancellationToken.None);
+        await controller.StartAsync(source, CancellationToken.None);
+        RaiseTranslatedFrame(peer, appearance: AppearancePayload(settings.Load(), hasWallpaper: false));
+        Assert.Equal(2, overlay.Latest!.Appearance!.Revision);
+        Assert.Equal("frosted", overlay.Latest.Appearance.Glass);
+        Assert.Equal(88, overlay.Latest.Appearance.Strength);
+    }
+
+    [Fact]
+    public async Task StartFailure_CleansOnlyTheUnownedNewSessionCopy()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        AppWallpaperStore store = CreateWallpaperStore();
+        WallpaperAssetInfo asset = await ImportWallpaperAsync(store);
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { WallpaperAssetId = asset.Id, AppearanceRevision = 1 });
+        PipelineController controller = CreateController(peer, new OverlayState(store), wallpaperStore: store);
+        var source = new SourceSelection(false, 0, null);
+        await controller.StartAsync(source, CancellationToken.None);
+        string currentPath = peer.Calls.Single().Params!["overlay"]!["appearance"]!["wallpaperPath"]!.GetValue<string>();
+        await controller.StopAsync(CancellationToken.None);
+        settings.Save(settings.Load() with { AppearanceRevision = 2 });
+        peer.Reply = method => method == "core.start"
+            ? throw new InvalidOperationException("core.start failed")
+            : null;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => controller.StartAsync(source, CancellationToken.None));
+
+        string failedPath = peer.Calls.Last(call => call.Method == "core.start")
+            .Params!["overlay"]!["appearance"]!["wallpaperPath"]!.GetValue<string>();
+        Assert.False(File.Exists(failedPath));
+        Assert.True(File.Exists(currentPath));
+        await using Stream current = await store.OpenSessionReadAsync(1, CancellationToken.None);
+        Assert.True(current.CanRead);
+        await Assert.ThrowsAsync<FileNotFoundException>(() =>
+            store.OpenSessionReadAsync(2, CancellationToken.None));
+
+        peer.Reply = null;
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonNode? retryPathNode = peer.Calls.Last(call => call.Method == "core.start")
+            .Params!["overlay"]!["appearance"]!["wallpaperPath"];
+        Assert.NotNull(retryPathNode);
+        string retryPath = retryPathNode!.GetValue<string>();
+        Assert.Equal(failedPath, retryPath);
+        Assert.True(File.Exists(retryPath));
+        Assert.True(File.Exists(currentPath));
+        await using Stream retried = await store.OpenSessionReadAsync(2, CancellationToken.None);
+        Assert.True(retried.CanRead);
+    }
+
+    [Fact]
+    public async Task StartFailure_AppEventAfterCoreAcceptance_LeavesNewCopyUnownedAndRetentionUntouched()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        AppWallpaperStore store = CreateWallpaperStore();
+        WallpaperAssetInfo asset = await ImportWallpaperAsync(store);
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { WallpaperAssetId = asset.Id, AppearanceRevision = 1 });
+        PipelineController controller = CreateController(peer, new OverlayState(store), wallpaperStore: store);
+        var source = new SourceSelection(false, 0, null);
+        await controller.StartAsync(source, CancellationToken.None);
+        string currentPath = peer.Calls.Single().Params!["overlay"]!["appearance"]!["wallpaperPath"]!.GetValue<string>();
+        await controller.StopAsync(CancellationToken.None);
+        settings.Save(settings.Load() with { AppearanceRevision = 2 });
+        bool failOnStart = true;
+        controller.StateChanged += () =>
+        {
+            if (failOnStart && controller.IsRunning) throw new InvalidOperationException("App state subscriber failed");
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => controller.StartAsync(source, CancellationToken.None));
+
+        string failedPath = peer.Calls.Last(call => call.Method == "core.start")
+            .Params!["overlay"]!["appearance"]!["wallpaperPath"]!.GetValue<string>();
+        Assert.False(File.Exists(failedPath));
+        Assert.True(File.Exists(currentPath));
+        await using Stream current = await store.OpenSessionReadAsync(1, CancellationToken.None);
+        Assert.True(current.CanRead);
+        await Assert.ThrowsAsync<FileNotFoundException>(() =>
+            store.OpenSessionReadAsync(2, CancellationToken.None));
+
+        failOnStart = false;
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonNode? retryPathNode = peer.Calls.Last(call => call.Method == "core.start")
+            .Params!["overlay"]!["appearance"]!["wallpaperPath"];
+        Assert.NotNull(retryPathNode);
+        string retryPath = retryPathNode!.GetValue<string>();
+        Assert.Equal(failedPath, retryPath);
+        Assert.True(File.Exists(retryPath));
+        Assert.True(File.Exists(currentPath));
+        await using Stream retried = await store.OpenSessionReadAsync(2, CancellationToken.None);
+        Assert.True(retried.CanRead);
+    }
+
+    [Fact]
+    public async Task StartFailure_DenyDeleteLock_RetainsStaleEntryUntilSameRevisionRetryReplacesBytes()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        AppWallpaperStore store = CreateWallpaperStore();
+        WallpaperAssetInfo original = await ImportWallpaperAsync(store, Color.DarkRed);
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with
+        {
+            WallpaperAssetId = original.Id,
+            WallpaperBlur = 0,
+            AppearanceRevision = 7,
+        });
+        PipelineController controller = CreateController(peer, new OverlayState(store), wallpaperStore: store);
+        var source = new SourceSelection(false, 0, null);
+        FileStream? denyDelete = null;
+        try
+        {
+            peer.AsyncReply = (method, parameters, cancellationToken) =>
+            {
+                if (method != "core.start")
+                    return Task.FromResult<JsonNode?>(new JsonObject { ["running"] = false });
+                string path = parameters!["overlay"]!["appearance"]!["wallpaperPath"]!.GetValue<string>();
+                denyDelete = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                return Task.FromException<JsonNode?>(new InvalidOperationException("core.start failed"));
+            };
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                controller.StartAsync(source, CancellationToken.None));
+
+            string failedPath = peer.Calls.Last(call => call.Method == "core.start")
+                .Params!["overlay"]!["appearance"]!["wallpaperPath"]!.GetValue<string>();
+            Assert.NotNull(denyDelete);
+            Assert.True(File.Exists(failedPath));
+            byte[] staleBytes = await File.ReadAllBytesAsync(failedPath);
+            await Assert.ThrowsAsync<FileNotFoundException>(() =>
+                store.OpenSessionReadAsync(7, CancellationToken.None));
+
+            peer.AsyncReply = null;
+            await controller.StartAsync(source, CancellationToken.None);
+            Assert.Null(peer.Calls.Last(call => call.Method == "core.start")
+                .Params!["overlay"]!["appearance"]!["wallpaperPath"]);
+            await controller.StopAsync(CancellationToken.None);
+
+            WallpaperAssetInfo replacement = await ImportWallpaperAsync(store, Color.DarkBlue);
+            PreparedWallpaperAsset prepared = await store.PrepareAsync(replacement.Id, 0, CancellationToken.None);
+            byte[] expectedBytes = await File.ReadAllBytesAsync(prepared.Path);
+            Assert.NotEqual(staleBytes, expectedBytes);
+            settings.Save(settings.Load() with { WallpaperAssetId = replacement.Id });
+
+            denyDelete.Dispose();
+            await controller.StartAsync(source, CancellationToken.None);
+
+            JsonNode? retryPathNode = peer.Calls.Last(call => call.Method == "core.start")
+                .Params!["overlay"]!["appearance"]!["wallpaperPath"];
+            Assert.NotNull(retryPathNode);
+            string retryPath = retryPathNode!.GetValue<string>();
+            Assert.Equal(failedPath, retryPath);
+            Assert.Equal(expectedBytes, await File.ReadAllBytesAsync(retryPath));
+            await using Stream opened = await store.OpenSessionReadAsync(7, CancellationToken.None);
+            using var bytes = new MemoryStream();
+            await opened.CopyToAsync(bytes);
+            Assert.Equal(expectedBytes, bytes.ToArray());
+        }
+        finally
+        {
+            denyDelete?.Dispose();
+        }
+    }
+
+    private static JsonObject AppearancePayload(AppSettings settings, bool hasWallpaper) => new()
+    {
+        ["revision"] = settings.AppearanceRevision,
+        ["glass"] = settings.AppearanceGlass,
+        ["strength"] = settings.AppearanceGlassStrength,
+        ["fit"] = settings.WallpaperFit,
+        ["opacity"] = settings.WallpaperOpacity,
+        ["blur"] = settings.WallpaperBlur,
+        ["fade"] = settings.WallpaperFade,
+        ["hasWallpaper"] = hasWallpaper,
+    };
+
     /// <summary>
     /// Pushes one <c>frame.translated</c> notification through the wired handler so the overlay has
     /// a frame to lose. Đẩy một thông báo <c>frame.translated</c> qua handler đã gắn để overlay có
     /// khung hình cần xóa.
     /// </summary>
-    private static void RaiseTranslatedFrame(FakeCorePeer peer)
-        => peer.RaiseNotification("frame.translated", new JsonObject
+    private static void RaiseTranslatedFrame(
+        FakeCorePeer peer, bool? cornerTicks = null, JsonObject? appearance = null)
+    {
+        var payload = new JsonObject
         {
             ["seq"] = 1,
             ["w"] = 1920,
@@ -1876,7 +2407,29 @@ public class PipelineControllerTests : IDisposable
                     ["x"] = 0.10, ["y"] = 0.20, ["w"] = 0.30, ["h"] = 0.05,
                     ["text"] = "HELLO", ["translated"] = "Xin chào",
                 }),
-        });
+        };
+        if (cornerTicks is bool enabled) payload["cornerTicks"] = enabled;
+        if (appearance is not null) payload["appearance"] = appearance;
+        peer.RaiseNotification("frame.translated", payload);
+    }
+
+    private sealed class CaptureLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            Entries.Add((logLevel, formatter(state, exception)));
+        }
+    }
 
     private sealed class FakeCorePeer : ICorePeer
     {

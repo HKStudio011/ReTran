@@ -56,8 +56,29 @@ public class SetupModalStateTests
     [Fact]
     public void LlmCatalog_LoadedEmpty_CanContinueWithoutAutoAnswer()
     {
-        Assert.True(SetupModelSelection.CanContinueLlm(busy: false, loading: false));
-        Assert.False(SetupModelSelection.CanContinueLlm(busy: false, loading: true));
-        Assert.False(SetupModelSelection.CanContinueLlm(busy: true, loading: false));
+        Assert.True(SetupModalState.CanContinueLlm(busy: false, loading: false));
+        Assert.False(SetupModalState.CanContinueLlm(busy: false, loading: true));
+        Assert.False(SetupModalState.CanContinueLlm(busy: true, loading: false));
+    }
+
+    [Theory]
+    [InlineData(SetupStep.VerifyingFiles, "setup.step.verifyingFiles")]
+    [InlineData(SetupStep.Syncing, "setup.step.syncing")]
+    [InlineData(SetupStep.VerifyingSidecar, "setup.step.verifyingSidecar")]
+    [InlineData(SetupStep.DownloadingLlmRuntime, "setup.step.downloadingLlmRuntime")]
+    [InlineData(SetupStep.DownloadingModels, "setup.step.downloadingModels")]
+    [InlineData(SetupStep.Applying, "setup.step.applying")]
+    public void StepLabelKey_PreservesEveryRunningWizardStep(SetupStep step, string expected)
+    {
+        Assert.Equal(expected, SetupModalState.StepLabelKey(step));
+    }
+
+    [Fact]
+    public void StepLabelKey_NonRunningStepsUseCheckingFallback()
+    {
+        Assert.Equal("setup.checking", SetupModalState.StepLabelKey(SetupStep.Checking));
+        Assert.Equal("setup.checking", SetupModalState.StepLabelKey(SetupStep.ChoosingOcrModels));
+        Assert.Equal("setup.checking", SetupModalState.StepLabelKey(SetupStep.Done));
+        Assert.Equal("setup.checking", SetupModalState.StepLabelKey(SetupStep.Failed));
     }
 }

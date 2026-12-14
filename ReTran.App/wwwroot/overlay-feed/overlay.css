@@ -15,34 +15,77 @@ body {
 #stage {
   position: absolute;
   inset: 0;
+  background: transparent;
 }
 
 .box {
   position: absolute;
+  background: transparent;
 }
 
-/* Pill anchors to the box top and grows downward when the text needs more room than the box
-   height affords (font size and padding are set inline by the fit algorithm — spec 2026-11-13).
-   Pill neo mép trên box và nở xuống dưới khi chữ cần nhiều chỗ hơn chiều cao box (cỡ chữ và đệm
-   do thuật toán fit set inline — spec 2026-11-13). */
+/* Pill sits 4 px inside the box left/top, stays flush right and grows downward when the text
+   needs more room than the inner height affords (font size and padding are set inline by the fit
+   algorithm — spec 2026-11-13). Pill nằm cách mép trái/trên box 4 px, sát mép phải và nở xuống
+   dưới khi chữ cần nhiều chỗ hơn chiều cao inner (cỡ chữ và đệm do thuật toán fit set inline —
+   spec 2026-11-13). */
 .box .pill {
   position: absolute;
-  left: 0;
-  top: 0;
+  left: 4px;
+  top: 4px;
   right: 0;
   bottom: auto;
-  min-height: 100%;
+  min-height: calc(100% - 8px);
   display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: flex-start;
+  justify-content: flex-start;
   box-sizing: border-box;
   background: rgba(5, 12, 14, 0.86);
   color: #f3eedd;
   border-radius: 4px;
   font-family: "Segoe UI", system-ui, sans-serif;
   line-height: 1.15;
-  text-align: center;
+  text-align: left;
   overflow: hidden;
+}
+
+/* Material keeps the legacy base, then clips one shared content-space wallpaper to this pill.
+   Frosted pixels are already blurred by the immutable session copy; no CSS/game/scene blur is used. */
+.box .pill.material {
+  border-radius: var(--pill-radius, 4px);
+}
+
+.box .pill.material::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border: var(--pill-border-width, 1px) solid rgba(239, 234, 217, 0.160784);
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.box .pill .wallpaper {
+  position: absolute;
+  display: block;
+  background-color: transparent;
+  background-repeat: no-repeat;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.box .pill .pill-text {
+  position: relative;
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-wrap: break-word;
+  z-index: 3;
 }
 
 /* Teal corner ticks frame each box; painted after the pill so they stay visible. */
@@ -51,6 +94,10 @@ body {
   width: 10px;
   height: 10px;
   border: 0 solid #4fd8c4;
+}
+
+.box.material .tick {
+  z-index: 2;
 }
 
 .box .tick.t1 {

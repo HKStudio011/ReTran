@@ -3,25 +3,6 @@ using Microsoft.Extensions.Logging;
 namespace ReTran_App.Services.Update;
 
 /// <summary>
-/// The kind of failure that stopped the update pipeline — the UI picks the toast message per kind (spec §11).
-/// Loại lỗi khiến luồng cập nhật dừng giữa chừng — UI chọn thông điệp toast theo loại (spec §11).
-/// </summary>
-public enum UpdateError
-{
-    /// <summary>Download of the zip failed (network loss, bad asset...). Tải zip thất bại (mất mạng, asset sai...).</summary>
-    DownloadFailed,
-
-    /// <summary>Signature verification of the downloaded package failed. Xác thực chữ ký của gói đã tải thất bại.</summary>
-    VerifyFailed,
-
-    /// <summary>Stopping app services failed or timed out — the update cannot safely install. Dừng service của app thất bại/hết timeout — không thể cài an toàn.</summary>
-    StopServicesFailed,
-
-    /// <summary>Launching the updater failed. Khởi chạy updater thất bại.</summary>
-    InstallFailed,
-}
-
-/// <summary>
 /// Quits the app after updater launch or terminal recovery — separated so the coordinator can be unit-tested
 /// (the MAUI implementation calls <c>Application.Current.Quit()</c>, spec §7 step 5).
 /// Thoát ứng dụng sau khi khởi chạy updater hoặc khi recovery kết thúc — tách interface để test được

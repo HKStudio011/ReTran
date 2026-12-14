@@ -1,0 +1,16 @@
+@page "/settings"
+@using ReTran_App.Core
+@using ReTran_App.Services
+@inject I18nService L
+@inject NavigationManager Navigation
+
+<PageTitle>@(L["settings.title"])</PageTitle>
+
+@code {
+    protected override void OnInitialized()
+    {
+        string section = SettingsNavigation.ToQueryValue(SettingsSection.Translation);
+        Navigation.NavigateTo($"/?settings={section}", new NavigationOptions { ReplaceHistoryEntry = true });
+        base.OnInitialized();
+    }
+}

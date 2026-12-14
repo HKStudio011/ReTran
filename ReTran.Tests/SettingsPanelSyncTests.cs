@@ -6,6 +6,56 @@ namespace ReTran.Tests;
 
 public class SettingsPanelSyncTests
 {
+    [Fact]
+    public void SettingsSection_DeclaresTheFiveContractSectionsInDisplayOrder()
+    {
+        Assert.Equal(
+            ["Translation", "Ocr", "Overlay", "Appearance", "System"],
+            Enum.GetNames(global::SettingsModalContract.SectionType));
+    }
+
+    [Theory]
+    [InlineData(null, "Translation")]
+    [InlineData("", "Translation")]
+    [InlineData("translation", "Translation")]
+    [InlineData("ocr", "Ocr")]
+    [InlineData("overlay", "Overlay")]
+    [InlineData("appearance", "Appearance")]
+    [InlineData("system", "System")]
+    [InlineData("unknown", "Translation")]
+    public void SettingsNavigation_Parse_UsesContractValuesAndTranslationFallback(
+        string? query, string expected)
+    {
+        object section = global::SettingsModalContract.ParseSection(query);
+
+        Assert.Equal(expected, Enum.GetName(global::SettingsModalContract.SectionType, section));
+    }
+
+    [Theory]
+    [InlineData("Translation", "translation")]
+    [InlineData("Ocr", "ocr")]
+    [InlineData("Overlay", "overlay")]
+    [InlineData("Appearance", "appearance")]
+    [InlineData("System", "system")]
+    public void SettingsNavigation_ToQueryValue_UsesLowercaseContractValues(
+        string sectionName, string expected)
+    {
+        object section = Enum.Parse(global::SettingsModalContract.SectionType, sectionName);
+
+        Assert.Equal(expected, global::SettingsModalContract.ToQueryValue(section));
+    }
+
+    [Fact]
+    public void SettingsPanelSync_IsUiOwnedAndDependsOnThePortableSettingsStore()
+    {
+        Assert.Equal(typeof(ReTran.UI.UiAssembly).Assembly, typeof(SettingsPanelSync).Assembly);
+        Assert.Equal(
+            typeof(IAppSettingsStore),
+            typeof(SettingsPanelSync).GetMethod("SaveOverlayCornerTicks",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+                ?.GetParameters()[0].ParameterType);
+    }
+
     private static readonly IReadOnlyList<OcrModelInfo> Models =
     [
         new("PP-OCRv6_medium_det", "det", [], 59.4, true, true),
@@ -171,6 +221,44 @@ public class SettingsPanelSyncTests
     public void NormalizeProvider_OnlyKeepsSupportedProviders(string? provider, string expected)
     {
         Assert.Equal(expected, SettingsPanelSync.NormalizeProvider(provider));
+    }
+
+    [Fact]
+    public void OverlayCornerTicksSave_UpdateFailure_RestoresBaselineAndReportsFailure()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"retran-overlay-settings-{Guid.NewGuid():N}.json");
+        var service = new AppSettingsService(
+            path,
+            fileExists: _ => true,
+            readText: _ => throw new IOException("fixture read failure"));
+
+        (bool value, bool saved) = SettingsPanelSync.SaveOverlayCornerTicks(
+            service, persistedValue: true, requestedValue: false);
+
+        Assert.False(saved);
+        Assert.True(value);
+    }
+
+    [Fact]
+    public void OverlayCornerTicksSave_UpdateSuccess_ReturnsPersistedSelection()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"retran-overlay-settings-{Guid.NewGuid():N}");
+        string path = Path.Combine(dir, "settings.json");
+        try
+        {
+            var service = new AppSettingsService(path);
+
+            (bool value, bool saved) = SettingsPanelSync.SaveOverlayCornerTicks(
+                service, persistedValue: true, requestedValue: false);
+
+            Assert.True(saved);
+            Assert.False(value);
+            Assert.False(service.Load().OverlayCornerTicks);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Theory]

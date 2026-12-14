@@ -12,10 +12,13 @@
 
   // Mirror of BoxAnnotationStyle constants (Core/App): change all three together.
   // Bản sao hằng số BoxAnnotationStyle (Core/App): sửa thì sửa cả ba nơi.
+  var INSET_PX = 4;
   var MIN_FONT_PX = 9;
   var MAX_FONT_PX = 40;
   var FONT_HEIGHT_RATIO = 0.5;
   var FONT_FAMILY = "'Segoe UI', system-ui, sans-serif";
+  var NATIVE_PILL_ALPHA = 222 / 255;
+  var FADE_MASK = "linear-gradient(to right, transparent 0%, #000 12%, #000 88%, transparent 100%)";
 
   function padX(px) { return Math.max(4, px * 0.35); }
   function padY(px) { return Math.max(2, px * 0.12); }
@@ -71,53 +74,323 @@
     return el;
   }
 
-  /* One box: percentage geometry from 0-1 coordinates, dark pill + four teal corner ticks. */
-  function renderBox(box, viewWidth, viewHeight) {
+  /* Native OverlayLayout.ContentRect: preserve frame aspect or use the full viewport as fallback. */
+  function contentRect(payload, viewWidth, viewHeight) {
+    var frameWidth = payload.frameWidth;
+    var frameHeight = payload.frameHeight;
+    if (!Number.isFinite(frameWidth) || !Number.isFinite(frameHeight) ||
+        frameWidth <= 0 || frameHeight <= 0) {
+      return { x: 0, y: 0, w: viewWidth, h: viewHeight };
+    }
+
+    var scale = Math.min(viewWidth / frameWidth, viewHeight / frameHeight);
+    var width = frameWidth * scale;
+    var height = frameHeight * scale;
+    return {
+      x: (viewWidth - width) / 2,
+      y: (viewHeight - height) / 2,
+      w: width,
+      h: height,
+    };
+  }
+
+  function clamp(value, min, max) {
+    return Math.max(min, Math.min(value, max));
+  }
+
+  function offAppearance() {
+    return {
+      revision: 0,
+      glass: "off",
+      strength: 60,
+      fit: "fill",
+      opacity: 25,
+      fade: true,
+      wallpaperUrl: null,
+    };
+  }
+
+  function isIntegerInRange(value, minimum, maximum) {
+    return Number.isSafeInteger(value) && value >= minimum && value <= maximum;
+  }
+
+  /* Only the exact server-issued relative URL is authorized; all other payload fields are ignored. */
+  function normalizeAppearance(value) {
+    if (typeof value === "undefined") return offAppearance();
+    if (value === null || typeof value !== "object" || Array.isArray(value) ||
+        !isIntegerInRange(value.revision, 0, 2147483647) ||
+        !isIntegerInRange(value.strength, 0, 100) ||
+        !isIntegerInRange(value.opacity, 0, 100) ||
+        (value.glass !== "off" && value.glass !== "transparent" && value.glass !== "frosted") ||
+        (value.fit !== "fill" && value.fit !== "fit" && value.fit !== "stretch") ||
+        typeof value.fade !== "boolean") {
+      return offAppearance();
+    }
+
+    var expectedUrl = "/appearance/wallpaper?revision=" + value.revision;
+    return {
+      revision: value.revision,
+      glass: value.glass,
+      strength: value.strength,
+      fit: value.fit,
+      opacity: value.opacity,
+      fade: value.fade,
+      wallpaperUrl: value.wallpaperUrl === expectedUrl ? expectedUrl : null,
+    };
+  }
+
+  var latestPayload = null;
+  var latestAppearance = offAppearance();
+  var pendingResize = null;
+  var wallpaperEntry = null;
+  var wallpaperGeneration = 0;
+
+  function releaseWallpaper() {
+    wallpaperGeneration++;
+    if (wallpaperEntry) {
+      wallpaperEntry.image.onload = null;
+      wallpaperEntry.image.onerror = null;
+    }
+    wallpaperEntry = null;
+  }
+
+  /*
+   * Own at most one active Image. The decoded current revision survives empty clears and resizes;
+   * a failed revision stays as a fallback marker rather than being requested again for each frame.
+   */
+  function syncWallpaper() {
+    var appearance = latestAppearance;
+    var url = appearance.wallpaperUrl;
+    if (!url) {
+      releaseWallpaper();
+      return;
+    }
+    if (wallpaperEntry &&
+        (wallpaperEntry.revision !== appearance.revision || wallpaperEntry.url !== url)) {
+      releaseWallpaper();
+    }
+    if (latestPayload.boxes.length === 0 || wallpaperEntry) return;
+
+    var generation = ++wallpaperGeneration;
+    var entry = {
+      revision: appearance.revision,
+      url: url,
+      image: new window.Image(),
+      width: 0,
+      height: 0,
+      ready: false,
+      failed: false,
+    };
+    wallpaperEntry = entry;
+    entry.image.onload = function () {
+      if (generation !== wallpaperGeneration || wallpaperEntry !== entry) return;
+      if (!Number.isSafeInteger(entry.image.naturalWidth) ||
+          !Number.isSafeInteger(entry.image.naturalHeight) ||
+          entry.image.naturalWidth <= 0 || entry.image.naturalHeight <= 0) {
+        entry.failed = true;
+        render();
+        return;
+      }
+      entry.width = entry.image.naturalWidth;
+      entry.height = entry.image.naturalHeight;
+      entry.ready = true;
+      render();
+    };
+    entry.image.onerror = function () {
+      if (generation !== wallpaperGeneration || wallpaperEntry !== entry) return;
+      entry.failed = true;
+      render();
+    };
+    entry.image.src = url;
+  }
+
+  function readyWallpaper() {
+    return wallpaperEntry && wallpaperEntry.ready &&
+      wallpaperEntry.revision === latestAppearance.revision &&
+      wallpaperEntry.url === latestAppearance.wallpaperUrl
+      ? wallpaperEntry
+      : null;
+  }
+
+  function materialBaseFill(appearance) {
+    if (appearance.glass !== "transparent" && appearance.glass !== "frosted") {
+      return "rgba(5, 12, 14, " + NATIVE_PILL_ALPHA + ")";
+    }
+    // Native ResultPillFill truncates the 222-alpha base after applying strength.
+    var alpha = Math.floor(222 * (1 - appearance.strength * 0.005)) / 255;
+    return "rgba(5, 12, 14, " + alpha + ")";
+  }
+
+  /* One content-sized layer is translated behind each final pill, producing a continuous crop. */
+  function wallpaperLayer(content, pillRect, appearance, wallpaper) {
+    var layer = document.createElement("div");
+    layer.className = "wallpaper";
+    layer.style.left = (content.x - pillRect.x) + "px";
+    layer.style.top = (content.y - pillRect.y) + "px";
+    layer.style.width = content.w + "px";
+    layer.style.height = content.h + "px";
+    layer.style.backgroundImage = 'url("' + wallpaper.url + '")';
+    layer.style.opacity = String(appearance.opacity / 100);
+
+    var scaleX = content.w / wallpaper.width;
+    var scaleY = content.h / wallpaper.height;
+    var scale = appearance.fit === "fit" ? Math.min(scaleX, scaleY) : Math.max(scaleX, scaleY);
+    var width = appearance.fit === "stretch" ? content.w : wallpaper.width * scale;
+    var height = appearance.fit === "stretch" ? content.h : wallpaper.height * scale;
+    var x = appearance.fit === "stretch" ? 0 : (content.w - width) / 2;
+    var y = appearance.fit === "stretch" ? 0 : (content.h - height) / 2;
+    layer.style.backgroundSize = width + "px " + height + "px";
+    layer.style.backgroundPosition = x + "px " + y + "px";
+    if (appearance.fade) {
+      // Fade belongs to the shared content coordinates, never to each pill's local x-axis.
+      layer.style.maskImage = FADE_MASK;
+      layer.style.webkitMaskImage = FADE_MASK;
+      layer.style.maskSize = "100% 100%";
+      layer.style.webkitMaskSize = "100% 100%";
+    }
+    return layer;
+  }
+
+  /* Map and clamp exactly like native OverlayLayout; null means the box has no drawable area. */
+  function renderBox(box, content, viewWidth, viewHeight, cornerTicks,
+                     appearance, material, wallpaper) {
+    var right = content.x + content.w;
+    var bottom = content.y + content.h;
+    var x = clamp(content.x + box.x * content.w, content.x, right);
+    var y = clamp(content.y + box.y * content.h, content.y, bottom);
+    var width = Math.min(box.w * content.w, right - x);
+    var height = Math.min(box.h * content.h, bottom - y);
+    if (width <= 0 || height <= 0) return null;
+
     var el = document.createElement("div");
-    el.className = "box";
-    el.style.left = (box.x * 100) + "%";
-    el.style.top = (box.y * 100) + "%";
-    el.style.width = (box.w * 100) + "%";
-    el.style.height = (box.h * 100) + "%";
+    el.className = material ? "box material" : "box";
+    el.style.left = (x / viewWidth * 100) + "%";
+    el.style.top = (y / viewHeight * 100) + "%";
+    el.style.width = (width / viewWidth * 100) + "%";
+    el.style.height = (height / viewHeight * 100) + "%";
 
     var text = box.translated ? box.translated : box.text;
-    var pxWidth = box.w * viewWidth;
-    var pxHeight = box.h * viewHeight;
-    var fontPx = fitFont(text, pxWidth, pxHeight, pxHeight);
+    text = text === null || typeof text === "undefined" ? "" : String(text);
+    var innerWidth = Math.max(1, width - INSET_PX);
+    var innerHeight = Math.max(1, height - 2 * INSET_PX);
+    var hasText = !/^\s*$/.test(text);
+    // Native no-pill behavior is material-only; legacy always creates and fits its pill.
+    var canDrawPill = !material || (hasText && innerWidth >= 2 && innerHeight >= 2);
+    if (canDrawPill) {
+      var fontPx = fitFont(text, innerWidth, innerHeight, height);
+      var pill = document.createElement("div");
+      pill.className = material ? "pill material glass-" + appearance.glass : "pill";
+      pill.style.fontSize = fontPx + "px";
+      pill.style.padding = padY(fontPx) + "px " + padX(fontPx) + "px";
 
-    var pill = document.createElement("div");
-    pill.className = "pill";
-    pill.style.fontSize = fontPx + "px";
-    pill.style.padding = padY(fontPx) + "px " + padX(fontPx) + "px";
-    pill.textContent = text;
-    el.appendChild(pill);
+      if (!material) {
+        // Off without wallpaper deliberately retains the legacy DOM and CSS path.
+        pill.textContent = text;
+      } else {
+        var blockHeight = measureHeight(text, fontPx, innerWidth);
+        var pillWidth = innerWidth;
+        var pillHeight = Math.max(innerHeight, blockHeight + 2 * padY(fontPx));
+        var pillRect = {
+          x: clamp(x + INSET_PX, 0, Math.max(0, viewWidth - pillWidth)),
+          y: clamp(y + INSET_PX, 0, Math.max(0, viewHeight - pillHeight)),
+          w: pillWidth,
+          h: pillHeight,
+        };
+        var ui = Math.max(0.5, viewWidth / 1280);
+        pill.style.left = (pillRect.x - x) + "px";
+        pill.style.top = (pillRect.y - y) + "px";
+        pill.style.right = "auto";
+        pill.style.bottom = "auto";
+        pill.style.width = pillRect.w + "px";
+        pill.style.height = pillRect.h + "px";
+        pill.style.minHeight = "0px";
+        pill.style.background = materialBaseFill(appearance);
+        pill.style["--pill-radius"] = (3 * ui) + "px";
+        pill.style["--pill-border-width"] = Math.max(1, ui) + "px";
 
-    el.appendChild(tick("t1"));
-    el.appendChild(tick("t2"));
-    el.appendChild(tick("t3"));
-    el.appendChild(tick("t4"));
+        if (wallpaper) pill.appendChild(wallpaperLayer(content, pillRect, appearance, wallpaper));
+        var textEl = document.createElement("span");
+        textEl.className = "pill-text";
+        textEl.textContent = text;
+        pill.appendChild(textEl);
+      }
+      el.appendChild(pill);
+    }
+
+    if (cornerTicks !== false) {
+      el.appendChild(tick("t1"));
+      el.appendChild(tick("t2"));
+      el.appendChild(tick("t3"));
+      el.appendChild(tick("t4"));
+    }
     return el;
   }
 
-  /* Each event replaces the whole scene: clear, then render every box fresh. */
+  /* Both SSE and resize render the latest valid payload through this one path. */
+  function render() {
+    clearStage();
+    if (!latestPayload) return;
+
+    var boxes = latestPayload.boxes || [];
+    var viewWidth = window.innerWidth;
+    var viewHeight = window.innerHeight;
+    var content = contentRect(latestPayload, viewWidth, viewHeight);
+    var wallpaper = readyWallpaper();
+    // A pending URL uses material geometry before decode; failed Off restores the legacy base path.
+    // Both paths use the same final pill rectangle, so image completion never moves text/pills.
+    var wallpaperMaterial = latestAppearance.wallpaperUrl !== null &&
+      (!wallpaperEntry || !wallpaperEntry.failed);
+    var material = wallpaperMaterial ||
+      latestAppearance.glass === "transparent" || latestAppearance.glass === "frosted";
+    var fragment = document.createDocumentFragment();
+    for (var i = 0; i < boxes.length; i++) {
+      var el = renderBox(boxes[i], content, viewWidth, viewHeight, latestPayload.cornerTicks,
+        latestAppearance, material, wallpaper);
+      if (el) fragment.appendChild(el);
+    }
+    stage.appendChild(fragment);
+  }
+
+  function isValidPayload(payload) {
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload) ||
+        !Array.isArray(payload.boxes)) {
+      return false;
+    }
+
+    for (var i = 0; i < payload.boxes.length; i++) {
+      var box = payload.boxes[i];
+      if (box === null || typeof box !== "object" || Array.isArray(box) ||
+          !Number.isFinite(box.x) || !Number.isFinite(box.y) ||
+          !Number.isFinite(box.w) || !Number.isFinite(box.h)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /* Each valid event replaces the whole scene; malformed JSON or structure leaves it untouched. */
   function onMessage(event) {
     var payload;
     try {
       payload = JSON.parse(event.data);
     } catch (error) {
-      return; // malformed frame — keep showing the last rendered one
+      return;
     }
 
-    clearStage();
-    var boxes = payload.boxes || [];
-    var viewWidth = window.innerWidth;
-    var viewHeight = window.innerHeight;
-    var fragment = document.createDocumentFragment();
-    for (var i = 0; i < boxes.length; i++) {
-      fragment.appendChild(renderBox(boxes[i], viewWidth, viewHeight));
-    }
-    stage.appendChild(fragment);
+    if (!isValidPayload(payload)) return;
+    latestPayload = payload;
+    latestAppearance = normalizeAppearance(payload.appearance);
+    syncWallpaper();
+    render();
   }
+
+  window.addEventListener("resize", function () {
+    if (pendingResize !== null) return;
+    pendingResize = window.requestAnimationFrame(function () {
+      pendingResize = null;
+      render();
+    });
+  });
 
   var source = new EventSource("/events");
   source.onmessage = onMessage;

@@ -12,6 +12,22 @@ public class AnnotationSnapshotTests
     }
 
     [Fact]
+    public void AnnotSnapshot_OldPositionalCall_DefaultsCornerTicksTrue()
+    {
+        var snapshot = new AnnotSnapshot(640, 360, []);
+
+        Assert.True(snapshot.CornerTicks);
+    }
+
+    [Fact]
+    public void AnnotSnapshot_CornerTicksFalse_PreservesFlag()
+    {
+        var snapshot = new AnnotSnapshot(640, 360, [], CornerTicks: false);
+
+        Assert.False(snapshot.CornerTicks);
+    }
+
+    [Fact]
     public void PublishThenTryGet_ReturnsLatestSnapshot()
     {
         var snapshot = new AnnotationSnapshot();

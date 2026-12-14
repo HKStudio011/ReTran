@@ -28,12 +28,19 @@
   <ItemGroup>
     <ProjectReference Include="..\ReTran.Core\ReTran.Core.csproj" />
     <ProjectReference Include="..\ReTran.App\ReTran.App.csproj" />
+    <ProjectReference Include="..\ReTran.UI\ReTran.UI.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <!-- Compile UpdateStager.cs directly because the updater is an exe — same pattern as router-balancing; Program.cs deliberately NOT linked.
          Compile trực tiếp vì updater là exe — theo pattern router-balancing; KHÔNG link Program.cs. -->
     <Compile Include="..\ReTran.Updater\UpdateStager.cs" Link="Update\UpdateStager.cs" />
+    <!-- Unit coverage for the opt-in memory probe; the default App assembly excludes it. -->
+    <Compile Include="..\ReTran.App\Services\Appearance\AppearanceMemoryProbe.cs" Link="Appearance\AppearanceMemoryProbe.cs" />
+    <!-- Unit coverage for the opt-in What's New runtime fixture; the default App assembly excludes it. -->
+    <Compile Include="..\ReTran.App\Services\WhatsNewRuntimeSmoke\RuntimeSmoke*.cs"
+             Exclude="..\ReTran.App\Services\WhatsNewRuntimeSmoke\RuntimeSmokeStartup.cs"
+             Link="WhatsNewRuntimeSmoke\%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>

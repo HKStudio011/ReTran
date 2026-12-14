@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
+using ReTran_App.Core;
 using ReTran_App.Services;
 using ReTran_App.Services.Setup;
 
@@ -119,7 +120,9 @@ public class SetupCoordinatorTests : IDisposable
         string? deletionJournalPath = null,
         TimeSpan? modelPollInterval = null,
         ILogger<SetupCoordinator>? logger = null,
-        Func<SetupState>? stateFactory = null)
+        Func<SetupState>? stateFactory = null,
+        Func<string, HashSet<string>>? scanInstalledModels = null,
+        Func<CancellationToken, Task<IReadOnlyList<LlmModelInfo>>>? listLlmModels = null)
     {
         var coordinator = new SetupCoordinator(
             adapters ?? Adapters(NvidiaCurrent),
@@ -138,7 +141,9 @@ public class SetupCoordinatorTests : IDisposable
             deletionJournalPath: deletionJournalPath ?? _deletionJson,
             modelPollInterval: modelPollInterval ?? TimeSpan.FromMilliseconds(10),
             modelDownloadTimeout: modelDownloadTimeout ?? TimeSpan.FromSeconds(5),
-            logger: logger);
+            logger: logger,
+            scanInstalledModels: scanInstalledModels,
+            listLlmModels: listLlmModels);
         coordinator.Changed += () => Interlocked.Increment(ref _changedCount);
         return coordinator;
     }
@@ -3004,6 +3009,105 @@ public class SetupCoordinatorTests : IDisposable
             Exception? exception,
             Func<TState, Exception?, string> formatter) =>
             Entries.Add((logLevel, exception, formatter(state, exception)));
+    }
+
+    // ── Full UI facade: cheap preflight and fresh question snapshots (T012) ────────────────────────
+
+    [Fact]
+    public void NeedsSetup_ReloadsStateAndReprobesArtifactsWithoutStartingCoreOrUv()
+    {
+        WriteCompleteSetup(
+            llmModels: [FakeCoreBridge.LlmCatalogNames[0]],
+            activeLlm: FakeCoreBridge.LlmCatalogNames[0]);
+        int stateReads = 0;
+        int artifactProbes = 0;
+        var coordinator = NewCoordinator(
+            stateFactory: () =>
+            {
+                stateReads++;
+                return SetupState.Load(_setupJson);
+            },
+            fileExists: path =>
+            {
+                artifactProbes++;
+                return !path.EndsWith(".partial", StringComparison.Ordinal);
+            });
+        int readsAfterConstruction = stateReads;
+        int probesAfterConstruction = artifactProbes;
+
+        Assert.False(coordinator.NeedsSetup());
+        WriteSetupJson("""{"isComplete":false}""");
+        Assert.True(coordinator.NeedsSetup());
+
+        Assert.Equal(readsAfterConstruction + 2, stateReads);
+        Assert.True(artifactProbes > probesAfterConstruction,
+            "NeedsSetup must repeat the cheap selected-artifact probes instead of trusting cached installed state.");
+        Assert.Empty(_bridge.Calls);
+        Assert.Empty(_uvFake.SyncCalls);
+    }
+
+    [Fact]
+    public void OcrQuestionSnapshot_RecomputesInstalledStateAndSettingsOnEveryCall()
+    {
+        WriteSettingsJson($$"""{"provider":"google","src":"auto","dst":"vi","ocrDet":"{{FakeCoreBridge.DetModel}}","ocrRec":"{{FakeCoreBridge.RecModel}}"}""");
+        int scans = 0;
+        var coordinator = NewCoordinator(scanInstalledModels: _ =>
+        {
+            scans++;
+            return scans == 1
+                ? [FakeCoreBridge.DetModel, FakeCoreBridge.RecModel]
+                : ["PP-OCRv6_medium_det", "PP-OCRv6_medium_rec", "korean_PP-OCRv5_mobile_rec"];
+        });
+
+        SetupOcrQuestionSnapshot first = coordinator.GetOcrQuestionSnapshot();
+        WriteSettingsJson("""{"provider":"google","src":"auto","dst":"vi","ocrDet":"PP-OCRv6_medium_det","ocrRec":"korean_PP-OCRv5_mobile_rec"}""");
+        SetupOcrQuestionSnapshot second = coordinator.GetOcrQuestionSnapshot();
+
+        Assert.Equal([FakeCoreBridge.DetModel], first.DetSelection.Ticked);
+        Assert.Equal([FakeCoreBridge.DetModel], first.DetSelection.Locked);
+        Assert.Equal(FakeCoreBridge.DetModel, first.DetSelection.Active);
+        Assert.Equal(["PP-OCRv6_medium_det"], second.DetSelection.Ticked);
+        Assert.Equal(["PP-OCRv6_medium_det"], second.DetSelection.Locked);
+        Assert.Equal("PP-OCRv6_medium_det", second.DetSelection.Active);
+        Assert.Equal(["korean_PP-OCRv5_mobile_rec"], second.LanguageSelection.Ticked);
+        Assert.Equal("korean_PP-OCRv5_mobile_rec", second.LanguageSelection.Active);
+        Assert.Equal("korean_PP-OCRv5_mobile_rec",
+            second.LanguageVariants[Assert.Single(second.Languages, choice => choice.PrimaryLang == "ko").PrimaryLang]);
+        Assert.Equal([FakeCoreBridge.DetModel], first.DetSelection.Ticked); // first snapshot is immutable
+        Assert.Equal(2, scans);
+    }
+
+    [Fact]
+    public async Task LlmQuestionSnapshot_ReloadsCatalogAndSettingsOnEveryCall()
+    {
+        string firstName = FakeCoreBridge.LlmCatalogNames[0];
+        string secondName = FakeCoreBridge.LlmCatalogNames[1];
+        WriteSettingsJson($$"""{"provider":"google","src":"auto","dst":"vi","llmActiveModel":"{{firstName}}"}""");
+        int catalogReads = 0;
+        var coordinator = NewCoordinator(listLlmModels: _ =>
+        {
+            catalogReads++;
+            bool first = catalogReads == 1;
+            return Task.FromResult<IReadOnlyList<LlmModelInfo>>(
+            [
+                new(firstName, "Q4", "1.8B", 1_000_000_000, first, first, false),
+                new(secondName, "Q5", "7B", 4_000_000_000, !first, !first, false),
+            ]);
+        });
+
+        SetupLlmQuestionSnapshot first = await coordinator.GetLlmQuestionSnapshotAsync(
+            TestContext.Current.CancellationToken);
+        WriteSettingsJson($$"""{"provider":"google","src":"auto","dst":"vi","llmActiveModel":"{{secondName}}"}""");
+        SetupLlmQuestionSnapshot second = await coordinator.GetLlmQuestionSnapshotAsync(
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal([firstName], first.Selection.Ticked);
+        Assert.Equal(firstName, first.Selection.Active);
+        Assert.Equal([secondName], second.Selection.Ticked);
+        Assert.Equal([secondName], second.Selection.Locked);
+        Assert.Equal(secondName, second.Selection.Active);
+        Assert.Equal(2, catalogReads);
+        Assert.Empty(_bridge.Calls); // the injected catalog seam is the same boundary used by production DI
     }
 
     // ── fakes ─────────────────────────────────────────────────────────────────────────────────────

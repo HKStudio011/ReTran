@@ -42,6 +42,8 @@ public sealed class TranslateCycleSink : ICycleSink
 
     /// <summary>Hand-off slot for the annotation loop (preview). Khe giao cho vòng ghi chú khung (preview).</summary>
     private readonly AnnotationSnapshot _snapshot;
+    private readonly bool _cornerTicks;
+    private readonly OverlayAppearance _appearance;
 
     /// <summary>Bounds concurrent translator calls to 4 (spec §4.2). Giới số lời gọi dịch đồng thời ở 4 (spec §4.2).</summary>
     private readonly SemaphoreSlim _translateGate = new(4, 4);
@@ -79,6 +81,8 @@ public sealed class TranslateCycleSink : ICycleSink
     /// <param name="notifier">JSON-RPC sender for <c>frame.translated</c>. Bộ gửi JSON-RPC cho <c>frame.translated</c>.</param>
     /// <param name="stderr">Writer for best-effort warnings; never the hot path. Nơi ghi cảnh báo best-effort; không thuộc hot path.</param>
     /// <param name="snapshot">Slot publishing the box list for the frame annotator. Khe đăng bố danh sách box cho bộ ghi chú khung.</param>
+    /// <param name="cornerTicks">Whether this session publishes four corner ticks on the wire and annotation snapshot. Phiên này có phát cờ bốn tick góc trên wire và annotation snapshot hay không.</param>
+    /// <param name="appearance">Optional immutable effective session appearance; <see langword="null"/> emits Off defaults. Appearance effective bất biến tùy chọn của phiên; <see langword="null"/> phát default Off.</param>
     /// <exception cref="ArgumentNullException">Thrown when any reference parameter is null. Ném khi tham số tham chiếu nào đó là null.</exception>
     public TranslateCycleSink(
         string context, string src, string dst,
@@ -86,7 +90,9 @@ public sealed class TranslateCycleSink : ICycleSink
         ICacheChannel cache,
         IJsonRpcNotifier notifier,
         TextWriter stderr,
-        AnnotationSnapshot snapshot)
+        AnnotationSnapshot snapshot,
+        bool cornerTicks = true,
+        OverlayAppearance? appearance = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(src);
@@ -104,6 +110,8 @@ public sealed class TranslateCycleSink : ICycleSink
         _notifier = notifier;
         _stderr = stderr;
         _snapshot = snapshot;
+        _cornerTicks = cornerTicks;
+        _appearance = appearance ?? OverlayAppearance.Off;
     }
 
     /// <summary>
@@ -166,7 +174,7 @@ public sealed class TranslateCycleSink : ICycleSink
         // Publish for the annotation loop before emitting: the annotator draws exactly this list
         // (an empty list clears vanished text). Đăng cho vòng ghi chú trước khi emit: bộ ghi chú
         // vẽ đúng danh sách này (list rỗng = text đã biến mất).
-        _snapshot.Publish(frameWidth, frameHeight, annotBoxes);
+        _snapshot.Publish(frameWidth, frameHeight, annotBoxes, _cornerTicks, _appearance);
 
         // (2) Emit before scheduling: the first emit must show pre-background state.
         // (2) Emit trước khi xếp hàng: lần emit đầu phải cho thấy trạng thái trước khi chạy nền.
@@ -175,6 +183,8 @@ public sealed class TranslateCycleSink : ICycleSink
             ["seq"] = seq,
             ["w"] = frameWidth,
             ["h"] = frameHeight,
+            ["cornerTicks"] = _cornerTicks,
+            ["appearance"] = _appearance.ToWire(),
             ["boxes"] = boxes,
         }, ct);
 

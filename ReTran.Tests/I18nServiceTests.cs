@@ -77,6 +77,32 @@ public class I18nServiceTests
     }
 
     [Fact]
+    public void OverlayCornerTicksSetting_HasBilingualNextSessionCopy()
+    {
+        var svc = Create();
+        string[] keys =
+        [
+            "deck.settings.section.overlay",
+            "deck.settings.overlay.cornerTicks",
+            "deck.settings.overlay.cornerTicksHint",
+        ];
+
+        svc.Set("vi");
+        foreach (string key in keys) Assert.NotEqual(key, svc[key]);
+        Assert.Contains("xem trước", svc["deck.settings.overlay.cornerTicksHint"]);
+        Assert.Contains("trong game", svc["deck.settings.overlay.cornerTicksHint"]);
+        Assert.Contains("OBS", svc["deck.settings.overlay.cornerTicksHint"]);
+        Assert.Contains("phiên capture tiếp theo", svc["deck.settings.overlay.cornerTicksHint"]);
+
+        svc.Set("en");
+        foreach (string key in keys) Assert.NotEqual(key, svc[key]);
+        Assert.Contains("preview", svc["deck.settings.overlay.cornerTicksHint"]);
+        Assert.Contains("in-game overlay", svc["deck.settings.overlay.cornerTicksHint"]);
+        Assert.Contains("OBS", svc["deck.settings.overlay.cornerTicksHint"]);
+        Assert.Contains("next capture session", svc["deck.settings.overlay.cornerTicksHint"]);
+    }
+
+    [Fact]
     public void LanguageNames_HaveNativeTamilTelugu()
     {
         Assert.Equal("தமிழ்", I18nStrings.LanguageName("ta"));

@@ -1,0 +1,127 @@
+@using ReTran_App.Services
+@inject I18nService L
+@inject JsInteropService Js
+@implements IAsyncDisposable
+
+@if (Visible && Content is { } content)
+{
+    <div class="rt-whats-new-backdrop" @onclick="DismissAsync">
+        <section class="rt-whats-new" role="dialog" aria-modal="true"
+                 aria-labelledby="whats-new-title" aria-describedby="whats-new-subtitle"
+                 tabindex="-1" @ref="_dialogRef" @onkeydown="OnDialogKeyDown"
+                 @onclick:stopPropagation="true">
+            <p class="rt-whats-new-version rt-mono">@content.Version</p>
+            <h2 id="whats-new-title">@(L.Fmt("whatsNew.title", content.Version))</h2>
+            <h3 id="whats-new-subtitle" class="rt-whats-new-subtitle">@(L[content.TitleKey])</h3>
+            <img class="rt-whats-new-hero" src="@content.HeroAssetPath" alt="@(L["whatsNew.heroAlt"])" />
+            <ul class="rt-whats-new-features">
+                @foreach (WhatsNewFeature feature in content.Features)
+                {
+                    <li class="rt-whats-new-feature" @key="feature.TitleKey">
+                        <h4>@(L[feature.TitleKey])</h4>
+                        <p>@(L[feature.BodyKey])</p>
+                    </li>
+                }
+            </ul>
+            <div class="rt-whats-new-actions">
+                <button type="button" class="rt-btn" data-whats-new-action="later"
+                        @onclick="DismissAsync">
+                    @(L["whatsNew.later"])
+                </button>
+                <button type="button" class="rt-btn rt-btn-primary" data-whats-new-action="explore"
+                        @onclick="ExploreAsync">
+                    @(L["whatsNew.exploreAppearance"])
+                </button>
+            </div>
+        </section>
+    </div>
+}
+
+@code {
+    private const string FocusOwnerId = "whats-new-modal";
+    private ElementReference _dialogRef;
+    private bool _trapActive;
+    private bool _trapPending;
+    private int _trapRevision;
+    private string? _activeFocusOwner;
+    private bool _disposed;
+
+    /// <summary>Gets or sets whether local content should be visible. Lấy hoặc đặt trạng thái hiển thị nội dung cục bộ.</summary>
+    [Parameter] public bool Open { get; set; }
+
+    /// <summary>Gets or sets the exact-version local content, or null to render no dialog. Lấy hoặc đặt nội dung cục bộ đúng version, hoặc null để không render dialog.</summary>
+    [Parameter] public WhatsNewContent? Content { get; set; }
+
+    /// <summary>Gets or sets the explicit dismiss callback. Lấy hoặc đặt callback đóng tường minh.</summary>
+    [Parameter] public EventCallback Dismissed { get; set; }
+
+    /// <summary>Gets or sets the Appearance exploration callback. Lấy hoặc đặt callback khám phá Appearance.</summary>
+    [Parameter] public EventCallback AppearanceRequested { get; set; }
+
+    private bool Visible => Open && Content is { Features.Count: >= 1 and <= 3 };
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_disposed) return;
+        if (Visible && !_trapActive && !_trapPending) await InitializeFocusTrapAsync();
+        else if (!Visible && (_trapActive || _trapPending)) await ReleaseFocusTrapAsync();
+        await base.OnAfterRenderAsync(firstRender);
+    }
+
+    private async Task InitializeFocusTrapAsync()
+    {
+        _trapPending = true;
+        int revision = ++_trapRevision;
+        string ownerId = $"{FocusOwnerId}-{revision}";
+        try
+        {
+            await Js.TrapFocusAsync(_dialogRef, ownerId);
+            if (revision != _trapRevision || !Visible || _disposed)
+            {
+                try { await Js.ReleaseFocusAsync(ownerId); }
+                catch (Exception) { /* The module may already be unavailable during teardown. */ }
+                return;
+            }
+            _activeFocusOwner = ownerId;
+            _trapActive = true;
+        }
+        catch (Exception)
+        {
+            // JS focus is best-effort while the WebView bridge is starting.
+        }
+        finally
+        {
+            if (revision == _trapRevision) _trapPending = false;
+        }
+    }
+
+    private async Task ReleaseFocusTrapAsync()
+    {
+        ++_trapRevision;
+        _trapPending = false;
+        if (!_trapActive) return;
+        _trapActive = false;
+        string? ownerId = _activeFocusOwner;
+        _activeFocusOwner = null;
+        if (ownerId is null) return;
+        try { await Js.ReleaseFocusAsync(ownerId); }
+        catch (Exception) { /* The module may already be unavailable during teardown. */ }
+    }
+
+    private async Task DismissAsync() => await Dismissed.InvokeAsync();
+
+    private async Task ExploreAsync() => await AppearanceRequested.InvokeAsync();
+
+    private async Task OnDialogKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape") await DismissAsync();
+    }
+
+    /// <summary>Releases the owned focus trap so the shared helper can restore a connected trigger. Giải phóng focus trap đang sở hữu để helper dùng chung khôi phục trigger còn kết nối.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        await ReleaseFocusTrapAsync();
+    }
+}

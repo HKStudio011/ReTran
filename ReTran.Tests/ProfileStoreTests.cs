@@ -226,6 +226,46 @@ public class ProfileStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task UiContract_CompleteWorkflow_UsesPortableDtos()
+    {
+        DbContextOptions<RetranDbContext> options = NewOptions();
+        await using var db = new RetranDbContext(options);
+        var cache = new TranslationCache(db);
+        await cache.PutAsync("a.exe", "en", "vi",
+            new[] { ("hello", "xin chào"), ("world", "thế giới") }, CancellationToken.None);
+        await cache.PutAsync("b.exe", "en", "vi",
+            new[] { ("other", "khác") }, CancellationToken.None);
+        IProfileStore store = new ProfileStore(db);
+
+        IReadOnlyList<ProfileContextInfo> contexts = await store.GetContextsAsync(CancellationToken.None);
+        Assert.Equal(new[] { "a.exe", "b.exe" }, contexts.Select(context => context.Context));
+        Assert.Equal(new[] { 2, 1 }, contexts.Select(context => context.Count));
+
+        ProfileEntryInfo hit = Assert.Single(
+            await store.GetEntriesAsync("a.exe", "hello", 200, CancellationToken.None));
+        Assert.Equal("xin chào", hit.Translated);
+        Assert.True(await store.UpdateEntryAsync(
+            hit.Context, hit.Text, hit.Src, hit.Dst, "đã sửa", CancellationToken.None));
+
+        using var export = new MemoryStream();
+        await store.ExportAsync(export, "a.exe", CancellationToken.None);
+        export.Position = 0;
+        ProfileImportResult imported = await store.ImportAsync(export, CancellationToken.None);
+        Assert.Equal(new ProfileImportResult(0, 2, 0), imported);
+
+        Assert.True(await store.DeleteEntryAsync(
+            "a.exe", "world", "en", "vi", CancellationToken.None));
+        Assert.Equal(1, await store.DeleteContextAsync("b.exe", CancellationToken.None));
+
+        ProfileEntryInfo remaining = Assert.Single(
+            await store.GetEntriesAsync("a.exe", null, 200, CancellationToken.None));
+        Assert.Equal("hello", remaining.Text);
+        Assert.Equal("đã sửa", remaining.Translated);
+        Assert.Equal("a.exe", Assert.Single(
+            await store.GetContextsAsync(CancellationToken.None)).Context);
+    }
+
+    [Fact]
     public async Task Update_WhileWriterActive_NoThrow()
     {
         DbContextOptions<RetranDbContext> options = NewOptions();

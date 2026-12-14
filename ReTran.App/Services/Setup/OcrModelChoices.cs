@@ -1,24 +1,6 @@
 namespace ReTran_App.Services.Setup;
 
 /// <summary>
-/// One language row of step 3: the primary language and the legacy rec variants serving it.
-/// Một dòng ngôn ngữ của bước 3: ngôn ngữ chính và các bản rec legacy phục vụ nó.
-/// </summary>
-/// <param name="PrimaryLang">First non-<c>en</c> language of the entry, e.g. <c>ko</c>. Ngôn ngữ đầu khác <c>en</c> của entry.</param>
-/// <param name="Variants">Legacy rec model names kept after redundant-coverage filtering. Tên rec legacy còn lại sau lọc phủ-trùng.</param>
-public sealed record LanguageChoice(string PrimaryLang, IReadOnlyList<string> Variants);
-
-/// <summary>
-/// Preselection of one flat checkbox list: ticked names, the subset locked (installed), and the
-/// active pick.
-/// Kết quả tick-sẵn của một danh sách phẳng: tên đã tick, tập con bị khoá (đã cài), và lựa chọn chạy chính.
-/// </summary>
-/// <param name="Ticked">Names to render ticked, in candidate order. Tên cần tick sẵn, theo thứ tự danh sách.</param>
-/// <param name="Locked">Subset of <paramref name="Ticked"/> whose checkbox must be disabled. Tập con của <paramref name="Ticked"/> bị khoá checkbox.</param>
-/// <param name="Active">The active pick (always one of <paramref name="Ticked"/> when non-empty). Lựa chọn chạy chính (luôn nằm trong <paramref name="Ticked"/> khi danh sách có phần tử).</param>
-public sealed record ModelPreselect(IReadOnlyList<string> Ticked, IReadOnlyList<string> Locked, string Active);
-
-/// <summary>
 /// Pure rules behind the wizard's model screens (spec 17-11): derive the det/rec, legacy-language
 /// and LLM lists from the OCR catalog mirror, v6 coverage, preselection from the installed models,
 /// the needed-download set, and the pair to apply. A display mirror only — mirrors
@@ -136,13 +118,7 @@ public static class OcrModelChoices
     /// Token cỡ của tên model (<c>PP-OCRv6_medium_det</c> → <c>medium</c>); tên không nhận dạng được
     /// trả về nguyên trạng để UI hiển thị thẳng.
     /// </summary>
-    public static string SizeToken(string modelName)
-    {
-        const string prefix = "PP-OCRv6_";
-        if (!modelName.StartsWith(prefix, StringComparison.Ordinal)) return modelName;
-        int end = modelName.LastIndexOf('_');
-        return end > prefix.Length ? modelName[prefix.Length..end] : modelName;
-    }
+    public static string SizeToken(string modelName) => SetupModelPreselection.SizeToken(modelName);
 
     /// <summary>
     /// Distinct size tokens across the v6 entries, in catalog order — a new tier (e.g. <c>big</c>) in
@@ -212,7 +188,7 @@ public static class OcrModelChoices
     /// choice không có bản nào (phòng thủ — dòng suy từ catalog luôn có ít nhất một).
     /// </summary>
     public static string DefaultVariant(LanguageChoice choice, IReadOnlyCollection<string> installed) =>
-        choice.Variants.FirstOrDefault(installed.Contains) ?? choice.Variants.FirstOrDefault() ?? string.Empty;
+        SetupModelPreselection.DefaultVariant(choice, installed);
 
     /// <summary>
     /// Preselection for one OCR block (det or rec): installed candidates are ticked and locked, a
@@ -223,22 +199,8 @@ public static class OcrModelChoices
     /// rồi <c>small</c>, rồi dòng tick đầu.
     /// </summary>
     public static ModelPreselect PreselectModels(
-        IReadOnlyCollection<string> installed, string? current, IReadOnlyList<string> candidates)
-    {
-        if (candidates.Count == 0) return new ModelPreselect([], [], string.Empty);
-
-        var ticked = candidates.Where(installed.Contains).ToList();
-        var locked = new List<string>(ticked);
-        if (ticked.Count == 0)
-        {
-            ticked.Add(candidates.FirstOrDefault(c => SizeToken(c) == "small") ?? candidates[0]);
-            locked.Clear();
-        }
-
-        string active = current is not null && ticked.Contains(current, StringComparer.Ordinal) ? current
-            : ticked.FirstOrDefault(c => SizeToken(c) == "small") ?? ticked[0];
-        return new ModelPreselect(ticked, locked, active);
-    }
+        IReadOnlyCollection<string> installed, string? current, IReadOnlyList<string> candidates) =>
+        SetupModelPreselection.PreselectModels(installed, current, candidates);
 
     /// <summary>
     /// Preselection for the step-4 LLM list: installed candidates are ticked and locked; nothing is
@@ -250,20 +212,9 @@ public static class OcrModelChoices
     public static (IReadOnlyList<string> Ticked, IReadOnlyList<string> Locked, string? Active) PreselectLlmModels(
         IReadOnlyCollection<string> installed, string? current, IReadOnlyList<string> candidates)
     {
-        var ticked = candidates.Where(installed.Contains).ToList();
-        var locked = new List<string>(ticked);
-
-        // Spec §6: "có tick ⇒ chấm luôn tồn tại (tự gán dòng tick đầu khi chưa có)" — an installed
-        // model with a missing/other active still shows the dot on the first (locked) ticked row;
-        // returning null here made Applying skip the LlmActiveModel write and llm.models.set
-        // (BA review 2026-11-17).
-        // Spec §6: "có tick ⇒ chấm luôn tồn tại (tự gán dòng tick đầu khi chưa có)" — model đã cài
-        // với LlmActiveModel trống/khác vẫn hiện chấm trên dòng tick (khoá) đầu; trả null khiến
-        // Applying bỏ qua ghi LlmActiveModel và llm.models.set (review BA 2026-11-17).
-        string? active = current is not null && ticked.Contains(current, StringComparer.Ordinal)
-            ? current
-            : ticked.Count > 0 ? ticked[0] : null;
-        return (ticked, locked, active);
+        SetupOptionalModelPreselection result =
+            SetupModelPreselection.PreselectLlmModels(installed, current, candidates);
+        return (result.Ticked, result.Locked, result.Active);
     }
 
     /// <summary>
@@ -277,17 +228,9 @@ public static class OcrModelChoices
     public static (IReadOnlyList<string> Ticked, IReadOnlyList<string> Locked, string? Active) PreselectLanguages(
         IReadOnlyCollection<string> installed, string? currentRec, IReadOnlyList<OcrModelInfo>? catalog = null)
     {
-        var ticked = new List<string>();
-        foreach (LanguageChoice choice in LanguageChoices(catalog))
-        {
-            string variant = DefaultVariant(choice, installed);
-            if (installed.Contains(variant)) ticked.Add(variant);
-        }
-
-        string? active = currentRec is not null && ticked.Contains(currentRec, StringComparer.Ordinal)
-            ? currentRec
-            : null;
-        return (ticked, [.. ticked], active);
+        SetupOptionalModelPreselection result = SetupModelPreselection.PreselectLanguages(
+            LanguageChoices(catalog), installed, currentRec);
+        return (result.Ticked, result.Locked, result.Active);
     }
 
     /// <summary>
