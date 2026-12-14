@@ -31,7 +31,14 @@ function removeSession(ownerId: string, restore: boolean): void {
   }
 }
 
-/** Traps Tab navigation inside a modal and records its connected trigger. Giữ Tab trong modal và ghi nhận trigger còn kết nối. */
+/**
+ * Traps Tab navigation inside a modal and records its connected trigger.
+ * Reinitializing the same owner preserves the original trigger; releasing it removes only that owner's listener.
+ * Giữ Tab trong modal và ghi nhận trigger còn kết nối; khởi tạo lại cùng owner giữ trigger ban đầu.
+ *
+ * @param container Modal element that owns the keydown listener and initial focus.
+ * @param ownerId Unique modal-owner identity used to release exactly this focus session.
+ */
 export function trapFocus(container: HTMLElement, ownerId: string): void {
   const previousTrigger = sessions.get(ownerId)?.trigger;
   const hadSession = sessions.has(ownerId);
@@ -70,7 +77,13 @@ export function trapFocus(container: HTMLElement, ownerId: string): void {
   initial.focus({ preventScroll: true });
 }
 
-/** Releases an owned trap and restores its trigger only while connected. Giải phóng trap theo owner và chỉ khôi phục trigger còn kết nối. */
+/**
+ * Releases an owned trap and restores its connected trigger only when no other trap remains active.
+ * Unknown or already released owners are no-ops.
+ * Giải phóng trap theo owner và chỉ khôi phục trigger còn kết nối khi không còn trap nào khác.
+ *
+ * @param ownerId Unique modal-owner identity passed to trapFocus.
+ */
 export function releaseFocus(ownerId: string): void {
   removeSession(ownerId, true);
 }

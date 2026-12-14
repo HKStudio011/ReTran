@@ -187,9 +187,9 @@ public class UiSettingsContractTests
         int updateIndex = RequireSingleMarkup(html, updateMarkup, "UpdateModal");
         int setupIndex = RequireSingleMarkup(html, setupMarkup, "SetupModal");
         int llmIndex = RequireSingleMarkup(html, llmMarkup, "LlmStartupModal");
-        int settingsIndex = RequireSingleMarkup(html, settingsMarkup, "SettingsModal");
-        Assert.True(updateIndex < setupIndex && setupIndex < llmIndex && llmIndex < settingsIndex,
-            "MainLayout must preserve the real Update/Setup/LLM/Settings composition order.");
+        Assert.DoesNotContain(html, settingsMarkup, StringComparison.Ordinal);
+        Assert.True(updateIndex < setupIndex && setupIndex < llmIndex,
+            "MainLayout must preserve the real Update/Setup/LLM composition order.");
 
         Match updateClass = Regex.Match(updateMarkup, @"(?<![\w-])z-(?<value>\d+)(?![\w-])");
         Match setupStyle = Regex.Match(setupMarkup, @"z-index:\s*(?<value>\d+)");
@@ -209,6 +209,89 @@ public class UiSettingsContractTests
         Assert.True(settingsZ < updateZ && updateZ < setupZ && setupZ < llmZ,
             $"Unexpected production priority: Settings={settingsZ}, Update={updateZ}, Setup={setupZ}, LLM={llmZ}.");
         Assert.Matches(@"@media\s*\(prefers-reduced-motion:\s*reduce\)", css);
+    }
+
+    [Theory]
+    [InlineData("update")]
+    [InlineData("setup")]
+    [InlineData("llm")]
+    public async Task SettingsShell_HigherPriorityGate_FlushesAndClosesSettings(string gate)
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.Navigation.SetCurrentLocation("http://localhost/?settings=appearance");
+        MainLayout layout = await fx.RenderLayoutAsync();
+        RequireSettings(layout, open: true);
+        SettingsPanel panel = SettingsModalContract.GetPrivateField<SettingsPanel>(layout, "_settingsPanel");
+        AppSettings pending = fx.Settings.Load() with { AppearanceGlassStrength = 47 };
+        await fx.InvokePanelAsync(panel, "PreviewAppearanceAsync", pending);
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+        {
+            switch (gate)
+            {
+                case "update":
+                    fx.Updates.UpdateInProgress = true;
+                    fx.Updates.RaiseChanged();
+                    break;
+                case "setup":
+                    fx.Setup.Step = SetupStep.Checking;
+                    fx.Setup.RaiseChanged();
+                    break;
+                default:
+                    fx.Pipeline.LlmStartup = new LlmStartupInfo(
+                        0, "priority-fixture.gguf", "loading", null, null, null, false, null)
+                    {
+                        Generation = 101,
+                    };
+                    fx.Pipeline.RaiseLlmStartupChanged();
+                    break;
+            }
+        });
+
+        await fx.WaitUntilAsync(() => !SettingsModalContract.GetPrivateField<bool>(layout, "_settingsOpen"));
+        RequireSettings(layout, open: false);
+        Assert.Equal(47, fx.Settings.Load().AppearanceGlassStrength);
+    }
+
+    [Fact]
+    public async Task WhatsNewAuto_SettingsClosedByLlmGate_ReturnsAfterLlmClears()
+    {
+        await using var fx = new SettingsTestHarness();
+        MainLayout layout = await fx.RenderLayoutAsync();
+        RequireWhatsNew(layout, open: true);
+        await OpenSettingsSectionAsync(fx, layout, SettingsSection.System);
+        RequireWhatsNew(layout, open: false);
+        fx.Pipeline.LlmStartup = new LlmStartupInfo(
+            0, "priority-fixture.gguf", "loading", null, null, null, false, null)
+        {
+            Generation = 101,
+        };
+        await fx.Renderer.Dispatcher.InvokeAsync(() => fx.Pipeline.RaiseLlmStartupChanged());
+        await fx.WaitUntilAsync(() => !SettingsModalContract.GetPrivateField<bool>(layout, "_settingsOpen"));
+        RequireWhatsNew(layout, open: false);
+
+        fx.Pipeline.LlmStartup = null;
+        await fx.Renderer.Dispatcher.InvokeAsync(() => fx.Pipeline.RaiseLlmStartupChanged());
+
+        await WaitForWhatsNewAsync(fx, layout, open: true);
+        Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
+    }
+
+    [Fact]
+    public async Task SettingsShell_SetupGateReleaseWithoutLocationEvent_ReevaluatesOnOpenRequest()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.Setup.Step = SetupStep.Checking;
+        MainLayout layout = await fx.RenderLayoutAsync();
+        RequireSettings(layout, open: false);
+        fx.Setup.Step = SetupStep.Done;
+        fx.Setup.SkippedForSession = true;
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokePrivate(layout, "OpenSettings", SettingsSection.System));
+
+        SettingsComponentFrame settings = RequireSettings(layout, open: true);
+        Assert.Equal(SettingsSection.System, settings.Attributes.GetValueOrDefault("ActiveSection"));
     }
 
     [Fact]
@@ -562,7 +645,7 @@ public class UiSettingsContractTests
     [InlineData("setup")]
     [InlineData("update")]
     [InlineData("llm")]
-    public async Task WhatsNewManual_SetupUpdateAndLlmGates_PreventInteractiveStacking(string gate)
+    public async Task SettingsShell_SetupUpdateAndLlmGates_RejectNewSettingsRequest(string gate)
     {
         await using var fx = new SettingsTestHarness();
         if (gate == "setup") fx.Setup.Step = SetupStep.Checking;
@@ -571,13 +654,12 @@ public class UiSettingsContractTests
             fx.Pipeline.LlmStartup = new LlmStartupInfo(
                 0, "manual-gate.gguf", "loading", null, null, null, false, null);
         MainLayout layout = await fx.RenderLayoutAsync();
-        await OpenSettingsSectionAsync(fx, layout, SettingsSection.System);
 
-        await ClickManualWhatsNewAsync(fx);
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokePrivate(layout, "OpenSettings", SettingsSection.System));
 
+        RequireSettings(layout, open: false);
         RequireWhatsNew(layout, open: false);
-        SettingsComponentFrame settings = RequireSettings(layout, open: true);
-        Assert.Equal(SettingsSection.System, settings.Attributes.GetValueOrDefault("ActiveSection"));
         Assert.Equal(0, fx.WhatsNew.MarkSeenCalls);
     }
 

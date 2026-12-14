@@ -105,6 +105,7 @@
 </div>
 
 <SettingsModal Open="_settingsOpen"
+               Suspended="HigherPriorityModalOpen"
                ReturnFocus="_settingsReturnFocus"
                ActiveSection="_settingsSection"
                ActiveSectionChanged="OnSettingsSectionChanged"
@@ -156,6 +157,16 @@
     private bool _whatsNewManual;
     private WhatsNewContent? _whatsNewContent;
     private int _whatsNewRequestRevision;
+    private int _settingsCloseRevision;
+    private bool _higherPriorityModalOpen;
+    private bool _modalGateInitialized;
+
+    private bool HigherPriorityModalOpen => _higherPriorityModalOpen;
+
+    private bool ReadHigherPriorityModalOpen() =>
+        (UpdateUi is not null && (UpdateUi.UpdateInProgress || UpdateUi.IsFinalizing))
+        || (Setup is not null && !((Setup.IsComplete || Setup.SkippedForSession) && !Setup.IsRunning))
+        || (Pipeline is not null && Pipeline.LlmStartup is not null);
 
     private string StatusDotClass => _errorReason is not null && !_running ? "error" : _running ? "" : "idle";
 
@@ -180,6 +191,8 @@
         Js.OnWebViewReady += OnWhatsNewGateChanged;
         L.Changed += OnStateChanged;
         Navigation.LocationChanged += OnLocationChanged;
+        _higherPriorityModalOpen = ReadHigherPriorityModalOpen();
+        _modalGateInitialized = true;
         OpenSettingsFromLocation();
         EvaluateWhatsNewVisibility();
         base.OnInitialized();
@@ -281,6 +294,9 @@
 
     private void OpenSettings(ReTran_App.Core.SettingsSection section)
     {
+        if (_modalGateInitialized) _higherPriorityModalOpen = ReadHigherPriorityModalOpen();
+        if (HigherPriorityModalOpen) return;
+        ++_settingsCloseRevision;
         ++_whatsNewRequestRevision;
         CloseWhatsNewWithoutSeen();
         _profilesOpen = false;
@@ -299,15 +315,18 @@
 
     private async Task CloseSettingsAsync()
     {
+        int closeRevision = ++_settingsCloseRevision;
         ++_whatsNewRequestRevision;
         if (_settingsPanel is not null)
             await _settingsPanel.FlushAppearanceBeforeCloseAsync();
+        if (closeRevision != _settingsCloseRevision || !_settingsOpen) return;
         CloseSettings();
         EvaluateWhatsNewVisibility();
     }
 
     private void CloseSettings()
     {
+        ++_settingsCloseRevision;
         ++_whatsNewRequestRevision;
         _settingsOpen = false;
         if (Navigation is null || ReadSettingsQuery() is null) return;
@@ -321,6 +340,7 @@
         if (ReadSettingsQuery() is not { } value)
         {
             // External navigation/Back owns the URL; close locally without navigating back.
+            ++_settingsCloseRevision;
             _settingsOpen = false;
             EvaluateWhatsNewVisibility();
             return;
@@ -511,8 +531,14 @@
 
     private void OnStateChanged() => _ = InvokeAsync(StateHasChanged);
 
-    private void OnWhatsNewGateChanged() => _ = InvokeAsync(() =>
+    private void OnWhatsNewGateChanged() => _ = InvokeAsync(async () =>
     {
+        _higherPriorityModalOpen = ReadHigherPriorityModalOpen();
+        if (_settingsOpen && HigherPriorityModalOpen)
+        {
+            StateHasChanged();
+            await CloseSettingsAsync();
+        }
         EvaluateWhatsNewVisibility();
         StateHasChanged();
     });
@@ -568,6 +594,7 @@
 
     public void Dispose()
     {
+        ++_settingsCloseRevision;
         ++_whatsNewRequestRevision;
         Toast.ToastAdded -= OnToastAdded;
         UpdateUi.UpdateFound -= OnUpdateFound;

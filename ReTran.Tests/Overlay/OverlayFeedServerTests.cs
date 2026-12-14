@@ -743,6 +743,40 @@ public sealed class OverlayFeedServerTests
     }
 
     [Fact]
+    public async Task Wallpaper_ActiveRequestBound_RejectsExcessWithoutStoreReadAndReleasesForLateLoad()
+    {
+        await using var fx = new WallpaperFeedFixture(FreePort());
+        WallpaperAssetInfo asset = await fx.ImportNoisePngAsync(1800);
+        SessionWallpaperCopy active = await fx.PrepareAsync(asset, 41, complete: true);
+        fx.Publish(41);
+        await fx.Server.StartAsync(CancellationToken.None);
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+
+        using (var initial = await http.GetAsync(WallpaperUrl(fx.Server.Port, 41)))
+        {
+            Assert.Equal(HttpStatusCode.OK, initial.StatusCode);
+            await initial.Content.CopyToAsync(Stream.Null);
+        }
+
+        using var stalledOne = await OpenStalledWallpaperAsync(fx.Server.Port, 41);
+        using var stalledTwo = await OpenStalledWallpaperAsync(fx.Server.Port, 41);
+        int opensBeforeExcess = SessionOpenCount(fx.Store, 41);
+        using (var excess = await http.GetAsync(
+            WallpaperUrl(fx.Server.Port, 41), HttpCompletionOption.ResponseHeadersRead))
+        {
+            Assert.Equal(HttpStatusCode.TooManyRequests, excess.StatusCode);
+            Assert.Equal(opensBeforeExcess, SessionOpenCount(fx.Store, 41));
+        }
+
+        stalledOne.Dispose();
+        stalledTwo.Dispose();
+        await WaitForWallpaperSlotsAsync(fx.Server, TimeSpan.FromSeconds(3));
+        using var late = await http.GetAsync(WallpaperUrl(fx.Server.Port, 41));
+        Assert.Equal(HttpStatusCode.OK, late.StatusCode);
+        await late.Content.CopyToAsync(Stream.Null);
+    }
+
+    [Fact]
     public async Task SettingsChangeAfterPayload_KeepsSessionFrameNativeAndObsOutput()
     {
         await using var harness = new PipelineFeedHarness();
@@ -1450,6 +1484,43 @@ public sealed class OverlayFeedServerTests
             }
             await Task.Delay(50);
         }
+    }
+
+    private static async Task<TcpClient> OpenStalledWallpaperAsync(int port, int revision)
+    {
+        var client = new TcpClient { ReceiveBufferSize = 8190 };
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        NetworkStream stream = client.GetStream();
+        byte[] request = Encoding.ASCII.GetBytes(
+            $"GET /appearance/wallpaper?revision={revision} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        await stream.WriteAsync(request);
+        string headers = await ReadHttpHeadersAsync(stream);
+        Assert.StartsWith("HTTP/1.1 200", headers, StringComparison.Ordinal);
+        return client;
+    }
+
+    private static int SessionOpenCount(AppWallpaperStore store, int revision)
+    {
+        var entries = (System.Collections.IDictionary)(typeof(AppWallpaperStore)
+            .GetField("_sessionEntries", System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(store) ?? throw new InvalidOperationException("Missing session entries."));
+        object entry = entries[revision] ?? throw new InvalidOperationException("Missing session entry.");
+        return (int)(entry.GetType().GetField("OpenCount", System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic)?.GetValue(entry) ?? 0);
+    }
+
+    private static async Task WaitForWallpaperSlotsAsync(OverlayFeedServer server, TimeSpan timeout)
+    {
+        var field = typeof(OverlayFeedServer).GetField("_activeWallpaperRequests",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < timeout)
+        {
+            if (field is not null && (int)field.GetValue(server)! == 0) return;
+            await Task.Delay(20);
+        }
+        throw new TimeoutException("The wallpaper response slots were not released.");
     }
 
     private static async Task<string> ReadHttpHeadersAsync(NetworkStream stream)

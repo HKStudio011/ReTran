@@ -129,6 +129,63 @@ public class SettingsModalStateTests
     }
 
     [Fact]
+    public async Task SettingsModal_Suspend_ReleasesTrapWithoutRestoringBackgroundFocus()
+    {
+        Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
+        PropertyInfo? suspended = modalType.GetProperty("Suspended");
+        Assert.NotNull(suspended);
+        IComponent modal = SettingsModalContract.CreateComponent(modalType);
+        var module = new DeferredFocusModule();
+        var runtime = new RecordingFocusRuntime(module);
+        await using var service = new JsInteropService();
+        service.Initialize(runtime);
+        service.NotifyWebViewReady();
+        SettingsModalContract.SetInjected(modal, service);
+        var returnFocus = new ElementReference(
+            "settings-return-trigger", new WebElementReferenceContext(runtime));
+        modalType.GetProperty("ReturnFocus")!.SetValue(modal, returnFocus);
+        modalType.GetProperty("Open")!.SetValue(modal, true);
+
+        Task opening = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", true);
+        module.CompleteTrap();
+        await opening;
+        suspended!.SetValue(modal, true);
+        await SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", false);
+
+        Assert.Equal(1, module.ReleaseCalls);
+        Assert.False(SettingsModalContract.GetPrivateField<bool>(modal, "_trapActive"));
+        Assert.DoesNotContain(runtime.Calls, call =>
+            call.Identifier.Contains("focus", StringComparison.OrdinalIgnoreCase) &&
+            call.Arguments.Any(argument => Equals(argument, "settings-return-trigger") ||
+                argument is ElementReference element && element.Id == "settings-return-trigger"));
+        SettingsElementFrame dialog = SettingsModalContract.FindElement(
+            SettingsModalContract.RenderFrames(modal),
+            attributes => Equals(attributes.GetValueOrDefault("role"), "dialog"));
+        Assert.Equal("true", dialog.Attributes.GetValueOrDefault("inert")?.ToString());
+    }
+
+    [Fact]
+    public async Task SettingsModal_SuspendBeforeTrapCompletion_ReleasesWithoutLateActivation()
+    {
+        Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");
+        PropertyInfo? suspended = modalType.GetProperty("Suspended");
+        Assert.NotNull(suspended);
+        IComponent modal = SettingsModalContract.CreateComponent(modalType);
+        var module = new DeferredFocusModule();
+        await using JsInteropService js = CreateDeferredFocusService(modal, module);
+        modalType.GetProperty("Open")!.SetValue(modal, true);
+
+        Task opening = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", true);
+        suspended!.SetValue(modal, true);
+        Task suspending = SettingsModalContract.InvokeMethodAsync(modal, "OnAfterRenderAsync", false);
+        module.CompleteTrap();
+        await Task.WhenAll(opening, suspending);
+
+        Assert.Equal(1, module.ReleaseCalls);
+        Assert.False(SettingsModalContract.GetPrivateField<bool>(modal, "_trapActive"));
+    }
+
+    [Fact]
     public async Task SettingsModal_DisposeBeforeTrapCompletion_ReleasesWithoutLateActivation()
     {
         Type modalType = SettingsModalContract.RequireUiType("ReTran_App.Components.Shared.SettingsModal");

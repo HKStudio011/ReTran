@@ -124,6 +124,10 @@ test('Appearance result preview applies spatial Fill/Fit/Stretch, opacity, blur 
     await runBrowserContract('preview');
 });
 
+test('Appearance material covers shell, panels, Settings and Profiles with opaque wells in Chromium', async () => {
+    await runBrowserContract('material-surfaces');
+});
+
 test('Appearance disposal is terminal for stale owned apply, stream and clear in Chromium', async () => {
     await runBrowserContract('disposal-terminal');
 });

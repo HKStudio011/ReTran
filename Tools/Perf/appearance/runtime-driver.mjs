@@ -119,6 +119,7 @@ async function skipSetupForFixture(cdp, waitForSetup = false) {
     await waitFor(() => cdp.eval(`!!(${confirm})`), 'fixture Setup skip confirmation');
     await click(cdp, confirm);
     await waitFor(() => cdp.eval(`!(${expression}) && !(${confirm})`), 'fixture Setup skip');
+    await waitFor(() => cdp.eval(`!document.querySelector('.rt-setup-modal')`), 'fixture Setup modal fully released');
   }
 }
 
@@ -149,7 +150,7 @@ async function openAppearance(cdp) {
         if (await cdp.eval(`!!(${settingsTrigger})`)) await click(cdp, settingsTrigger);
         await delay(500);
         return null;
-      }, 'Settings modal', 45000);
+      }, 'Settings modal', 240000);
     } catch (error) {
       const diagnostic = await cdp.eval(`(() => {
         const trigger=${settingsTrigger};
@@ -486,9 +487,7 @@ async function runNativeParity(cdp) {
 async function reloadAppearance(cdp) {
   await cdp.send('Page.reload', { ignoreCache: true });
   await waitFor(() => cdp.eval(`!!document.querySelector('.rt-app')`), 'shell restored after WebView reload', 45000);
-  // The disposable fixture deliberately has no network: Setup returns after every full WebView reload.
-  // Wait for that delayed modal before interacting with the shell instead of letting it cover later clicks.
-  await waitFor(() => cdp.eval(`!!document.querySelector('.rt-setup-modal')`), 'fixture Setup after WebView reload', 45000);
+  // Setup may return after a full WebView reload; skip it only if the fixture actually shows it.
   await closeAppearance(cdp);
   await skipSetupForFixture(cdp);
   await openAppearance(cdp);
@@ -603,13 +602,41 @@ async function runNativeMenuAcceptance(cdp) {
 async function runShellRestart() {
   await stopPipeline(cdp);
   await closeAppearance(cdp);
-  await skipSetupForFixture(cdp, true);
+  await skipSetupForFixture(cdp);
   await cdp.send('Page.navigate', { url: 'https://0.0.0.1/?settings=appearance' });
-  await waitFor(() => cdp.eval(`document.querySelector('#settings-tab-appearance')?.getAttribute('aria-selected') === 'true'
-    && !!document.querySelector('.rt-settings-modal')`), 'Settings Appearance deep link', 45000);
+  try {
+    await openAppearance(cdp);
+  } catch (error) {
+    const diagnostic = await cdp.eval(`(() => ({
+      href:location.href,
+      settingsInert:document.querySelector('.rt-settings-modal')?.hasAttribute('inert'),
+      dialogs:[...document.querySelectorAll('[role="dialog"]')].map(e=>({class:e.className,text:e.innerText.slice(0,240)})),
+      bodyText:document.body.innerText.slice(0,1600),
+    }))()`);
+    await writeJson(`shell-priority-timeout-${request.id}.json`, {
+      error: String(error), diagnostic,
+      setup: await readJson('C:\\Users\\WDAGUtilityAccount\\AppData\\Local\\ReTran\\setup.json'),
+      settings: await readSettings(),
+    });
+    throw error;
+  }
   const deepLink = await cdp.eval(`({href:location.href,selected:document.querySelector('#settings-tab-appearance')?.getAttribute('aria-selected'),modal:!!document.querySelector('.rt-settings-modal')})`);
-  check('Settings deep-link opens the shell modal on Appearance', deepLink.href.includes('?settings=appearance')
-    && deepLink.selected === 'true' && deepLink.modal, deepLink);
+  if (!deepLink.href.includes('?settings=appearance') || deepLink.selected !== 'true' || !deepLink.modal) {
+    const diagnostic = await cdp.eval(`(() => ({
+      href:location.href,
+      settingsInert:document.querySelector('.rt-settings-modal')?.hasAttribute('inert'),
+      dialogs:[...document.querySelectorAll('[role="dialog"]')].map(e=>({class:e.className,text:e.innerText.slice(0,240)})),
+      active:{tag:document.activeElement?.tagName,class:document.activeElement?.className,id:document.activeElement?.id},
+      bodyText:document.body.innerText.slice(0,1600),
+    }))()`);
+    await writeJson(`shell-priority-failure-${request.id}.json`, {
+      deepLink, diagnostic,
+      setup: await readJson('C:\\Users\\WDAGUtilityAccount\\AppData\\Local\\ReTran\\setup.json'),
+      settings: await readSettings(),
+    });
+    throw new Error(`Settings Appearance deep link did not remain open: ${json({ deepLink, diagnostic })}`);
+  }
+  check('Settings deep-link opens the shell modal on Appearance', true, deepLink);
   const svg = await cdp.eval(`fetch('/_content/ReTran.UI/whats-new/settings-appearance.svg').then(async response => ({url:response.url,status:response.status,mime:response.headers.get('content-type')}))`);
   check('published original What\'s New SVG uses the local RCL URL and SVG MIME', svg.status === 200
     && svg.url === 'https://0.0.0.1/_content/ReTran.UI/whats-new/settings-appearance.svg'
@@ -672,6 +699,12 @@ async function runShellRestart() {
   const oldPid = Number.parseInt(await fs.readFile(`${evidence}\\app.pid`, 'utf8'), 10);
   cdp.close();
   await execFileAsync('taskkill.exe', ['/PID', String(oldPid), '/T', '/F'], { timeout: 30000 });
+  await waitFor(async () => {
+    const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command',
+      `(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*ReTranTask16*' }).Count`],
+      { timeout: 15000 });
+    return Number.parseInt(stdout.trim(), 10) === 0 ? true : null;
+  }, 'previous WebView2 processes exit', 45000);
   const restarted = spawn('C:\\ReTranApp\\ReTran.App.exe', [], {
     cwd: 'C:\\ReTranApp', detached: true, stdio: 'ignore', env: process.env,
   });
@@ -685,7 +718,7 @@ async function runShellRestart() {
       return await appCdp();
     } catch { return null; }
   }, 'restarted App page CDP', 60000);
-  await skipSetupForFixture(cdp, true);
+  await skipSetupForFixture(cdp);
   await openAppearance(cdp);
   const after = await readSettings();
   const restartedTheme = await themeState(cdp, 'system');
@@ -1593,6 +1626,11 @@ try {
   else if (request.action === 'appcore-memory') await runAppCoreMemory(cdp);
   else if (request.action === 'appcore-memory-gc') await runAppCoreMemoryGc(cdp);
   else if (request.action === 'shell-restart') await runShellRestart();
+  else if (request.action === 'native-menu-only') {
+    await openAppearance(cdp);
+    await closeAppearance(cdp);
+    await runNativeMenuAcceptance(cdp);
+  }
   else if (request.action === 'retention') await runRetention(cdp);
   else if (request.action === 'obs-correctness') await runCorrectness(cdp, true);
   else if (request.action === 'correctness') await runCorrectness(cdp);

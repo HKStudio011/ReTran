@@ -16,6 +16,7 @@ internal static class WallpaperImage
     internal const int MaxInputBytes = 10 * 1024 * 1024;
     internal const long MaxPngBytes = 64L * 1024 * 1024;
     internal const int MaxDimension = 4096;
+    private const int MaxPixels = MaxDimension * MaxDimension;
 
     private static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
 
@@ -60,7 +61,8 @@ internal static class WallpaperImage
         CancellationToken cancellationToken)
     {
         using var input = OpenImageRead(inputPath);
-        ValidateSignature(input, pngOnly: false);
+        bool isPng = ValidateSignature(input, pngOnly: false);
+        ValidateDeclaredDimensions(input, isPng);
         using Image image = Decode(input);
         ValidateDimensions(image, new FileInfo(inputPath).Length);
         cancellationToken.ThrowIfCancellationRequested();
@@ -80,6 +82,7 @@ internal static class WallpaperImage
     {
         using var input = OpenImageRead(sourcePath);
         ValidateSignature(input, pngOnly: true);
+        ValidateDeclaredDimensions(input, isPng: true);
         using Image image = Decode(input);
         WallpaperImageInfo info = ValidateDimensions(image, new FileInfo(sourcePath).Length);
         EnsurePngLength(info.LengthBytes);
@@ -114,6 +117,7 @@ internal static class WallpaperImage
         cancellationToken.ThrowIfCancellationRequested();
         using var input = OpenImageRead(path);
         ValidateSignature(input, pngOnly: true);
+        ValidateDeclaredDimensions(input, isPng: true);
         using Image image = Decode(input);
         return ValidateDimensions(image, length);
     }
@@ -125,6 +129,89 @@ internal static class WallpaperImage
         FileShare.Read | FileShare.Delete,
         81920,
         FileOptions.SequentialScan);
+
+    private static void ValidateDeclaredDimensions(Stream input, bool isPng)
+    {
+        if (isPng)
+        {
+            Span<byte> header = stackalloc byte[24];
+            ReadRequired(input, header, "PNG");
+            if (ReadUInt32(header[8..12]) != 13
+                || !header[12..16].SequenceEqual("IHDR"u8))
+            {
+                throw new InvalidDataException("The wallpaper PNG header is truncated or malformed.");
+            }
+            ValidateDeclaredDimensions(ReadUInt32(header[16..20]), ReadUInt32(header[20..24]));
+            input.Position = 0;
+            return;
+        }
+
+        long limit = Math.Min(input.Length, MaxInputBytes);
+        input.Position = 2;
+        while (input.Position < limit)
+        {
+            if (ReadRequiredByte(input, "JPEG") != 0xff) throw MalformedJpegHeader();
+            int marker = ReadRequiredByte(input, "JPEG");
+            while (marker == 0xff) marker = ReadRequiredByte(input, "JPEG");
+            if (marker is 0x01 or >= 0xd0 and <= 0xd7) continue;
+            if (marker is 0xd9 or 0xda) throw MalformedJpegHeader();
+
+            int segmentLength = ReadRequiredByte(input, "JPEG") << 8 | ReadRequiredByte(input, "JPEG");
+            int payloadLength = segmentLength - 2;
+            if (payloadLength < 0 || input.Position + payloadLength > limit) throw MalformedJpegHeader();
+            if (IsStartOfFrame(marker))
+            {
+                if (payloadLength < 5) throw MalformedJpegHeader();
+                _ = ReadRequiredByte(input, "JPEG");
+                uint height = (uint)(ReadRequiredByte(input, "JPEG") << 8 | ReadRequiredByte(input, "JPEG"));
+                uint width = (uint)(ReadRequiredByte(input, "JPEG") << 8 | ReadRequiredByte(input, "JPEG"));
+                ValidateDeclaredDimensions(width, height);
+                input.Position = 0;
+                return;
+            }
+            input.Position += payloadLength;
+        }
+        throw MalformedJpegHeader();
+    }
+
+    private static bool IsStartOfFrame(int marker) => marker is
+        0xc0 or 0xc1 or 0xc2 or 0xc3 or 0xc5 or 0xc6 or 0xc7
+        or 0xc9 or 0xca or 0xcb or 0xcd or 0xce or 0xcf;
+
+    private static void ValidateDeclaredDimensions(uint width, uint height)
+    {
+        if (width == 0 || height == 0 || width > MaxDimension || height > MaxDimension
+            || (ulong)width * height > MaxPixels)
+        {
+            throw new InvalidDataException("The wallpaper dimensions must be between 1 and 4096 pixels.");
+        }
+    }
+
+    private static uint ReadUInt32(ReadOnlySpan<byte> bytes) =>
+        (uint)(bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3]);
+
+    private static void ReadRequired(Stream input, Span<byte> destination, string format)
+    {
+        int total = 0;
+        while (total < destination.Length)
+        {
+            int read = input.Read(destination[total..]);
+            if (read == 0)
+                throw new InvalidDataException($"The wallpaper {format} header is truncated or malformed.");
+            total += read;
+        }
+    }
+
+    private static int ReadRequiredByte(Stream input, string format)
+    {
+        int value = input.ReadByte();
+        return value >= 0
+            ? value
+            : throw new InvalidDataException($"The wallpaper {format} header is truncated or malformed.");
+    }
+
+    private static InvalidDataException MalformedJpegHeader() =>
+        new("The wallpaper JPEG header is truncated or malformed.");
 
     private static Image Decode(Stream input)
     {
@@ -151,7 +238,7 @@ internal static class WallpaperImage
             throw new InvalidDataException("The wallpaper PNG exceeds the 64 MiB limit or is empty.");
     }
 
-    private static void ValidateSignature(Stream input, bool pngOnly)
+    private static bool ValidateSignature(Stream input, bool pngOnly)
     {
         Span<byte> header = stackalloc byte[PngSignature.Length];
         int total = 0;
@@ -169,6 +256,7 @@ internal static class WallpaperImage
             throw new InvalidDataException(pngOnly
                 ? "The persisted wallpaper is not a PNG."
                 : "The wallpaper input must have a PNG or JPEG signature.");
+        return isPng;
     }
 
     private static void SavePng(Image image, string outputPath, CancellationToken cancellationToken)

@@ -35,6 +35,21 @@ namespace ReTran_App.Services.OverlayFeed;
 /// rồi đi lên các thư mục cha tìm <c>ReTran.App/wwwroot/overlay-feed</c>; thiếu thư mục hoặc file thì trả 404.
 /// </para>
 /// <para>
+/// <c>GET /appearance/wallpaper?revision=N</c> serves a PNG only when N exactly matches the validated
+/// appearance revision of the latest frame and that frame has wallpaper. The resolver opens the immutable
+/// App-owned session copy for that revision (never an arbitrary path, source asset ID or blur query); missing,
+/// retired, corrupt, empty and larger-than-64-MiB inputs answer 404. At most two responses copy concurrently;
+/// excess requests answer 429 before opening the store, and response completion/cancellation releases both the
+/// active slot and the read lease.
+/// </para>
+/// <para>
+/// <c>GET /appearance/wallpaper?revision=N</c> chỉ phục vụ PNG khi N khớp chính xác revision appearance đã
+/// validate của frame mới nhất và frame đó có wallpaper. Resolver mở immutable session copy do App sở hữu cho
+/// revision đó (không nhận arbitrary path, source asset ID hay blur query); input thiếu, đã retire, hỏng, rỗng
+/// hoặc lớn hơn 64 MiB trả 404. Tối đa hai response copy đồng thời; request vượt giới hạn trả 429 trước khi mở
+/// store, và hoàn tất/hủy response đều release active slot cùng read lease.
+/// </para>
+/// <para>
 /// <c>GET /events</c> answers with content type <c>text/event-stream</c>: it first queues a snapshot of the
 /// latest frame (empty <c>boxes</c> when nothing was published yet, when the session was cleared with
 /// <see cref="OverlayState.Clear"/>, or while the visibility gate hides the overlay), then one <c>data:</c>
@@ -102,6 +117,7 @@ public sealed class OverlayFeedServer : IAsyncDisposable, IOverlayFeed
     private static readonly TimeSpan DefaultHeartbeat = TimeSpan.FromSeconds(15);
     private const long MaxWallpaperBytes = 64L * 1024 * 1024;
     private const int WallpaperBufferSize = 81920;
+    private const int MaxActiveWallpaperRequests = 2;
     private static readonly TimeSpan WallpaperWriteDeadline = TimeSpan.FromSeconds(5);
 
     // How long DisposeAsync waits for a client writer to stop before abandoning it.
@@ -136,6 +152,7 @@ public sealed class OverlayFeedServer : IAsyncDisposable, IOverlayFeed
     private int _startAttempted;
     private int _started;
     private int _disposed;
+    private int _activeWallpaperRequests;
 
     // Visibility gate (spec K8/K9): the visibility the server has already told its clients about
     // (1 = hidden, so the stage it holds is empty). Written on each edge; read by the snapshot handed
@@ -507,45 +524,58 @@ public sealed class OverlayFeedServer : IAsyncDisposable, IOverlayFeed
             return;
         }
 
-        Stream wallpaper;
-        try
+        if (Interlocked.Increment(ref _activeWallpaperRequests) > MaxActiveWallpaperRequests)
         {
-            // Validation authorizes only the latest frame revision; the resolver supplies the immutable
-            // session copy and its open-stream lease. No path, asset ID or blur is accepted here.
-            // Validation chỉ cho revision của frame mới nhất; resolver cung cấp session copy bất biến và
-            // lease của stream đang mở. Không nhận path, asset ID hay blur tại đây.
-            wallpaper = await store.OpenSessionReadAsync(revision, serverToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is IOException or InvalidDataException
-            or ArgumentException or UnauthorizedAccessException)
-        {
-            CloseWithStatus(context.Response, 404);
+            Interlocked.Decrement(ref _activeWallpaperRequests);
+            CloseWithStatus(context.Response, 429);
             return;
         }
-
-        await using Stream owned = wallpaper;
-        if (!owned.CanRead || !owned.CanSeek || owned.Length is < 1 or > MaxWallpaperBytes)
-        {
-            CloseWithStatus(context.Response, 404);
-            return;
-        }
-
-        var response = context.Response;
-        response.StatusCode = (int)HttpStatusCode.OK;
-        response.ContentType = "image/png";
-        response.ContentLength64 = owned.Length;
-        response.Headers[HttpResponseHeader.CacheControl] = "private, max-age=31536000, immutable";
         try
         {
-            await CopyWallpaperAsync(owned, response, serverToken).ConfigureAwait(false);
+            Stream wallpaper;
+            try
+            {
+                // Validation authorizes only the latest frame revision; the resolver supplies the immutable
+                // session copy and its open-stream lease. No path, asset ID or blur is accepted here.
+                // Validation chỉ cho revision của frame mới nhất; resolver cung cấp session copy bất biến và
+                // lease của stream đang mở. Không nhận path, asset ID hay blur tại đây.
+                wallpaper = await store.OpenSessionReadAsync(revision, serverToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException
+                or ArgumentException or UnauthorizedAccessException)
+            {
+                CloseWithStatus(context.Response, 404);
+                return;
+            }
+
+            await using Stream owned = wallpaper;
+            if (!owned.CanRead || !owned.CanSeek || owned.Length is < 1 or > MaxWallpaperBytes)
+            {
+                CloseWithStatus(context.Response, 404);
+                return;
+            }
+
+            var response = context.Response;
+            response.StatusCode = (int)HttpStatusCode.OK;
+            response.ContentType = "image/png";
+            response.ContentLength64 = owned.Length;
+            response.Headers[HttpResponseHeader.CacheControl] = "private, max-age=31536000, immutable";
+            try
+            {
+                await CopyWallpaperAsync(owned, response, serverToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Headers may already be on the wire, so a write failure can only abort, never become a
+                // synthetic 404/200 body. Disposing owned releases the resolver lease on every path.
+                // Header có thể đã được gửi, nên lỗi ghi chỉ có thể abort, không tạo body 404/200 giả.
+                // Dispose owned giải phóng lease của resolver trên mọi đường thoát.
+                try { response.Abort(); } catch { }
+            }
         }
-        catch
+        finally
         {
-            // Headers may already be on the wire, so a write failure can only abort, never become a
-            // synthetic 404/200 body. Disposing owned releases the resolver lease on every path.
-            // Header có thể đã được gửi, nên lỗi ghi chỉ có thể abort, không tạo body 404/200 giả.
-            // Dispose owned giải phóng lease của resolver trên mọi đường thoát.
-            try { response.Abort(); } catch { }
+            Interlocked.Decrement(ref _activeWallpaperRequests);
         }
     }
 

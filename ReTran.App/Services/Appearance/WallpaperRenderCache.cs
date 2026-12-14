@@ -95,7 +95,7 @@ public sealed class WallpaperRenderCache : IDisposable
             appearance.WallpaperFade,
             token => _store.OpenReadAsync(
                 appearance.WallpaperAssetId!,
-                appearance.AppearanceGlass == "frosted" ? appearance.WallpaperBlur : 0,
+                appearance.WallpaperBlur,
                 token),
             contentWidth,
             contentHeight,
@@ -400,14 +400,14 @@ public sealed class WallpaperRenderCache : IDisposable
         width,
         height,
         settings.AppearanceGlass,
-        settings.AppearanceGlass == "frosted" ? settings.WallpaperBlur : 0);
+        settings.WallpaperBlur);
 
     private static SurfaceKey KeyFor(OverlayAppearanceSnapshot appearance, int width, int height) => new(
         appearance.Revision,
         width,
         height,
         appearance.Glass,
-        appearance.Glass == "frosted" ? appearance.Blur : 0);
+        appearance.Blur);
 
     private static OverlayAppearanceSnapshot Sanitize(OverlayAppearanceSnapshot appearance) =>
         OverlayAppearanceSnapshot.Sanitize(

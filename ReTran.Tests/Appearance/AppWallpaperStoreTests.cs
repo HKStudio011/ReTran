@@ -124,6 +124,46 @@ public class AppWallpaperStoreTests
         Assert.Empty(fx.AllFiles());
     }
 
+    [Theory]
+    [InlineData("png", 4097, 1)]
+    [InlineData("png", 1, 4097)]
+    [InlineData("jpeg", 4097, 1)]
+    [InlineData("jpeg", 1, 4097)]
+    public async Task ImportAsync_HeaderOnlyOversizeDimensions_RejectsBeforeDecode(
+        string format, int width, int height)
+    {
+        using var fx = new WallpaperStoreFixture();
+        byte[] input = format == "png"
+            ? CreatePngHeader(width, height)
+            : CreateJpegSofHeader(width, height);
+        Assert.InRange(input.Length, 1, 64);
+
+        InvalidDataException error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            fx.Store.ImportAsync(new MemoryStream(input, writable: false),
+                $"dimensions.{format}", CancellationToken.None));
+
+        Assert.Contains("dimensions", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(fx.AllFiles());
+    }
+
+    [Theory]
+    [InlineData("png")]
+    [InlineData("jpeg")]
+    public async Task ImportAsync_MalformedOrTruncatedDimensionHeader_RejectsAsInvalidData(string format)
+    {
+        using var fx = new WallpaperStoreFixture();
+        byte[] input = format == "png"
+            ? [.. PngSignature, 0, 0, 0, 13, 73, 72, 68, 82]
+            : [0xff, 0xd8, 0xff, 0xc0, 0, 1];
+
+        InvalidDataException error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            fx.Store.ImportAsync(new MemoryStream(input, writable: false),
+                $"truncated.{format}", CancellationToken.None));
+
+        Assert.Contains("header", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(fx.AllFiles());
+    }
+
     [Fact]
     public async Task PrepareAsync_NormalizedSourceAbove64MiB_RejectsWithoutEvictingValidVariant()
     {
@@ -243,6 +283,37 @@ public class AppWallpaperStoreTests
         Assert.Equal("do not delete", await File.ReadAllTextAsync(unrelated));
         await Assert.ThrowsAsync<FileNotFoundException>(() =>
             fx.Store.OpenReadAsync(info.Id, 0, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DeleteAsync_PreparedDeleteFailure_KeepsRollbackSourceReadableAndRetriesCleanup()
+    {
+        using var fx = new WallpaperStoreFixture();
+        WallpaperAssetInfo info = await ImportPngAsync(fx, 5, 5);
+        PreparedAsset first = await fx.PrepareAsync(info.Id, 0);
+        PreparedAsset second = await fx.PrepareAsync(info.Id, 1);
+        string source = fx.FindSourcePath(info.Id, first.Path, second.Path);
+        var denyDelete = new FileStream(second.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            await Assert.ThrowsAsync<IOException>(() =>
+                fx.Store.DeleteAsync(info.Id, CancellationToken.None));
+
+            Assert.True(File.Exists(source), "The persisted rollback baseline must retain its source asset.");
+            await using Stream rollbackPreview = await fx.Store.OpenReadAsync(
+                info.Id, 0, CancellationToken.None);
+            AssertPng(await ReadAllBytesAsync(rollbackPreview), 5, 5);
+        }
+        finally
+        {
+            denyDelete.Dispose();
+        }
+
+        await fx.Store.DeleteAsync(info.Id, CancellationToken.None);
+
+        Assert.False(File.Exists(source));
+        Assert.False(File.Exists(first.Path));
+        Assert.False(File.Exists(second.Path));
     }
 
     [Fact]
@@ -472,6 +543,45 @@ public class AppWallpaperStoreTests
         byte[] input = CreateImage(width, height, "png");
         return await fx.Store.ImportAsync(
             new MemoryStream(input, writable: false), "source.png", CancellationToken.None);
+    }
+
+    private static byte[] CreatePngHeader(int width, int height)
+    {
+        byte[] header = new byte[24];
+        PngSignature.CopyTo(header, 0);
+        header[11] = 13;
+        header[12] = 73;
+        header[13] = 72;
+        header[14] = 68;
+        header[15] = 82;
+        WriteBigEndian(header, 16, width);
+        WriteBigEndian(header, 20, height);
+        return header;
+    }
+
+    private static byte[] CreateJpegSofHeader(int width, int height)
+    {
+        byte[] header =
+        [
+            0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 0, 0, 0, 1, 1, 0x11, 0,
+        ];
+        WriteBigEndian16(header, 7, height);
+        WriteBigEndian16(header, 9, width);
+        return header;
+    }
+
+    private static void WriteBigEndian16(byte[] destination, int offset, int value)
+    {
+        destination[offset] = (byte)(value >> 8);
+        destination[offset + 1] = (byte)value;
+    }
+
+    private static void WriteBigEndian(byte[] destination, int offset, int value)
+    {
+        destination[offset] = (byte)(value >> 24);
+        destination[offset + 1] = (byte)(value >> 16);
+        destination[offset + 2] = (byte)(value >> 8);
+        destination[offset + 3] = (byte)value;
     }
 
     private static byte[] CreateImage(int width, int height, string format)

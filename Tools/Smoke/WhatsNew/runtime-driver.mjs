@@ -321,8 +321,32 @@ async function expectNoWhatsNew(session, description = 'no auto dialog') {
 
 async function openSettings(session, section = 'system') {
   if (!(await dom(session.cdp)).settings) {
-    await click(session.cdp, settingsTrigger);
-    await waitFor(async () => (await dom(session.cdp)).settings, `${session.name} Settings open`);
+    try {
+      if ((await dom(session.cdp)).whatsNew) {
+        const origin = await session.cdp.eval('location.origin');
+        await session.cdp.send('Page.navigate', { url: `${origin}/?settings=${section}` });
+      }
+      await waitFor(async () => {
+        if ((await dom(session.cdp)).settings) return true;
+        await click(session.cdp, settingsTrigger);
+        await delay(250);
+        return null;
+      }, `${session.name} Settings open`);
+    } catch (error) {
+      const diagnostic = await session.cdp.eval(`(() => {
+        const trigger=${settingsTrigger};
+        const r=trigger?.getBoundingClientRect();
+        const hit=r?document.elementFromPoint(r.x+r.width/2,r.y+r.height/2):null;
+        return {topbarInert:document.querySelector('.rt-topbar')?.hasAttribute('inert'),
+          trigger:trigger?{disabled:trigger.disabled,rect:r?{x:r.x,y:r.y,width:r.width,height:r.height}:null}:null,
+          hit:hit?{tag:hit.tagName,class:hit.className,text:hit.innerText}:null};
+      })()`);
+      await writeJson(path.join(session.directory, 'settings-open-failure.json'), {
+        error: String(error), diagnostic, dom: await dom(session.cdp),
+        control: await session.control('snapshot'),
+      });
+      throw error;
+    }
   }
   await click(session.cdp, selector(`#settings-tab-${section}`));
   await waitFor(async () => (await dom(session.cdp)).settingsSection === `settings-tab-${section}`, `${session.name} Settings ${section}`);
@@ -399,10 +423,20 @@ async function versionGates(session) {
 
 async function suppression(session) {
   await expectNoWhatsNew(session, 'capture suppresses initial auto');
+  if ((await dom(session.cdp)).setup) {
+    const skipSetup = byText('.rt-setup-modal button', ['Skip', 'Bỏ qua']);
+    await waitFor(() => session.cdp.eval(`(() => { const e=${skipSetup}; return !!e && !e.disabled && e.getClientRects().length > 0; })()`), 'suppression Setup skip action');
+    await click(session.cdp, skipSetup);
+    const confirmSetupSkip = byText('.rt-setup-modal button', ['Skip setup', 'Bỏ qua thiết lập']);
+    await waitFor(() => session.cdp.eval(`(() => { const e=${confirmSetupSkip}; return !!e && !e.disabled && e.getClientRects().length > 0; })()`), 'suppression Setup skip confirmation');
+    await click(session.cdp, confirmSetupSkip);
+    await waitFor(async () => !(await dom(session.cdp)).setup, 'suppression Setup skip releases modal');
+  }
   await openSettings(session, 'system');
   await session.control('set', { captureRunning: false });
   await expectNoWhatsNew(session, 'Settings modal suppresses auto after capture clears');
   await closeSettings(session, true);
+  check(session, 'Settings close and auto return remain unseen', (await session.settings()).lastSeenWhatsNewVersion == null);
 
   await session.control('set', { captureRunning: true });
   await expectNoWhatsNew(session, 'capture start closes auto without seen');
@@ -410,12 +444,18 @@ async function suppression(session) {
   await session.control('set', { captureRunning: false });
   await expectWhatsNew(session);
 
+  await openSettings(session, 'system');
+  check(session, 'Settings open before LLM remains unseen', (await session.settings()).lastSeenWhatsNewVersion == null);
   await session.control('set', { llmStartupVisible: true });
   await expectNoWhatsNew(session, 'LLM startup closes auto');
-  check(session, 'LLM startup owns its dialog', (await dom(session.cdp)).llm);
+  const llmState = await dom(session.cdp);
+  check(session, 'LLM startup owns its dialog while Settings releases focus', llmState.llm
+    && !llmState.settings && !llmState.whatsNew && llmState.active?.class !== 'rt-settings-modal', llmState);
+  check(session, 'LLM close remains unseen', (await session.settings()).lastSeenWhatsNewVersion == null);
   await session.control('set', { llmStartupVisible: false });
   await expectWhatsNew(session);
 
+  await openSettings(session, 'system');
   await session.control('updateStart');
   await expectNoWhatsNew(session, 'update start closes auto without seen');
   const updating = await dom(session.cdp);
@@ -436,9 +476,12 @@ async function suppression(session) {
   await click(session.cdp, selector('.rt-sheet-head button'));
   await expectWhatsNew(session);
 
+  await openSettings(session, 'system');
   await session.control('set', { setup: 'active' });
   await expectNoWhatsNew(session, 'Setup rerun closes auto without seen');
-  check(session, 'Setup owns modal during rerun', (await dom(session.cdp)).setup);
+  const setupState = await dom(session.cdp);
+  check(session, 'Setup owns modal during rerun while Settings releases focus', setupState.setup
+    && !setupState.settings && !setupState.whatsNew && setupState.active?.class !== 'rt-settings-modal', setupState);
   await session.control('set', { setup: 'complete' });
   await expectWhatsNew(session);
   check(session, 'all auto closes remained unseen', (await session.settings()).lastSeenWhatsNewVersion == null);

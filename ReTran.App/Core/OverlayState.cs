@@ -86,7 +86,11 @@ public sealed class OverlayState
 
     /// <summary>
     /// Replaces the latest frame under a lock (drops the frame if the lock is busy) then invokes <see cref="Changed"/>.
+    /// When wallpaper is present, acquires its scene lease before publishing, releases the replaced scene lease,
+    /// and falls back to <c>HasWallpaper=false</c> when no eligible immutable session copy can be leased.
     /// Thay thế khung mới nhất dưới khóa (bỏ khung nếu khóa đang bận) rồi kích hoạt <see cref="Changed"/>.
+    /// Khi có wallpaper, acquire scene lease trước khi publish, release lease của scene bị thay thế và fallback
+    /// <c>HasWallpaper=false</c> nếu không lease được immutable session copy còn eligible.
     /// </summary>
     /// <param name="frame">The frame to publish. / Khung hình cần xuất bản.</param>
     public void Publish(OverlayFrame frame)
@@ -128,7 +132,8 @@ public sealed class OverlayState
     /// blocking wait can never be pinned by a frame publisher. <see cref="Latest"/> becoming
     /// <see langword="null"/> is the contract a late subscriber (e.g. an OBS Browser Source that
     /// connects after the pipeline stopped) relies on to get an empty snapshot instead of a finished
-    /// session's text.
+    /// session's text. Clearing a stored frame also releases its scene wallpaper lease so retired
+    /// immutable copies can be deleted after their remaining session/OBS references finish.
     /// Bỏ khung mới nhất để feed overlay đọc như rỗng, rồi kích hoạt <see cref="Changed"/> đúng một
     /// lần — và hoàn toàn không làm gì (không nổ event) khi chưa có gì được lưu. Khác
     /// <see cref="Publish"/>, method này chặn trên khóa thay vì bỏ qua: <c>Clear</c> không phải
@@ -136,6 +141,8 @@ public sealed class OverlayState
     /// việc chờ blocking không thể bị một bên publish khung giữ mãi. <see cref="Latest"/> thành
     /// <see langword="null"/> là hợp đồng mà một subscriber kết nối muộn (ví dụ OBS Browser Source
     /// kết nối sau khi pipeline đã dừng) dựa vào để nhận snapshot rỗng thay vì chữ của phiên cũ.
+    /// Xóa frame đã lưu cũng release scene wallpaper lease để immutable copy đã retire có thể bị xóa
+    /// sau khi các session/OBS reference còn lại kết thúc.
     /// </summary>
     public void Clear()
     {

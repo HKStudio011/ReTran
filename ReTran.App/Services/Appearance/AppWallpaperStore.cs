@@ -136,7 +136,6 @@ public sealed partial class AppWallpaperStore : IWallpaperStore
         await _gate.WaitAsync(cancellationToken);
         try
         {
-            File.Delete(SourcePath(id));
             for (int blur = 0; blur <= MaxBlur; blur++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -148,6 +147,7 @@ public sealed partial class AppWallpaperStore : IWallpaperStore
             {
                 _preparedAccess.Remove(key);
             }
+            File.Delete(SourcePath(id));
         }
         finally
         {

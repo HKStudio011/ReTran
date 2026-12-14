@@ -343,10 +343,10 @@ public class FloatingMenuRendererTests
     }
 
     [Theory]
-    [InlineData("off", 0)]
-    [InlineData("transparent", 0)]
+    [InlineData("off", 8)]
+    [InlineData("transparent", 8)]
     [InlineData("frosted", 8)]
-    public async Task PreparedBlur_OnlyFrostedRequestsConfiguredVariant(string glass, int expectedBlur)
+    public async Task PreparedBlur_AllGlassModesRequestTheSameConfiguredVariant(string glass, int expectedBlur)
     {
         var store = new TestWallpaperStore(_ => SolidPng(Color.Red));
         using var cache = new WallpaperRenderCache(store, NullLogger<WallpaperRenderCache>.Instance);

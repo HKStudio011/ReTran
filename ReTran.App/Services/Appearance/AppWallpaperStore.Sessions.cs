@@ -7,6 +7,7 @@ public sealed partial class AppWallpaperStore
     private readonly Dictionary<int, SessionWallpaperEntry> _sessionEntries = new();
     private SessionWallpaperEntry? _currentSession;
     private SessionWallpaperEntry? _previousSession;
+    private int _retiredRevisionWatermark = -1;
 
     /// <summary>
     /// Copies a prepared source variant into an immutable revision-keyed PNG before a capture session starts.
@@ -66,6 +67,11 @@ public sealed partial class AppWallpaperStore
                         return new SessionWallpaperCopy(this, existing);
                     }
                 }
+                else if (revision <= _retiredRevisionWatermark)
+                {
+                    throw new InvalidOperationException(
+                        $"Appearance revision {revision} is no longer eligible for a new session.");
+                }
             }
 
             PreparedWallpaperAsset prepared = await PrepareCoreAsync(id, blur, cancellationToken);
@@ -82,13 +88,12 @@ public sealed partial class AppWallpaperStore
             var entry = new SessionWallpaperEntry(revision, copied.LengthBytes, sessionPath)
             {
                 References = 1,
+                ValidationCount = 1,
+                ValidatedFileLength = copied.LengthBytes,
+                ValidatedWriteTimeUtc = File.GetLastWriteTimeUtc(sessionPath),
             };
             lock (_sessionSync)
             {
-                // Entries remain as lightweight revision tombstones after file eviction: no directory
-                // rediscovery can make pending-delete bytes eligible or replace them with new bytes.
-                // Entry vẫn là tombstone revision nhẹ sau khi eviction file: không directory rediscovery
-                // nào có thể làm bytes pending-delete eligible lại hoặc thay chúng bằng bytes mới.
                 _sessionEntries.Add(revision, entry);
                 registered = true;
             }
@@ -123,6 +128,7 @@ public sealed partial class AppWallpaperStore
         try
         {
             SessionWallpaperEntry entry;
+            bool validate;
             lock (_sessionSync)
             {
                 if (!_sessionEntries.TryGetValue(revision, out entry!)
@@ -131,12 +137,26 @@ public sealed partial class AppWallpaperStore
                     throw new FileNotFoundException(
                         $"No readable session wallpaper exists for appearance revision {revision}.");
                 }
+                var file = new FileInfo(entry.Path);
+                validate = entry.ValidatedFileLength != file.Length
+                    || entry.ValidatedWriteTimeUtc != file.LastWriteTimeUtc;
                 entry.References++;
+                entry.OpenCount++;
             }
 
             try
             {
-                await Task.Run(() => WallpaperImage.ValidatePng(entry.Path, cancellationToken), cancellationToken);
+                if (validate)
+                {
+                    WallpaperImageInfo validated = await Task.Run(
+                        () => WallpaperImage.ValidatePng(entry.Path, cancellationToken), cancellationToken);
+                    lock (_sessionSync)
+                    {
+                        entry.ValidatedFileLength = validated.LengthBytes;
+                        entry.ValidatedWriteTimeUtc = File.GetLastWriteTimeUtc(entry.Path);
+                        entry.ValidationCount++;
+                    }
+                }
                 cancellationToken.ThrowIfCancellationRequested();
                 var stream = new FileStream(
                     entry.Path,
@@ -205,25 +225,23 @@ public sealed partial class AppWallpaperStore
                 throw new InvalidOperationException($"Appearance revision {entry.Revision} cannot start a new session.");
 
             SessionWallpaperEntry? oldCurrent = _currentSession;
+            SessionWallpaperEntry? oldPrevious = _previousSession;
             _currentSession = entry;
             if (!ReferenceEquals(oldCurrent, entry)) _previousSession = oldCurrent;
             entry.Eligible = true;
 
-            // Retention eligibility ends immediately, while references alone control physical delete.
-            // A failed Start never calls this method, so current/previous retention is untouched.
-            // Eligibility retention kết thúc ngay, còn xóa vật lý chỉ do các reference quyết định.
-            // Start thất bại không gọi method này nên retention current/previous không đổi.
-            foreach (SessionWallpaperEntry candidate in _sessionEntries.Values)
+            // Only the entry leaving current+previous retention needs retirement and cleanup.
+            // Chỉ entry rồi retention current+previous cần retire và cleanup.
+            if (oldPrevious is not null
+                && !ReferenceEquals(oldPrevious, _currentSession)
+                && !ReferenceEquals(oldPrevious, _previousSession)
+                && oldPrevious.Eligible)
             {
-                if (candidate.Eligible
-                    && !ReferenceEquals(candidate, _currentSession)
-                    && !ReferenceEquals(candidate, _previousSession))
-                {
-                    candidate.Eligible = false;
-                    candidate.Retired = true;
-                }
+                oldPrevious.Eligible = false;
+                oldPrevious.Retired = true;
+                _retiredRevisionWatermark = Math.Max(_retiredRevisionWatermark, oldPrevious.Revision);
+                CleanupSessionDeleteLocked(oldPrevious);
             }
-            CleanupSessionDeletesLocked();
         }
     }
 
@@ -252,32 +270,28 @@ public sealed partial class AppWallpaperStore
                 _sessionEntries.Remove(entry.Revision);
                 entry.Deleted = true;
             }
-            CleanupSessionDeletesLocked();
+            CleanupSessionDeleteLocked(entry);
         }
     }
 
-    private void CleanupSessionDeletesLocked()
+    private void CleanupSessionDeleteLocked(SessionWallpaperEntry entry)
     {
-        foreach (SessionWallpaperEntry entry in _sessionEntries.Values)
+        // Only evicted committed entries use pending-delete cleanup. Stale/uncommitted markers
+        // are removed exclusively by their successful release/prepare deletion path.
+        // Chỉ entry committed bị evicted dùng pending-delete cleanup. Marker stale/chưa-commit
+        // chỉ bị xóa bởi đường release/prepare khi delete thật sự thành công.
+        if (entry.Eligible || !entry.Retired || entry.References > 0 || entry.Deleted) return;
+        try
         {
-            // Only evicted committed entries use pending-delete cleanup. Stale/uncommitted markers
-            // are removed exclusively by their successful release/prepare deletion path.
-            // Chỉ entry committed bị evicted dùng pending-delete cleanup. Marker stale/chưa-commit
-            // chỉ bị xóa bởi đường release/prepare khi delete thật sự thành công.
-            if (entry.Eligible || !entry.Retired || entry.References > 0 || entry.Deleted)
-            {
-                continue;
-            }
-            try
-            {
-                File.Delete(entry.Path);
-                entry.Deleted = true;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // Keep the pending entry for a later release/cleanup retry; it never regains read eligibility.
-                // Giữ entry pending để retry ở lần release/cleanup sau; entry không bao giờ eligible đọc lại.
-            }
+            File.Delete(entry.Path);
+            entry.Deleted = true;
+            if (ReferenceEquals(_sessionEntries.GetValueOrDefault(entry.Revision), entry))
+                _sessionEntries.Remove(entry.Revision);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Keep the pending entry for a later release/cleanup retry; it never regains read eligibility.
+            // Giữ entry pending để retry ở lần release/cleanup sau; entry không bao giờ eligible đọc lại.
         }
     }
 }
@@ -336,6 +350,10 @@ internal sealed class SessionWallpaperEntry(int revision, long lengthBytes, stri
     internal long LengthBytes { get; } = lengthBytes;
     internal string Path { get; } = path;
     internal int References;
+    internal int ValidationCount;
+    internal int OpenCount;
+    internal long ValidatedFileLength;
+    internal DateTime ValidatedWriteTimeUtc;
     internal bool Eligible;
     internal bool Retired;
     internal bool Deleted;

@@ -67,6 +67,86 @@ public sealed class AppWallpaperSessionStoreTests
     }
 
     [Fact]
+    public async Task SessionCopies_LongSequence_CompactsDeletedEntriesAndRejectsRevisionReuse()
+    {
+        using var fx = new SessionStoreFixture();
+        WallpaperAssetInfo asset = await fx.ImportPngAsync(Color.ForestGreen);
+
+        for (int revision = 1; revision <= 24; revision++)
+        {
+            SessionWallpaperCopy copy = await fx.Store.PrepareSessionCopyAsync(
+                asset.Id, 0, revision, CancellationToken.None);
+            copy.CompleteStart();
+            copy.Dispose();
+        }
+
+        Assert.InRange(SessionEntries(fx.Store).Count, 0, 2);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            fx.Store.PrepareSessionCopyAsync(asset.Id, 0, 1, CancellationToken.None));
+        await Assert.ThrowsAsync<FileNotFoundException>(() =>
+            fx.Store.OpenSessionReadAsync(1, CancellationToken.None));
+        await using Stream previous = await fx.Store.OpenSessionReadAsync(23, CancellationToken.None);
+        await using Stream current = await fx.Store.OpenSessionReadAsync(24, CancellationToken.None);
+        Assert.True(previous.CanRead);
+        Assert.True(current.CanRead);
+    }
+
+    [Fact]
+    public async Task SessionCopy_UnchangedReads_ReusePreparationValidation()
+    {
+        using var fx = new SessionStoreFixture();
+        WallpaperAssetInfo asset = await fx.ImportPngAsync(Color.DarkOrange);
+        SessionWallpaperCopy copy = await fx.Store.PrepareSessionCopyAsync(
+            asset.Id, 0, 51, CancellationToken.None);
+        copy.CompleteStart();
+
+        Assert.Equal(1, SessionValidationCount(fx.Store, 51));
+        await using (Stream first = await fx.Store.OpenSessionReadAsync(51, CancellationToken.None))
+        {
+            Assert.True(first.CanRead);
+        }
+        await using (Stream second = await fx.Store.OpenSessionReadAsync(51, CancellationToken.None))
+        {
+            Assert.True(second.CanRead);
+        }
+        Assert.Equal(1, SessionValidationCount(fx.Store, 51));
+        copy.Dispose();
+    }
+
+    [Fact]
+    public async Task SessionCopy_FailedUncommittedRetry_IsNotBlockedByRetiredWatermark()
+    {
+        using var fx = new SessionStoreFixture();
+        WallpaperAssetInfo asset = await fx.ImportPngAsync(Color.SlateBlue);
+        SessionWallpaperCopy stale = await fx.Store.PrepareSessionCopyAsync(
+            asset.Id, 0, 1, CancellationToken.None);
+        var denyDelete = new FileStream(stale.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        stale.Dispose();
+        try
+        {
+            for (int revision = 2; revision <= 4; revision++)
+            {
+                SessionWallpaperCopy copy = await fx.Store.PrepareSessionCopyAsync(
+                    asset.Id, 0, revision, CancellationToken.None);
+                copy.CompleteStart();
+                copy.Dispose();
+            }
+            Assert.True(SessionEntries(fx.Store).Contains(1));
+        }
+        finally
+        {
+            denyDelete.Dispose();
+        }
+
+        SessionWallpaperCopy retry = await fx.Store.PrepareSessionCopyAsync(
+            asset.Id, 0, 1, CancellationToken.None);
+        retry.CompleteStart();
+        await using Stream opened = await fx.Store.OpenSessionReadAsync(1, CancellationToken.None);
+        Assert.True(opened.CanRead);
+        retry.Dispose();
+    }
+
+    [Fact]
     public async Task SessionCopyEviction_DefersDeleteUntilSceneSessionAndObsReferencesFinish()
     {
         using var fx = new SessionStoreFixture();
@@ -190,6 +270,20 @@ public sealed class AppWallpaperSessionStoreTests
         await using Stream opened = await reopened.OpenSessionReadAsync(41, CancellationToken.None);
         Assert.Equal(expectedBytes, await ReadAllBytesAsync(opened));
         retry.Dispose();
+    }
+
+    private static System.Collections.IDictionary SessionEntries(AppWallpaperStore store) =>
+        (System.Collections.IDictionary)(typeof(AppWallpaperStore)
+            .GetField("_sessionEntries", System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(store) ?? throw new InvalidOperationException("Missing session entries."));
+
+    private static int SessionValidationCount(AppWallpaperStore store, int revision)
+    {
+        object entry = SessionEntries(store)[revision]
+            ?? throw new InvalidOperationException($"Missing session revision {revision}.");
+        return (int)(entry.GetType().GetField("ValidationCount", System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic)?.GetValue(entry) ?? 0);
     }
 
     private static async Task<byte[]> ReadAllBytesAsync(Stream stream)

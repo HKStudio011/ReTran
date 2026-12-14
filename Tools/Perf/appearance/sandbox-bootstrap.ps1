@@ -1,5 +1,8 @@
 $ErrorActionPreference = 'Continue'
 $evidence = 'C:\Evidence'
+if (Test-Path (Join-Path $evidence 'enable-whatsnew-smoke')) {
+    $env:RETRAN_WHATSNEW_SMOKE_CONTROL = Join-Path $evidence 'whatsnew-smoke-control.json'
+}
 $profileRoot = Join-Path $env:LOCALAPPDATA 'ReTran'
 New-Item -ItemType Directory -Force $profileRoot | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $evidence 'core') | Out-Null

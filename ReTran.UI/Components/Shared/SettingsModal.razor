@@ -11,7 +11,7 @@
 {
     <div class="rt-backdrop open rt-settings-backdrop" @onclick="CloseAsync"></div>
     <section class="rt-settings-modal open" role="dialog" aria-modal="true"
-             aria-labelledby="settings-modal-title" tabindex="-1"
+             aria-labelledby="settings-modal-title" tabindex="-1" inert="@(Suspended ? "true" : null)"
              @ref="_dialogRef" @onkeydown="OnDialogKeyDown">
         <header class="rt-settings-modal-head">
             <h2 id="settings-modal-title">@(L["deck.settings.title"])</h2>
@@ -59,6 +59,9 @@
 
     /// <summary>Gets or sets whether the dialog is visible. Lấy hoặc đặt trạng thái hiển thị của dialog.</summary>
     [Parameter] public bool Open { get; set; }
+
+    /// <summary>Gets or sets whether a higher-priority modal makes this dialog inert and releases its focus trap. Lấy hoặc đặt trạng thái modal ưu tiên cao hơn làm dialog này inert và nhả focus trap.</summary>
+    [Parameter] public bool Suspended { get; set; }
 
     /// <summary>Gets or sets the explicit connected trigger to refocus after closing. Lấy hoặc đặt trigger còn kết nối cần focus lại sau khi đóng.</summary>
     [Parameter] public ElementReference? ReturnFocus { get; set; }
@@ -108,10 +111,11 @@
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (_disposed) return;
-        if (Open && !_trapActive && !_trapPending) await InitializeFocusTrapAsync();
-        else if (!Open && (_trapActive || _trapPending)) await ReleaseFocusTrapAsync();
+        if (Open && !Suspended && !_trapActive && !_trapPending) await InitializeFocusTrapAsync();
+        else if ((!Open || Suspended) && (_trapActive || _trapPending)) await ReleaseFocusTrapAsync();
 
-        if (_pendingTabFocus is int index)
+        if (Suspended) _pendingTabFocus = null;
+        else if (_pendingTabFocus is int index)
         {
             _pendingTabFocus = null;
             try { await _tabRefs[index].FocusAsync(); }
@@ -129,12 +133,12 @@
         try
         {
             await Js.TrapFocusAsync(_dialogRef, ownerId);
-            if (revision != _trapRevision || !Open || _disposed)
+            if (revision != _trapRevision || !Open || Suspended || _disposed)
             {
                 // A late completion still owns a JS session and must release exactly that owner.
                 try { await Js.ReleaseFocusAsync(ownerId); }
                 catch (Exception) { /* The module may already be unavailable during teardown. */ }
-                if (!Open || _disposed) await RestoreReturnFocusAsync();
+                if (!Suspended && (!Open || _disposed)) await RestoreReturnFocusAsync();
                 return;
             }
             _activeFocusOwner = ownerId;
@@ -162,7 +166,7 @@
         if (ownerId is null) return;
         try { await Js.ReleaseFocusAsync(ownerId); }
         catch (Exception) { /* The module may already be unavailable during teardown. */ }
-        if (revision == _trapRevision && !Open && !_disposed)
+        if (revision == _trapRevision && !Open && !Suspended && !_disposed)
             await RestoreReturnFocusAsync(returnFocus);
     }
 

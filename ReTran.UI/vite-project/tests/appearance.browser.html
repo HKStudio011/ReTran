@@ -13,6 +13,15 @@
         <span id="appearance-result-text">Translated result text</span>
       </div>
     </section>
+    <header id="material-topbar" class="rt-topbar">ReTran</header>
+    <section id="material-shell" class="rt-shell">
+      <div id="material-panel" class="rt-panel">
+        <input id="material-input" class="rt-input" value="opaque well">
+        <select id="material-select" class="rt-input"><option>Opaque menu</option></select>
+      </div>
+    </section>
+    <section id="material-settings" class="rt-settings-modal">Settings</section>
+    <aside id="material-profiles" class="rt-sheet open">Profiles</aside>
   </main>
   <pre id="results">RUNNING</pre>
   <script type="module">
@@ -145,6 +154,44 @@
       module.disposeAppearance();
     }
 
+    async function materialSurfacesContract() {
+      const module = await import('/ReTran.UI/wwwroot/build/assets/main.js');
+      const ids = ['material-topbar', 'material-shell', 'material-panel', 'material-settings', 'material-profiles'];
+      const alpha = style => {
+        const channels = style.backgroundColor.match(/[\d.]+/g)?.map(Number) ?? [];
+        return channels.length === 4 ? channels[3] : 1;
+      };
+      module.applyAppearance({ glass: 'frosted', strength: 60, fit: 'fill', opacity: 25, fade: true });
+      for (const id of ids) {
+        const style = getComputedStyle(document.getElementById(id));
+        assert(Math.abs(alpha(style) - 0.7) < 0.02,
+          `${id} Frosted background alpha ${alpha(style)} != 0.7`);
+        assert(style.backdropFilter.includes('blur'), `${id} must use the shared Frosted backdrop token`);
+      }
+      for (const id of ['material-input', 'material-select']) {
+        const style = getComputedStyle(document.getElementById(id));
+        assert(alpha(style) === 1, `${id} must keep an opaque well background`);
+      }
+
+      module.applyAppearance({ glass: 'transparent', strength: 40, fit: 'fill', opacity: 25, fade: true });
+      for (const id of ids) {
+        const style = getComputedStyle(document.getElementById(id));
+        assert(Math.abs(alpha(style) - 0.8) < 0.02,
+          `${id} Transparent background alpha ${alpha(style)} != 0.8`);
+        assert(style.backdropFilter === 'none', `${id} Transparent must not blur its backdrop`);
+      }
+      module.applyAppearance({ glass: 'off', strength: 60, fit: 'fill', opacity: 25, fade: true });
+      for (const id of ids) {
+        const style = getComputedStyle(document.getElementById(id));
+        assert(style.backdropFilter === 'none', `${id} Off must remove backdrop blur`);
+      }
+      for (const id of ['material-panel', 'material-settings', 'material-profiles']) {
+        assert(alpha(getComputedStyle(document.getElementById(id))) === 1,
+          `${id} Off must restore its opaque panel surface`);
+      }
+      module.disposeAppearance();
+    }
+
     async function disposalTerminalContract() {
       const module = await import('/ReTran.UI/wwwroot/build/assets/main.js');
       let created = 0;
@@ -206,6 +253,7 @@
       if (testCase.startsWith('theme-')) completed = await themeContract();
       else if (testCase === 'wallpaper') await wallpaperContract();
       else if (testCase === 'preview') await previewContract();
+      else if (testCase === 'material-surfaces') await materialSurfacesContract();
       else if (testCase === 'disposal-terminal') await disposalTerminalContract();
       else if (testCase === 'ownership-stream-race') await ownershipStreamRaceContract();
       else if (testCase === 'ownership-clear-race') await ownershipClearRaceContract();

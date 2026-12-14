@@ -47,6 +47,9 @@ function clamp(value: number, fallback: number, minimum: number, maximum: number
 /**
  * Applies Glass and wallpaper tokens only; theme-manager remains the sole owner of data-theme
  * and the retran-theme localStorage preference.
+ *
+ * @param state Appearance values to sanitize and expose as CSS attributes/tokens.
+ * @param owner Monotonically increasing Settings owner ID; an older owner is rejected and omitted ownership means the shell.
  */
 export function applyAppearance(state: AppearanceCssState, owner?: number): void {
   if (!claimAppearanceOwner(owner)) return;
@@ -81,6 +84,10 @@ function installWallpaper(url: string, revision: number): void {
 /**
  * Reads one prepared PNG stream into a Blob URL. A superseded asynchronous read disposes its own
  * new URL and leaves the latest visible wallpaper untouched.
+ *
+ * @param stream Prepared PNG stream supplied by the App-owned wallpaper store.
+ * @param revision Appearance revision exposed with the installed wallpaper.
+ * @param owner Monotonically increasing Settings owner ID; stale owners and post-disposal reads never install a URL.
  */
 export async function setWallpaper(
   stream: DotNetStreamReference,
@@ -98,7 +105,12 @@ export async function setWallpaper(
   installWallpaper(nextUrl, revision);
 }
 
-/** Clears the active wallpaper and revokes its object URL without changing Glass or theme. */
+/**
+ * Clears the active wallpaper and revokes its object URL without changing Glass or theme.
+ * Also invalidates an in-flight stream so its late completion cannot reinstall stale wallpaper.
+ *
+ * @param owner Monotonically increasing Settings owner ID; an older owner cannot clear newer wallpaper.
+ */
 export function clearWallpaper(owner?: number): void {
   if (!claimAppearanceOwner(owner)) return;
   wallpaperGeneration++;
