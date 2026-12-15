@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using ReTran.Core.Capture;
+using ReTran.Core.Capture.Hook;
 using ReTran.Core.Cli;
 using ReTran.Core.Ocr;
 using ReTran.Core.OcrClient;
@@ -27,6 +28,20 @@ public class OcrLoopTests
             int call = Interlocked.Increment(ref _calls);
             return _onCall(call, ct);
         }
+    }
+
+    private sealed class ThrowingHookSource : ICaptureSource
+    {
+        private readonly HookCaptureException _exception;
+
+        public ThrowingHookSource(HookCaptureException exception) => _exception = exception;
+
+        public CaptureTarget Target { get; } = new HookTarget(123, 0x123);
+        public event EventHandler<FrameArrivedEventArgs>? FrameArrived { add { } remove { } }
+        public bool IsRunning { get; private set; }
+        public void Start() => throw _exception;
+        public void Stop() => IsRunning = false;
+        public void Dispose() { }
     }
 
     private static JsonObject SpotResult(params string[] texts)
@@ -253,5 +268,37 @@ public class OcrLoopTests
         Assert.Contains("sidecar lost", stderr.ToString(), StringComparison.OrdinalIgnoreCase);
         Assert.Empty(stdout.Snapshot());
         Assert.False(source.IsRunning);
+    }
+
+    [Fact]
+    public async Task RunAsync_HookCaptureException_PreservesTypedFatalReason()
+    {
+        var options = new OcrLoopOptions(true, 0, 0x123, Fps: 60, MaxFrames: 0);
+        using var source = new ThrowingHookSource(
+            new HookCaptureException("consent-denied", "permit was revoked"));
+        var pipeline = new OcrPipeline(new FakeRpc(), new OcrDiff());
+        var stdout = new SyncTextWriter();
+        var stderr = new StringWriter();
+        var fatalReasons = new List<string>();
+
+        int exit = await OcrLoop.RunAsync(
+            options, source, pipeline, new JsonLinesSink(stdout), stderr, CancellationToken.None,
+            fatalReasons.Add, OcrTestSupport.UniqueOcrShmName("loop-hook-fatal"));
+
+        Assert.Equal(1, exit);
+        Assert.Equal("capture-error:consent-denied", Assert.Single(fatalReasons));
+        Assert.Contains("permit was revoked", stderr.ToString(), StringComparison.Ordinal);
+        Assert.Empty(stdout.Snapshot());
+        Assert.False(source.IsRunning);
+    }
+
+    [Fact]
+    public void TryParse_StandaloneHookFlag_IsRejectedWithoutPermitBypass()
+    {
+        OcrLoopOptions? options = OcrLoop.TryParse(
+            ["--hook", "123", "--hwnd", "0x123"], 3, out string? error);
+
+        Assert.Null(options);
+        Assert.Contains("--hook", error, StringComparison.Ordinal);
     }
 }

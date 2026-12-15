@@ -4,8 +4,8 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 /// <summary>
-/// Builds stable translation-context keys from a monitor index or a window handle.
-/// Xây key ngữ cảnh dịch thuật ổn định từ chỉ số màn hình hoặc handle cửa sổ.
+/// Builds stable translation-context keys from a monitor index, window handle, or process ID.
+/// Xây key ngữ cảnh dịch thuật ổn định từ chỉ số màn hình, handle cửa sổ hoặc process ID.
 /// </summary>
 /// <remarks>
 /// Keys follow the plan's content-context scheme: <c>screen:N</c> for full-screen
@@ -51,13 +51,36 @@ public static class ContextKey
                 return "unknown";
             }
 
-            return (Process.GetProcessById((int)pid).ProcessName + ".exe").ToLowerInvariant();
+            return FromProcess((int)pid);
         }
         catch (Exception)
         {
             // Any failure (dead/exited process, access denied, invalid handle) degrades to
             // "unknown" so the display path never crashes. Mọi lỗi (process đã tắt, từ chối
             // truy cập, handle không hợp lệ) đều hạ cấp xuống "unknown" để path hiển thị không crash.
+            return "unknown";
+        }
+    }
+
+    /// <summary>
+    /// Returns the context key for a process: its name with a <c>.exe</c> suffix.
+    /// Trả về key ngữ cảnh cho một process: tên process kèm hậu tố <c>.exe</c>.
+    /// </summary>
+    /// <param name="processId">Live process identifier. ID của process đang chạy.</param>
+    /// <returns>
+    /// Lowercase process name such as <c>game.exe</c>, or <c>unknown</c> when the process
+    /// does not exist or cannot be inspected. Tên process dạng chữ thường như <c>game.exe</c>,
+    /// hoặc <c>unknown</c> khi process không tồn tại hoặc không thể tra cứu.
+    /// </returns>
+    public static string FromProcess(int processId)
+    {
+        try
+        {
+            using Process process = Process.GetProcessById(processId);
+            return (process.ProcessName + ".exe").ToLowerInvariant();
+        }
+        catch (Exception)
+        {
             return "unknown";
         }
     }
