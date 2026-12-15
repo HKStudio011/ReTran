@@ -62,3 +62,9 @@
 - **Decision:** `Tools/Hook/BuildHook.ps1` builds/copies the DLL to ignored Core native staging. CI/release call it explicitly; .NET unit tests do not require Cargo. Release merge requires `native/retran_hook.dll` and checks its x64 machine type.
 - **Rationale:** Local C# development stays fast and non-invasive while packaged artifacts cannot silently omit the hook.
 - **Alternatives rejected:** Running Cargo from every `dotnet build`; committing DLL binaries; downloading a hook DLL at runtime; allowing a missing DLL in release.
+
+## Decision 11 — PID-stable control bootstrap
+
+- **Decision:** Control mapping/event names contain only the PID. They carry the current session generation and nonce in their validated header. Frame mapping/event names contain both session and frame-map generations.
+- **Rationale:** `CreateRemoteThread + LoadLibraryW` gives `DllMain` no generation argument. A PID-stable control object is discoverable by the DLL on first load and wakes the dormant worker on reattach. Core uses the session mutex to increment the last generation safely and resets control only after the old backend is dormant; the nonce prevents stale-session acceptance and dual-generation frame names prevent stale map reuse.
+- **Alternatives rejected:** Guessing/enumerating generation values; an exported start function plus remote address resolution (more injection surface and pointer-lifetime complexity); a generation-named control object with no bootstrap channel.

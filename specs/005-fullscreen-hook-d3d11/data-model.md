@@ -62,7 +62,7 @@ The identity is re-read for Start. The prepared source owns a process handle so 
 
 | Field | Type | Validation / semantics |
 |---|---|---|
-| `Generation` | `u64` | Nonzero and incremented for every new hook session |
+| `Generation` | `u64` | Nonzero; read from the PID-stable control and incremented with checked arithmetic for every reattach; starts at 1 for a new control object |
 | `Nonce` | 128 bits | Cryptographically random; must match control/frame headers |
 | `CaptureFps` | `u32` | Existing Core range 1–60; default 10 |
 | `RequestedState` | `u32` | `0=Disabled`, `1=Enabled`, `2=Stop` |

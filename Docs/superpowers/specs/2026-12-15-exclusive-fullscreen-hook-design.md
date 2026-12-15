@@ -122,12 +122,14 @@ Game thoát thì OS thu hồi DLL/resources. Core phát hiện qua process handl
 
 Core tạo các object theo PID với random session nonce trước injection:
 
-- control mapping: protocol version, nonce, PID, HWND, capture FPS, requested state, heartbeat và terminal status;
-- frame mapping: fixed-size header + ba frame slots;
+- control mapping/event có tên ổn định theo PID: protocol version, session generation, nonce, PID, HWND, capture FPS, requested state, heartbeat và terminal status;
+- frame mapping/event có tên chứa cả session generation và frame-map generation: fixed-size header + ba frame slots;
 - named event báo frame và control state, có wait timeout;
-- named mutex chống hai active session cùng process.
+- named mutex theo PID chống hai active session cùng process.
 
-Object ACL chỉ cho current user/process cần thiết. Tên object có version và PID, nhưng nonce trong header ngăn session cũ bị nhầm với session mới khi PID reuse. Cả Rust và C# validate magic, ABI version, header size, dimensions, row pitch, payload length và integer overflow trước khi đọc/ghi pixel.
+Control mapping/event ổn định theo PID là bootstrap mà `LoadLibraryW` có thể tìm thấy mà không cần exported start API. Core giữ session mutex, đọc generation hợp lệ cuối rồi tăng bằng checked arithmetic (object mới bắt đầu 1), tạo nonce mới, reset control khi backend cũ đã dormant và signal control event. DLL lần đầu mở object bằng PID; DLL dormant được đánh thức bằng cùng event, validate generation/nonce mới và không cài thêm detour. Object frame dùng cả hai generation để không reopen nhầm mapping cũ cùng kích thước.
+
+Object ACL chỉ cho current user/process cần thiết. Nonce trong header ngăn session cũ bị nhầm với session mới khi PID reuse. Cả Rust và C# validate magic, ABI version, header size, dimensions, row pitch, payload length và integer overflow trước khi đọc/ghi pixel.
 
 ### 7.2 Frame ring
 

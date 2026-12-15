@@ -15,7 +15,7 @@ description: "Task list for Exclusive Fullscreen Hook — D3D11 Vertical Slice"
 
 **Purpose**: Establish the approved Rust build boundary without changing production behavior
 
-- [ ] T001 After separate Rust toolchain approval, record `rustc --version`/`cargo --version`, then scaffold the `windows`-only cdylib in `ReTran.OCR/hook/Cargo.toml`, `ReTran.OCR/hook/rust-toolchain.toml`, `ReTran.OCR/hook/src/lib.rs`, generate `ReTran.OCR/hook/Cargo.lock`, ignore `ReTran.OCR/hook/target/` and `ReTran.Core/native/retran_hook.dll` in `.gitignore`, and prove the empty crate with `cargo test --locked`
+- [x] T001 After separate Rust toolchain approval, record `rustc --version`/`cargo --version`, then scaffold the `windows`-only cdylib in `ReTran.OCR/hook/Cargo.toml`, `ReTran.OCR/hook/rust-toolchain.toml`, `ReTran.OCR/hook/src/lib.rs`, generate `ReTran.OCR/hook/Cargo.lock`, ignore `ReTran.OCR/hook/target/` and `ReTran.Core/native/retran_hook.dll` in `.gitignore`, and prove the empty crate with `cargo test --locked`
 
 ---
 
@@ -25,43 +25,43 @@ description: "Task list for Exclusive Fullscreen Hook — D3D11 Vertical Slice"
 
 ### Rust ABI producer tests
 
-- [ ] T002 Add failing tests in `ReTran.OCR/hook/src/protocol.rs` and `ReTran.OCR/hook/src/ring.rs` for `layout_matches_abi_v1`, checked resize arithmetic, `Free→Writing→Ready→Reading→Free`, full-ring drop without reclaiming `Reading`, sequence wrap rejection, and the deterministic 2×2 vector consumed from `ReTran.OCR/hook/src/bin/abi_vector.rs`; run Cargo RED
+- [x] T002 Add failing tests in `ReTran.OCR/hook/src/protocol.rs` and `ReTran.OCR/hook/src/ring.rs` for `layout_matches_abi_v1`, checked resize arithmetic, `Free→Writing→Ready→Reading→Free`, full-ring drop without reclaiming `Reading`, sequence wrap rejection, and the deterministic 2×2 vector consumed from `ReTran.OCR/hook/src/bin/abi_vector.rs`; run Cargo RED
 
 ### Rust ABI producer implementation
 
-- [ ] T003 Implement ABI v1 constants/validation and the SPSC producer in `ReTran.OCR/hook/src/protocol.rs`, `ReTran.OCR/hook/src/ring.rs`, and `ReTran.OCR/hook/src/bin/abi_vector.rs` according to `contracts/hook-abi.md`; cite and implement `FrameMapHeader.Magic`, `FrameMapHeader.AbiVersion`, `FrameMapHeader.HeaderBytes`, `FrameMapHeader.Generation`, `FrameMapHeader.Nonce`, `FrameMapHeader.Width`, `FrameMapHeader.Height`, `FrameMapHeader.Stride`, `FrameMapHeader.Format`, `FrameMapHeader.SlotCount`, `FrameMapHeader.SlotHeaderBytes`, `FrameMapHeader.SlotStrideBytes`, `FrameMapHeader.MappingBytes`, `FrameSlotHeader.Sequence`, `FrameSlotHeader.State`, `FrameSlotHeader.Format`, `FrameSlotHeader.Width`, `FrameSlotHeader.Height`, `FrameSlotHeader.Stride`, `FrameSlotHeader.PayloadBytes`, `FrameSlotHeader.TimestampQpc`, and `FrameSlotHeader.PayloadOffset` exactly as `data-model.md`; generate and commit the intentional golden vector `ReTran.Tests/Hook/Fixtures/abi-v1-2x2.bin`, run Cargo GREEN and commit T002+T003
+- [x] T003 Implement ABI v1 constants/validation and the SPSC producer in `ReTran.OCR/hook/Cargo.toml` (add `rlib` beside `cdylib` for library reuse), `ReTran.OCR/hook/src/protocol.rs`, `ReTran.OCR/hook/src/ring.rs`, and `ReTran.OCR/hook/src/bin/abi_vector.rs` according to `contracts/hook-abi.md`; cite and implement `FrameMapHeader.Magic`, `FrameMapHeader.AbiVersion`, `FrameMapHeader.HeaderBytes`, `FrameMapHeader.Generation`, `FrameMapHeader.Nonce`, `FrameMapHeader.Width`, `FrameMapHeader.Height`, `FrameMapHeader.Stride`, `FrameMapHeader.Format`, `FrameMapHeader.SlotCount`, `FrameMapHeader.SlotHeaderBytes`, `FrameMapHeader.SlotStrideBytes`, `FrameMapHeader.MappingBytes`, `FrameSlotHeader.Sequence`, `FrameSlotHeader.State`, `FrameSlotHeader.Format`, `FrameSlotHeader.Width`, `FrameSlotHeader.Height`, `FrameSlotHeader.Stride`, `FrameSlotHeader.PayloadBytes`, `FrameSlotHeader.TimestampQpc`, and `FrameSlotHeader.PayloadOffset` exactly as `data-model.md`; generate and commit the intentional golden vector `ReTran.Tests/Hook/Fixtures/abi-v1-2x2.bin`, run Cargo GREEN and commit T002+T003
 
 ### C# ABI consumer tests
 
-- [ ] T004 Add failing `AbiVector_MatchesRustFixture`, malformed version/dimensions/stride/payload/overflow rejection, latest-ready selection, stale/duplicate discard, owned-pixel copy, slot-free, and `Reading` protection tests in `ReTran.Tests/Hook/HookProtocolTests.cs` and `ReTran.Tests/Hook/HookFrameRingTests.cs`, reading the shared `ReTran.Tests/Hook/Fixtures/abi-v1-2x2.bin`; run focused C# RED
+- [x] T004 Add failing `AbiVector_MatchesRustFixture`, malformed version/dimensions/stride/payload/overflow rejection, latest-ready selection, stale/duplicate discard, owned-pixel copy, slot-free, and `Reading` protection tests in `ReTran.Tests/Hook/HookProtocolTests.cs` and `ReTran.Tests/Hook/HookFrameRingTests.cs`, reading the shared `ReTran.Tests/Hook/Fixtures/abi-v1-2x2.bin`; run focused C# RED
 
 ### C# ABI consumer implementation
 
-- [ ] T005 Implement checked layout parsing and latest-ready consumption in `ReTran.Core/Capture/Hook/HookProtocol.cs` and `ReTran.Core/Capture/Hook/HookFrameRing.cs`, covering every constrained header/slot field in `data-model.md` and producing the same 2×2 vector assertions as Rust; run focused C# GREEN and commit T004+T005
+- [x] T005 Implement checked layout parsing and latest-ready consumption in `ReTran.Core/Capture/Hook/HookProtocol.cs` and `ReTran.Core/Capture/Hook/HookFrameRing.cs`, covering every constrained header/slot field in `data-model.md` and producing the same 2×2 vector assertions as Rust; run focused C# GREEN and commit T004+T005
 
 ### Allowlist persistence tests
 
-- [ ] T006 [P] Add failing grant/check/list/revoke, path-case normalization, exact 64-lowercase-hex hash mismatch, changed-hash deny, migration-on-temp-SQLite, and revoke-preserves-translations tests in `ReTran.Tests/Hook/HookAllowlistTests.cs`; run RED
+- [x] T006 [P] Add failing grant/check/list/revoke, path-case normalization, exact 64-lowercase-hex hash mismatch, changed-hash deny, migration-on-temp-SQLite, and revoke-preserves-translations tests in `ReTran.Tests/Hook/HookAllowlistTests.cs`; run RED
 
 ### Allowlist persistence implementation
 
-- [ ] T007 [P] Implement `HookAllowlistEntry.Id`, `HookAllowlistEntry.PathKey`, `HookAllowlistEntry.ExecutablePath`, `HookAllowlistEntry.Sha256`, `HookAllowlistEntry.DisplayName`, `HookAllowlistEntry.ConsentedAtUtc`, and `HookAllowlistEntry.Enabled` exactly as `data-model.md` in `ReTran.App/Data/HookAllowlistEntry.cs`, `ReTran.App/Data/RetranDbContext.cs`, and `ReTran.App/Services/HookAllowlist.cs`, generate the EF `AddHookAllowlist` migration under `ReTran.App/Migrations/` with the existing `dotnet ef` 10.0.5 tool, register the singleton in `ReTran.App/MauiProgram.cs`, run GREEN, and commit T006+T007
+- [x] T007 [P] Implement `HookAllowlistEntry.Id`, `HookAllowlistEntry.PathKey`, `HookAllowlistEntry.ExecutablePath`, `HookAllowlistEntry.Sha256`, `HookAllowlistEntry.DisplayName`, `HookAllowlistEntry.ConsentedAtUtc`, and `HookAllowlistEntry.Enabled` exactly as `data-model.md` in `ReTran.App/Data/HookAllowlistEntry.cs`, `ReTran.App/Data/RetranDbContext.cs`, and `ReTran.App/Services/HookAllowlist.cs`, generate the EF `AddHookAllowlist` migration under `ReTran.App/Migrations/` with the existing `dotnet ef` 10.0.5 tool, register the singleton in `ReTran.App/MauiProgram.cs`, run GREEN, and commit T006+T007
 
-### Inspection and consent-channel tests
+### Inspection and permit tests
 
-- [ ] T008 [P] Add failing `Inspect_DoesNotInject`, `Authorize_DoesNotInjectOrMutateOcr`, invalid HWND/PID, dead PID/PID reuse, architecture/access failure, exact `hook.authorize`/`hook.revoke` wire shapes, nonzero permit, `BindAfter60Seconds_Denies`, `BoundPermit_DoesNotExpireDuringSession`, duplicate-bind, identity mismatch, malformed permit, and revoke deny tests in `ReTran.Tests/Hook/HookSessionManagerTests.cs`; assert every deny has zero injector calls and no nested Core→App consent call, then run RED
+- [x] T008 [P] Add failing `Inspect_DoesNotInject`, `Authorize_DoesNotInjectOrMutateOcr`, invalid HWND/PID, dead PID/PID reuse, architecture/access failure, exact `hook.authorize`/`hook.revoke` wire shapes, nonzero permit, `BindAfter60Seconds_Denies`, `BoundPermit_DoesNotExpireDuringSession`, duplicate-bind, identity mismatch, malformed permit, and revoke deny tests in `ReTran.Tests/Hook/HookSessionManagerTests.cs`; assert every deny has zero injector calls and no nested Core→App consent call, then run RED
 
-### Inspection and consent-channel implementation
+### Inspection and permit implementation
 
-- [ ] T009 [P] Implement `HookTarget.ProcessId`, `HookTarget.Hwnd`, `HookProcessIdentity.ProcessId`, `HookProcessIdentity.Hwnd`, `HookProcessIdentity.ExecutablePath`, `HookProcessIdentity.Sha256`, `HookProcessIdentity.DisplayName`, `HookConsentPermit.PermitId`, `HookConsentPermit.ProcessId`, `HookConsentPermit.Hwnd`, `HookConsentPermit.PathKey`, `HookConsentPermit.Sha256`, `HookConsentPermit.IssuedAtUtc`, `HookConsentPermit.ExpiresAtUtc`, `HookConsentPermit.Bound`, and `HookConsentPermit.Revoked` exactly as `data-model.md`, plus `HookCaptureException`, `ICaptureFailureSource`/`CaptureFailedEventArgs`, and inspect/authorize/revoke/prepare orchestration in `ReTran.Core/Capture/ICaptureSource.cs`, `ReTran.Core/Capture/Hook/HookProcessIdentity.cs`, `HookProcessInspector.cs`, `HookConsentPermit.cs`, and `HookSessionManager.cs`; register `hook.inspect`, `hook.authorize`, and `hook.revoke` in `ReTran.Core/Program.cs`, run GREEN, and commit T008+T009
+- [x] T009 [P] Implement `HookTarget.ProcessId`, `HookTarget.Hwnd`, `HookProcessIdentity.ProcessId`, `HookProcessIdentity.Hwnd`, `HookProcessIdentity.ExecutablePath`, `HookProcessIdentity.Sha256`, `HookProcessIdentity.DisplayName`, `HookConsentPermit.PermitId`, `HookConsentPermit.ProcessId`, `HookConsentPermit.Hwnd`, `HookConsentPermit.PathKey`, `HookConsentPermit.Sha256`, `HookConsentPermit.IssuedAtUtc`, `HookConsentPermit.ExpiresAtUtc`, `HookConsentPermit.Bound`, and `HookConsentPermit.Revoked` exactly as `data-model.md`, plus `HookCaptureException`, `ICaptureFailureSource`/`CaptureFailedEventArgs`, and inspect/authorize/revoke/permit-bind orchestration in `ReTran.Core/Capture/ICaptureSource.cs`, `ReTran.Core/Capture/Hook/HookProcessIdentity.cs`, `HookProcessInspector.cs`, `HookConsentPermit.cs`, and `HookSessionManager.cs`; register `hook.inspect`, `hook.authorize`, and `hook.revoke` in `ReTran.Core/Program.cs`, run GREEN, and commit T008+T009
 
 ### PipelineHost hook authorization tests
 
-- [ ] T010 Add failing `HookStart_BindsPermitBeforeOcrMutationWithoutNestedRpc`, missing/expired/used/revoked permit denial, valid prepared-source handoff, later-OCR-failure disposal+permit release, PID/HWND/permit parse validation, process-name context, no standalone CLI hook bypass, early typed fatal-reason preservation, and `LateHookFailure_PublishesTypedReasonAndCancelsLoops` tests in `ReTran.Tests/PipelineHostTests.cs`, `ReTran.Tests/OcrLoopTests.cs`, and `ReTran.Tests/ContextKeyTests.cs`; run RED
+- [x] T010 Add failing `HookStart_BindsPermitBeforeOcrMutationWithoutNestedRpc`, missing/expired/used/revoked permit denial, valid prepared-source handoff, later-OCR-failure disposal+permit release, PID/HWND/permit parse validation, process-name context, no standalone CLI hook bypass, early typed fatal-reason preservation, and `LateHookFailure_PublishesTypedReasonAndCancelsLoops` tests in `ReTran.Tests/PipelineHostTests.cs`, `ReTran.Tests/OcrLoopTests.cs`, and `ReTran.Tests/ContextKeyTests.cs`; run RED
 
 ### PipelineHost hook authorization implementation
 
-- [ ] T011 Add the optional prepared-hook factory and `HookTarget` + permit flow to `ReTran.Core/Serve/PipelineHost.cs` before OCR mutation with disposal+permit release on every later failure, subscribe/unsubscribe `ICaptureFailureSource.Failed` so late errors publish once and cancel both loops, add `ContextKey.FromProcess` in `ReTran.Core/Serve/ContextKey.cs`, preserve `HookCaptureException` reasons in `ReTran.Core/Cli/OcrLoop.cs`, keep Screen/Window behavior unchanged, run GREEN, and commit T010+T011
+- [x] T011 Keep production fail-closed when the prepared-hook factory is absent (default wiring remains T016); add the optional prepared-hook factory and `HookTarget` + permit flow to `ReTran.Core/Serve/PipelineHost.cs` before OCR mutation with disposal+permit release on every later failure, subscribe/unsubscribe `ICaptureFailureSource.Failed` so late errors publish once and cancel both loops, add `ContextKey.FromProcess` in `ReTran.Core/Serve/ContextKey.cs`, preserve `HookCaptureException` reasons in `ReTran.Core/Cli/OcrLoop.cs`, keep Screen/Window behavior unchanged, run GREEN, and commit T010+T011
 
 **Checkpoint**: Both ABI sides, durable allowlist, fail-closed identity/consent, and PipelineHost handoff pass without a native detour or real injection
 
@@ -75,7 +75,7 @@ description: "Task list for Exclusive Fullscreen Hook — D3D11 Vertical Slice"
 
 ### D3D11 fixture baseline
 
-- [ ] T012 [US1] Create the dependency-free-except-`windows` renderer in `ReTran.OCR/hook/src/bin/d3d11_fixture.rs` with windowed/exclusive modes, `Present`/`Present1` selection, deterministic BGRA color+sequence frames, resize/device-error controls, and a local JSON report; build/run it without ReTran and commit the self-checking fixture
+- [x] T012 [US1] Create the dependency-free-except-`windows` renderer in `ReTran.OCR/hook/src/bin/d3d11_fixture.rs` with windowed/exclusive modes, `Present`/`Present1` selection, deterministic BGRA color+sequence frames, resize/device-error controls, and a local JSON report; build/run it without ReTran and commit the self-checking fixture
 
 ### D3D11 backend tests
 
@@ -83,7 +83,7 @@ description: "Task list for Exclusive Fullscreen Hook — D3D11 Vertical Slice"
 
 ### D3D11 backend implementation
 
-- [ ] T014 [US1] Implement minimal DllMain/session worker, in-process vtable discovery, consented-HWND filtering, original-preserving Present/Present1/ResizeBuffers detours, three-slot staging+event-query readback, and control handshake in `ReTran.OCR/hook/src/dll.rs`, `control.rs`, and `d3d11.rs`; enforce `BackendApi`/`BackendState`/`TerminalStatus` from `data-model.md`, run Cargo GREEN, and commit T013+T014
+- [ ] T014 [US1] Implement minimal DllMain/session worker, in-process vtable discovery, consented-HWND filtering, original-preserving Present/Present1/ResizeBuffers detours, three-slot staging+event-query readback, and PID-stable bootstrap/control handshake in `ReTran.OCR/hook/src/dll.rs`, `control.rs`, and `d3d11.rs`; enforce `BackendApi`/`BackendState`/`TerminalStatus` from `data-model.md`, run Cargo GREEN, and commit T013+T014
 
 ### Core live-source tests
 
@@ -91,15 +91,15 @@ description: "Task list for Exclusive Fullscreen Hook — D3D11 Vertical Slice"
 
 ### Core live-source implementation
 
-- [ ] T016 [US1] Implement ACL/generation named objects and resize handshake in `ReTran.Core/Capture/Hook/HookSharedMemory.cs`, covering `HookSessionControl.Generation`, `HookSessionControl.Nonce`, `HookSessionControl.CaptureFps`, `HookSessionControl.RequestedState`, `HookSessionControl.BackendApi`, `HookSessionControl.BackendState`, `HookSessionControl.TerminalStatus`, `HookSessionControl.RequiredWidth`, `HookSessionControl.RequiredHeight`, `HookSessionControl.FrameMapGeneration`, `HookSessionControl.FrameMapReady`, `HookSessionControl.CoreHeartbeatQpc`, `HookSessionControl.HookHeartbeatQpc`, and `HookSessionControl.LastErrorHResult` exactly as `data-model.md`; implement checked `CreateRemoteThread+LoadLibraryW` with timeout/late-load disabled-state handling in `ProcessInjector.cs`, final identity/bound-permit revalidation and the `ICaptureSource`/`ICaptureFailureSource` reader/lifecycle in `HookCaptureSource.cs`, and the self-checked Cargo→staging build in `Tools/Hook/BuildHook.ps1`; run unit GREEN then windowed fixture pixel/sequence tests and commit T015+T016
+- [ ] T016 [US1] Complete `HookSessionManager.PrepareSourceAsync` and default PipelineHost wiring alongside the real source; implement ACL, PID-stable bootstrap control objects, dual-generation frame objects and resize handshake in `ReTran.Core/Capture/Hook/HookSharedMemory.cs`, covering `HookSessionControl.Generation`, `HookSessionControl.Nonce`, `HookSessionControl.CaptureFps`, `HookSessionControl.RequestedState`, `HookSessionControl.BackendApi`, `HookSessionControl.BackendState`, `HookSessionControl.TerminalStatus`, `HookSessionControl.RequiredWidth`, `HookSessionControl.RequiredHeight`, `HookSessionControl.FrameMapGeneration`, `HookSessionControl.FrameMapReady`, `HookSessionControl.CoreHeartbeatQpc`, `HookSessionControl.HookHeartbeatQpc`, and `HookSessionControl.LastErrorHResult` exactly as `data-model.md`; implement checked `CreateRemoteThread+LoadLibraryW` with timeout/late-load disabled-state handling in `ProcessInjector.cs`, final identity/bound-permit revalidation and the `ICaptureSource`/`ICaptureFailureSource` reader/lifecycle in `HookCaptureSource.cs`, and the self-checked Cargo→staging build in `Tools/Hook/BuildHook.ps1`; run unit GREEN then windowed fixture pixel/sequence tests and commit T015+T016
 
 ### App pipeline contract tests
 
-- [ ] T017 [P] [US1] Add failing `HookStart_ChecksAllowlistBeforeAuthorize`, `HookStart_SendsProcessIdHwndAndPermit`, early inspect/precheck, allowlist re-check plus authorize after local-LLM-ready and immediately before `core.start`, malformed/missing permit deny, permit revoke on rollback, existing Screen/Window unchanged, and hook-HWND active-anchor tests in `ReTran.Tests/PipelineControllerTests.cs` and `ReTran.Tests/Architecture/UiHomeContractTests.cs`; run RED
+- [ ] T017 [P] [US1] Add failing `HookStart_ChecksAllowlistBeforeAuthorize`, `HookStart_SendsProcessIdHwndAndPermit`, early inspect/precheck, allowlist re-check plus authorize after local-LLM-ready and immediately before `core.start`, malformed/missing permit deny, permit revoke on rollback, existing Screen/Window unchanged, and hook-HWND active-anchor tests in `ReTran.Tests/PipelineControllerTests.cs` and `ReTran.Tests/Architecture/UiHomeContractTests.cs`; add concurrent allowlist serialization, tracker-clear, and unknown-path revoke regressions in `ReTran.Tests/Hook/HookAllowlistTests.cs`; run RED
 
 ### App pipeline contract implementation
 
-- [ ] T018 [P] [US1] Extend `SourceSelection.UseWindow`, `SourceSelection.Monitor`, `SourceSelection.HwndHex`, `SourceSelection.UseHook`, and `SourceSelection.ProcessId` in `ReTran.UI/Contracts/PipelineDtos.cs` exactly as `data-model.md`, implement early current-allowlist precheck, post-LLM-ready re-check plus `hook.authorize` immediately before permit start JSON, permit revoke on rollback, pending/active hook identity with matching-path cancellation/stop seams in `ReTran.App/Core/PipelineController.cs`, preserving all existing three-argument callers and Screen/Window behavior; run GREEN and commit T017+T018
+- [ ] T018 [P] [US1] Extend `SourceSelection.UseWindow`, `SourceSelection.Monitor`, `SourceSelection.HwndHex`, `SourceSelection.UseHook`, and `SourceSelection.ProcessId` in `ReTran.UI/Contracts/PipelineDtos.cs` exactly as `data-model.md`, implement early current-allowlist precheck, post-LLM-ready re-check plus `hook.authorize` immediately before permit start JSON, permit revoke on rollback, pending/active hook identity with matching-path cancellation/stop seams in `ReTran.App/Core/PipelineController.cs`, preserving all existing three-argument callers and Screen/Window behavior; serialize shared `DbContext` access with one gate and clear tracking after writes in `ReTran.App/Services/HookAllowlist.cs`, run GREEN and commit T017+T018
 
 ### D3D11 vertical-slice acceptance
 

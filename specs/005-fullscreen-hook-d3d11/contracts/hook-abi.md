@@ -10,14 +10,16 @@
 ## Names
 
 ```text
-Local\ReTran.Hook.Control.V1.<pid>.<sessionGeneration>
-Local\ReTran.Hook.ControlEvent.V1.<pid>.<sessionGeneration>
-Local\ReTran.Hook.Frames.V1.<pid>.<frameMapGeneration>
-Local\ReTran.Hook.FrameEvent.V1.<pid>.<frameMapGeneration>
+Local\ReTran.Hook.Control.V1.<pid>
+Local\ReTran.Hook.ControlEvent.V1.<pid>
+Local\ReTran.Hook.Frames.V1.<pid>.<sessionGeneration>.<frameMapGeneration>
+Local\ReTran.Hook.FrameEvent.V1.<pid>.<sessionGeneration>.<frameMapGeneration>
 Local\ReTran.Hook.SessionMutex.V1.<pid>
 ```
 
-The mutex prevents two active ReTran capture sessions in one game process. A loaded dormant DLL may wait for a future control mapping but may not install a second detour set.
+The PID-stable control mapping/event are the bootstrap channel that `LoadLibraryW` cannot otherwise provide. The DLL discovers them from its own PID; no generation is passed through `DllMain` and no exported start API is needed. Session generation and nonce live in the validated control header. Frame objects include both generations so a same-sized mapping from an older session can never be reopened accidentally.
+
+The mutex prevents two active ReTran capture sessions in one game process. A loaded dormant DLL may wait for a future control event but may not install a second detour set.
 
 ## Control mapping — 256 bytes
 
@@ -53,13 +55,21 @@ The mutex prevents two active ReTran capture sessions in one game process. A loa
 
 Enum values are defined in `data-model.md`. QPC values come from `QueryPerformanceCounter` / `Stopwatch.GetTimestamp`; each side measures timeout against its own local QPC, never wall-clock time.
 
+## Bootstrap and reattach
+
+1. Core acquires the PID session mutex before touching control state. Failure/timeout means another active owner and no control bytes are changed. An abandoned mutex may be claimed only after the old Core is confirmed dead and the old hook is dormant or its heartbeat is stale and disable completes within the bounded wait.
+2. For a new control object, Core initializes `SessionGeneration=1`. For an existing valid object, it reads the last nonzero generation and increments it with checked arithmetic; generation wrap is a protocol error. An invalid active header is never reset blindly.
+3. Core requires `BackendState=Dormant` (or no live backend), then creates a fresh nonce and replaces the complete control contents with reserved bytes zero, `RequestedState=Disabled`, `BackendState=Initializing`, and `FrameMapReady=0`. Only after the full header validates does it release-store `RequestedState=Enabled` and signal the PID-stable control event.
+4. On first load, the DLL worker opens the control mapping/event by PID. On reattach, the existing dormant worker receives that event. Both validate magic/version/PID/generation/nonce before using the session. A generation change invalidates old frame mappings and pending readbacks; detours are installed only once and remain dormant while disabled.
+5. If initialization fails or Core disappears, requested state becomes Disabled/heartbeat expires, backend releases frame resources and returns to Dormant without unloading the DLL. The worker keeps the PID-stable control/event handles so a later Core can repeat this handshake.
+
 ## Frame-map handshake
 
-1. Core creates the control mapping with `RequestedState=Enabled`, `BackendState=Initializing`, and `FrameMapReady=0`, then injects.
+1. After bootstrap, the control mapping has `RequestedState=Enabled`, `BackendState=Initializing`, and `FrameMapReady=0`; Core injects only for a first load, not for an already-loaded dormant DLL.
 2. Rust finds the consented swapchain, validates BGRA8/SDR, writes required dimensions/bytes and `BackendState=AwaitingFrameMap`, then signals the control event.
-3. Core checks the values, increments `FrameMapGeneration`, creates the unique frame mapping/event, initializes the complete header/all slots `Free`, and only then release-stores `FrameMapReady=1` and signals control.
-4. Rust acquire-reads ready, validates the mapping/header/nonce/generation, opens it, marks `BackendState=Active`, and begins publishing.
-5. If new dimensions exceed capacity, Rust stops new writes, drains or invalidates pending slots, sets `FrameMapReady=0` and `BackendState=ResizeRequired`. Core repeats steps 3–4 with a new generation. Smaller frames may reuse capacity with per-slot dimensions.
+3. Core checks the values, increments `FrameMapGeneration` within the session (initial value 1), creates the unique frame mapping/event whose names include both generations, initializes the complete header/all slots `Free`, and only then release-stores `FrameMapReady=1` and signals control.
+4. Rust acquire-reads ready, validates the mapping/header/nonce/session generation/frame-map generation, opens it, marks `BackendState=Active`, and begins publishing.
+5. If new dimensions exceed capacity, Rust stops new writes, drains or invalidates pending slots, sets `FrameMapReady=0` and `BackendState=ResizeRequired`. Core repeats steps 3–4 with a new frame-map generation. Smaller frames may reuse capacity with per-slot dimensions.
 6. Core never unmaps a frame region while its own reader is active. Rust closes its old handle before acknowledging the replacement; a handle held by the other process keeps memory alive during teardown.
 
 ## Frame mapping header — 128 bytes
