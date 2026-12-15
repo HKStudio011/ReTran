@@ -51,15 +51,23 @@ public sealed class HookFrameRing
                     claimed[claimedCount++] = slot;
             }
 
+            Span<SlotMetadata> candidates = stackalloc SlotMetadata[3];
+            for (int i = 0; i < claimedCount; i++) candidates[i] = ValidateSlot(claimed[i]);
+            candidates[..claimedCount].Sort(static (left, right) => left.Sequence.CompareTo(right.Sequence));
+
             SlotMetadata latest = default;
-            for (int i = 0; i < claimedCount; i++)
+            ulong previousSequence = _lastEmittedSequence;
+            long previousTimestamp = _lastTimestampQpc;
+            foreach (SlotMetadata candidate in candidates[..claimedCount])
             {
-                SlotMetadata candidate = ValidateSlot(claimed[i]);
-                if (candidate.Sequence > latest.Sequence) latest = candidate;
+                if (candidate.Sequence <= previousSequence) continue;
+                if (candidate.TimestampQpc < previousTimestamp) throw Invalid("timestamp");
+                latest = candidate;
+                previousSequence = candidate.Sequence;
+                previousTimestamp = candidate.TimestampQpc;
             }
 
-            if (latest.Sequence == 0 || latest.Sequence <= _lastEmittedSequence) return null;
-            if (latest.TimestampQpc < _lastTimestampQpc) throw Invalid("timestamp");
+            if (latest.Sequence == 0) return null;
 
             byte[] pixels = new byte[latest.PayloadBytes];
             _mapping.Span.Slice(latest.SlotOffset + 64, latest.PayloadBytes).CopyTo(pixels);

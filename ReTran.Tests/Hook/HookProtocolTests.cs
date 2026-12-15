@@ -84,6 +84,16 @@ public sealed class HookProtocolTests
     }
 
     [Fact]
+    public void ZeroGeneration_IsRejected()
+    {
+        byte[] bytes = HookTestVector.Load();
+        HookTestVector.WriteU64(bytes, 16, 0);
+
+        Assert.Throws<InvalidDataException>(() =>
+            HookProtocol.ValidateFrameMap(bytes, 0, HookTestVector.Nonce));
+    }
+
+    [Fact]
     public void FrameMapArithmeticOverflow_IsRejected()
     {
         byte[] strideOverflow = HookTestVector.Load();

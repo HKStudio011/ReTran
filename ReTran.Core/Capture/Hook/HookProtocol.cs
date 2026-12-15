@@ -46,7 +46,7 @@ public static class HookProtocol
         if (!mapping[..8].SequenceEqual("RTHKFRM1"u8)) throw Invalid("magic");
         if (U32(mapping, 8) != 1) throw Invalid("ABI version");
         if (U32(mapping, 12) != 128) throw Invalid("header bytes");
-        if (U64(mapping, 16) != expectedGeneration) throw Invalid("generation");
+        if (expectedGeneration == 0 || U64(mapping, 16) != expectedGeneration) throw Invalid("generation");
         if (!mapping.Slice(24, 16).SequenceEqual(expectedNonce)) throw Invalid("nonce");
 
         HookFrameMapLayout layout = CreateLayout(U32(mapping, 40), U32(mapping, 44));

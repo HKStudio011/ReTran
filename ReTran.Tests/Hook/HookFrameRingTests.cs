@@ -64,6 +64,42 @@ public sealed class HookFrameRingTests
         Assert.Equal(3u, HookTestVector.U32(bytes, 264));
     }
 
+    [Fact]
+    public void ReadLatest_InvertedTimestampWithinBatch_IsRejectedAndReleased()
+    {
+        AssertSlotInvalid(bytes => HookTestVector.WriteI64(bytes, 160, 3_000));
+    }
+
+    [Fact]
+    public void ReadLatest_TimestampOlderThanPreviousEmission_IsRejectedAndReleased()
+    {
+        byte[] bytes = HookTestVector.Load();
+        var ring = new HookFrameRing(bytes, 7, HookTestVector.Nonce);
+        using Frame first = Assert.IsType<Frame>(ring.ReadLatest());
+        HookTestVector.WriteU64(bytes, 128, 3);
+        HookTestVector.WriteI64(bytes, 160, 1_999);
+        HookTestVector.WriteU32(bytes, 136, 2);
+
+        Assert.Throws<InvalidDataException>(() => ring.ReadLatest());
+        Assert.Equal(0u, HookTestVector.U32(bytes, 136));
+        Assert.Equal(0u, HookTestVector.U32(bytes, 264));
+    }
+
+    [Fact]
+    public void ReadLatest_EqualTimestampsAcrossSequencesAreAccepted()
+    {
+        byte[] bytes = HookTestVector.Load();
+        HookTestVector.WriteI64(bytes, 160, 2_000);
+        var ring = new HookFrameRing(bytes, 7, HookTestVector.Nonce);
+        using Frame first = Assert.IsType<Frame>(ring.ReadLatest());
+        HookTestVector.WriteU64(bytes, 128, 3);
+        HookTestVector.WriteU32(bytes, 136, 2);
+
+        using Frame second = Assert.IsType<Frame>(ring.ReadLatest());
+        Assert.Equal(0u, HookTestVector.U32(bytes, 136));
+        Assert.Equal(0u, HookTestVector.U32(bytes, 264));
+    }
+
     [Theory]
     [InlineData(268, 2)]
     [InlineData(272, 0)]
