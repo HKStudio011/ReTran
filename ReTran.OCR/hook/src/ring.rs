@@ -70,7 +70,7 @@ impl FrameRing {
             // SAFETY: new() checked every slot offset against the allocation;
             // each slot is eight-byte aligned and no slot aliases another.
             unsafe {
-                ring.slot_header_ptr(slot_index)
+                ring.slot_header_ptr_mut(slot_index)
                     .write(FrameSlotHeader::free());
             }
         }
@@ -168,8 +168,7 @@ impl FrameRing {
         debug_assert!(sequence > 0);
         debug_assert_eq!(self.last_sequence.checked_add(1), Some(sequence));
 
-        let header = self.slot_header_ptr(slot_index);
-        let payload_offset = self.slot_offset(slot_index) + PAYLOAD_OFFSET as usize;
+        let header = self.slot_header_ptr_mut(slot_index);
         // SAFETY: this producer exclusively owns a Writing slot. All metadata
         // and pixel writes precede the release-store to Ready. The destination
         // range was checked by FrameMapLayout and checked_frame_metadata.
@@ -184,7 +183,7 @@ impl FrameRing {
             ptr::addr_of_mut!((*header).payload_offset).write(PAYLOAD_OFFSET);
             ptr::copy_nonoverlapping(
                 pixels.as_ptr(),
-                self.storage.as_mut_ptr().cast::<u8>().add(payload_offset),
+                header.cast::<u8>().add(PAYLOAD_OFFSET as usize),
                 pixels.len(),
             );
             (*header).state.store(SLOT_READY, Ordering::Release);
@@ -199,7 +198,7 @@ impl FrameRing {
             + slot_index * usize::try_from(self.layout.slot_stride_bytes).unwrap()
     }
 
-    fn slot_header_ptr(&self, slot_index: usize) -> *mut FrameSlotHeader {
+    fn slot_header_ptr(&self, slot_index: usize) -> *const FrameSlotHeader {
         let offset = self.slot_offset(slot_index);
         // SAFETY: new() checked the total mapping size; u64 alignment satisfies
         // FrameSlotHeader's eight-byte alignment at every ABI slot offset.
@@ -209,7 +208,19 @@ impl FrameRing {
                 .cast::<u8>()
                 .add(offset)
                 .cast::<FrameSlotHeader>()
-                .cast_mut()
+        }
+    }
+
+    fn slot_header_ptr_mut(&mut self, slot_index: usize) -> *mut FrameSlotHeader {
+        let offset = self.slot_offset(slot_index);
+        // SAFETY: new() checked the total mapping size; u64 alignment satisfies
+        // FrameSlotHeader's eight-byte alignment at every ABI slot offset.
+        unsafe {
+            self.storage
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(offset)
+                .cast::<FrameSlotHeader>()
         }
     }
 
