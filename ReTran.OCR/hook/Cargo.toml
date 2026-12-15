@@ -1,0 +1,10 @@
+[package]
+name = "retran-hook"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+windows = "0.101"
