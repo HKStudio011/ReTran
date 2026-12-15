@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json.Nodes;
 using ReTran.Core.Capture;
+using ReTran.Core.Capture.Hook;
 using ReTran.Core.Cli;
 using ReTran.Core.JsonRpc;
 using ReTran.Core.Llm;
@@ -64,6 +65,11 @@ public static class Program
         var server = new JsonRpcServer();
         server.Register("core.ping", _ => Task.FromResult<JsonNode?>(JsonValue.Create("pong")));
         server.Register("core.version", _ => Task.FromResult<JsonNode?>(JsonValue.Create(Version)));
+
+        using var hookSessions = new HookSessionManager();
+        server.Register("hook.inspect", p => hookSessions.InspectAsync(p, CancellationToken.None));
+        server.Register("hook.authorize", p => hookSessions.AuthorizeAsync(p, CancellationToken.None));
+        server.Register("hook.revoke", p => hookSessions.RevokeAsync(p, CancellationToken.None));
 
         SidecarProcess? rpc = null;
         string? repoRoot = OcrBootstrap.FindRepoRoot();
