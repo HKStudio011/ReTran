@@ -151,11 +151,8 @@ public sealed class HookSessionManager : IDisposable
     internal async Task<HookPermitBinding> BindAsync(
         HookTarget target, Guid permitId, CancellationToken ct)
     {
-        if (permitId == Guid.Empty || target.ProcessId <= 0 || target.Hwnd == 0)
-        {
-            ReleasePermit(permitId);
-            throw Denied("target or permit is malformed.");
-        }
+        if (permitId == Guid.Empty)
+            throw Denied("permit is malformed.");
 
         HookConsentPermit permit;
         IHookProcessLease? denialLease = null;
@@ -168,7 +165,9 @@ public sealed class HookSessionManager : IDisposable
             if (permit.Bound)
                 throw Denied("permit has already been bound.");
 
-            if (permit.Revoked) denial = "permit has been revoked.";
+            if (target.ProcessId <= 0 || target.Hwnd == 0)
+                denial = "target is malformed.";
+            else if (permit.Revoked) denial = "permit has been revoked.";
             else if (target.ProcessId != permit.ProcessId || target.Hwnd != permit.Hwnd)
                 denial = "target does not match the permit.";
             else if (_clock.GetUtcNow() >= permit.ExpiresAtUtc)
@@ -314,18 +313,6 @@ public sealed class HookSessionManager : IDisposable
                 _permits.Remove(permit.PermitId);
                 lease = permit.TakeProcessLease();
             }
-        }
-        lease?.Dispose();
-    }
-
-    private void ReleasePermit(Guid permitId)
-    {
-        if (permitId == Guid.Empty) return;
-        IHookProcessLease? lease = null;
-        lock (_gate)
-        {
-            if (_permits.Remove(permitId, out HookConsentPermit? permit))
-                lease = permit.TakeProcessLease();
         }
         lease?.Dispose();
     }

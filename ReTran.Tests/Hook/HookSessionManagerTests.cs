@@ -1,4 +1,7 @@
+using System.Diagnostics;
+using System.Reflection;
 using System.Text.Json.Nodes;
+using Microsoft.Win32.SafeHandles;
 using ReTran.Core.Capture;
 using ReTran.Core.Capture.Hook;
 using ReTran.Core.JsonRpc;
@@ -185,24 +188,78 @@ public sealed class HookSessionManagerTests
         binding.Dispose();
     }
 
+    [Theory]
+    [InlineData(0, 0x10A3C)]
+    [InlineData(ProcessId, 0)]
+    public async Task DuplicateBind_MalformedTarget_DeniesWithoutReleasingValidBinding(
+        int processId, int hwnd)
+    {
+        var h = new Harness();
+        Guid permit = await AuthorizeAsync(h);
+        HookPermitBinding binding = await h.Manager.BindAsync(Target(), permit, Ct);
+
+        await AssertBindDenied(h, new HookTarget(processId, hwnd), permit);
+
+        Assert.Equal(0, h.Inspector.Leases[0].DisposeCount);
+        await binding.ValidateAsync(Ct);
+        Assert.False(binding.IsReleased);
+        Assert.Equal(0, h.Inspector.Leases[0].DisposeCount);
+        binding.Dispose();
+    }
+
     [Fact]
     public async Task ConcurrentBind_OnlyOneClaimSucceeds()
     {
         var h = new Harness();
         Guid permit = await AuthorizeAsync(h);
+        var pendingInspection = new TaskCompletionSource<HookProcessInspection>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Inspector.PendingInspection = pendingInspection;
 
-        Task<HookPermitBinding>[] attempts = Enumerable.Range(0, 2)
-            .Select(_ => h.Manager.BindAsync(Target(), permit, Ct)).ToArray();
-        await Task.WhenAll(attempts.Select(async task =>
-        {
-            try { await task; }
-            catch (HookCaptureException) { }
-        }));
+        Task<HookPermitBinding> bindA = h.Manager.BindAsync(Target(), permit, Ct);
+        Assert.False(bindA.IsCompleted);
+        Assert.Equal(2, h.Inspector.CallCount);
+        Task<HookPermitBinding> bindB = h.Manager.BindAsync(Target(), permit, Ct);
+        HookCaptureException ex = await Assert.ThrowsAsync<HookCaptureException>(() => bindB);
+        Assert.Equal("consent-denied", ex.Reason);
 
-        Assert.Equal(1, attempts.Count(task => task.Status == TaskStatus.RanToCompletion));
-        Assert.Equal(1, attempts.Count(task => task.IsFaulted));
+        pendingInspection.SetResult(h.Inspector.CreateInspection());
+        HookPermitBinding binding = await bindA;
+
+        Assert.Equal(0, h.Inspector.Leases[0].DisposeCount);
+        await binding.ValidateAsync(Ct);
+        Assert.False(binding.IsReleased);
+        Assert.Equal(0, h.Inspector.Leases[0].DisposeCount);
         AssertNoSideEffects(h);
-        attempts.Single(task => task.Status == TaskStatus.RanToCompletion).Result.Dispose();
+        binding.Dispose();
+    }
+
+    [Fact]
+    public void ProcessLease_ActualExitCode259_SignaledHandleMeansExited()
+    {
+        using Process process = Process.Start(new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            Arguments = "/c exit 259",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        })!;
+        using var handle = new SafeProcessHandle(process.Handle, ownsHandle: false);
+        using IHookProcessLease lease = CreateWin32ProcessLease(handle);
+
+        Assert.True(process.WaitForExit(10_000), "child process did not exit within 10 seconds");
+        Assert.Equal(259, process.ExitCode);
+        Assert.True(lease.HasExited);
+    }
+
+    [Fact]
+    public void ProcessLease_ActiveProcess_WaitTimeoutMeansAlive()
+    {
+        using Process process = Process.GetCurrentProcess();
+        using var handle = new SafeProcessHandle(process.Handle, ownsHandle: false);
+        using IHookProcessLease lease = CreateWin32ProcessLease(handle);
+
+        Assert.False(lease.HasExited);
     }
 
     [Theory]
@@ -363,6 +420,15 @@ public sealed class HookSessionManagerTests
 
     private static HookCaptureException ConsentDenied(string message) => new("consent-denied", message);
 
+    private static IHookProcessLease CreateWin32ProcessLease(SafeProcessHandle handle)
+    {
+        Type leaseType = typeof(HookProcessInspector).GetNestedType(
+            "Win32HookProcessLease", BindingFlags.NonPublic)!;
+        return (IHookProcessLease)Activator.CreateInstance(
+            leaseType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            binder: null, args: [handle], culture: null)!;
+    }
+
     private static async Task<HookCaptureException> AssertBindDenied(
         Harness h, HookTarget target, Guid permit)
     {
@@ -416,6 +482,7 @@ public sealed class HookSessionManagerTests
         public HookProcessIdentity Identity { get; set; } = new(
             ProcessId, Hwnd, ExecutablePath, Sha256, "d3d11_fixture.exe");
         public Exception? Failure { get; set; }
+        public TaskCompletionSource<HookProcessInspection>? PendingInspection { get; set; }
         public int CallCount { get; private set; }
         public int NestedConsentCallCount { get; private set; }
         public int OcrMutationCount { get; private set; }
@@ -428,10 +495,25 @@ public sealed class HookSessionManagerTests
             {
                 CallCount++;
                 if (Failure is not null) throw Failure;
-                var lease = new FakeProcessLease();
-                Leases.Add(lease);
-                return Task.FromResult(new HookProcessInspection(Identity, lease));
+                if (PendingInspection is { } pending)
+                {
+                    PendingInspection = null;
+                    return pending.Task;
+                }
+                return Task.FromResult(CreateInspectionUnderLock());
             }
+        }
+
+        public HookProcessInspection CreateInspection()
+        {
+            lock (_gate) return CreateInspectionUnderLock();
+        }
+
+        private HookProcessInspection CreateInspectionUnderLock()
+        {
+            var lease = new FakeProcessLease();
+            Leases.Add(lease);
+            return new HookProcessInspection(Identity, lease);
         }
 
         // Test tripwires: production has no consent or OCR dependency through which to alter these.

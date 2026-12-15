@@ -43,7 +43,8 @@ public sealed class HookProcessInspector : IHookProcessInspector
 {
     private const uint ProcessQueryLimitedInformation = 0x1000;
     private const uint Synchronize = 0x00100000;
-    private const uint StillActive = 259;
+    private const uint WaitObject0 = 0;
+    private const uint WaitTimeout = 0x102;
     private const ushort ImageFileMachineUnknown = 0;
     private const ushort ImageFileMachineAmd64 = 0x8664;
 
@@ -158,7 +159,12 @@ public sealed class HookProcessInspector : IHookProcessInspector
             get
             {
                 if (Handle.IsClosed || Handle.IsInvalid) return true;
-                return !GetExitCodeProcess(Handle, out uint exitCode) || exitCode != StillActive;
+                return WaitForSingleObject(Handle, 0) switch
+                {
+                    WaitObject0 => true,
+                    WaitTimeout => false,
+                    _ => true, // Failure or an unknown result must fail closed.
+                };
             }
         }
 
@@ -176,8 +182,7 @@ public sealed class HookProcessInspector : IHookProcessInspector
     private static extern nint OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetExitCodeProcess(SafeProcessHandle hProcess, out uint lpExitCode);
+    private static extern uint WaitForSingleObject(SafeProcessHandle hHandle, uint dwMilliseconds);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
