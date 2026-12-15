@@ -1,0 +1,1439 @@
+//! D3D11 swapchain detours and bounded, nonblocking staging readback.
+
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    mem::{size_of, transmute_copy},
+    ptr::null_mut,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicPtr, Ordering},
+    },
+};
+
+use windows::{
+    Win32::{
+        Foundation::{E_FAIL, E_INVALIDARG, HMODULE, S_FALSE, S_OK},
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D11::{
+                D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_CPU_ACCESS_READ,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_STAGING, D3D11CreateDeviceAndSwapChain, ID3D11Device,
+                ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
+            },
+            Dxgi::{
+                Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM},
+                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
+                DXGI_PRESENT_PARAMETERS, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGISwapChain1,
+            },
+        },
+        System::{
+            Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect},
+            Performance::QueryPerformanceFrequency,
+        },
+    },
+    core::{HRESULT, Interface},
+};
+
+use crate::{
+    control::{
+        BackendApi, BackendState, Control, ControlError, SharedFrameMap, TerminalStatus, qpc,
+    },
+    dll::ffi_guard,
+    protocol::{FrameMapLayout, ProtocolError},
+};
+
+#[cfg(test)]
+use crate::ring::FrameRing;
+
+const READBACK_SLOTS: usize = 3;
+const PRESENT_SLOT: usize = 8;
+const GET_DESC_SLOT: usize = 12;
+const RESIZE_BUFFERS_SLOT: usize = 13;
+const PRESENT1_SLOT: usize = 22;
+
+type PresentFn = unsafe extern "system" fn(*mut c_void, u32, DXGI_PRESENT) -> HRESULT;
+type Present1Fn = unsafe extern "system" fn(
+    *mut c_void,
+    u32,
+    DXGI_PRESENT,
+    *const DXGI_PRESENT_PARAMETERS,
+) -> HRESULT;
+type ResizeBuffersFn =
+    unsafe extern "system" fn(*mut c_void, u32, u32, u32, DXGI_FORMAT, u32) -> HRESULT;
+
+static ORIGINAL_PRESENT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIGINAL_PRESENT1: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIGINAL_RESIZE_BUFFERS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static DETOURS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+struct ReadbackRing {
+    pending: [Option<i64>; READBACK_SLOTS],
+    dropped: u64,
+}
+
+impl ReadbackRing {
+    fn new() -> Self {
+        Self {
+            pending: [None; READBACK_SLOTS],
+            dropped: 0,
+        }
+    }
+
+    fn submit(&mut self, timestamp_qpc: i64) -> Option<usize> {
+        if let Some((slot, pending)) = self
+            .pending
+            .iter_mut()
+            .enumerate()
+            .find(|(_, pending)| pending.is_none())
+        {
+            *pending = Some(timestamp_qpc);
+            return Some(slot);
+        }
+        self.dropped = self.dropped.saturating_add(1);
+        None
+    }
+
+    fn poll_one(&mut self, slot: usize, status: HRESULT) -> Result<Option<i64>, HRESULT> {
+        let Some(pending) = self.pending.get_mut(slot) else {
+            return Err(E_INVALIDARG);
+        };
+        if status == S_FALSE {
+            return Ok(None);
+        }
+        let timestamp = pending.take();
+        if status == S_OK {
+            Ok(timestamp)
+        } else if status.is_err() {
+            Err(status)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn cancel(&mut self, slot: usize) {
+        if let Some(pending) = self.pending.get_mut(slot) {
+            *pending = None;
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.pending = [None; READBACK_SLOTS];
+    }
+}
+
+struct RealSlot {
+    staging: ID3D11Texture2D,
+    query: ID3D11Query,
+}
+
+struct RealSession {
+    control: Arc<Control>,
+    target_hwnd: i64,
+    capture_fps: u32,
+    qpc_frequency: i64,
+    enabled: bool,
+    active: bool,
+    width: u32,
+    height: u32,
+    device: Option<ID3D11Device>,
+    context: Option<ID3D11DeviceContext>,
+    slots: [Option<RealSlot>; READBACK_SLOTS],
+    readback: ReadbackRing,
+    frame_map: Option<SharedFrameMap>,
+    next_capture_qpc: i64,
+}
+
+impl RealSession {
+    fn new(control: Arc<Control>) -> Result<Self, ControlError> {
+        let snapshot = control.snapshot()?;
+        let mut qpc_frequency = 0;
+        // SAFETY: qpc_frequency is writable for the duration of the call.
+        unsafe { QueryPerformanceFrequency(&mut qpc_frequency) }?;
+        if qpc_frequency <= 0 {
+            return Err(ProtocolError::InvalidMetadata("QPC frequency").into());
+        }
+        control.set_backend_api(BackendApi::D3d11);
+        control.set_state(BackendState::Initializing);
+        Ok(Self {
+            control,
+            target_hwnd: snapshot.target_hwnd,
+            capture_fps: snapshot.capture_fps,
+            qpc_frequency,
+            enabled: true,
+            active: false,
+            width: 0,
+            height: 0,
+            device: None,
+            context: None,
+            slots: std::array::from_fn(|_| None),
+            readback: ReadbackRing::new(),
+            frame_map: None,
+            next_capture_qpc: 0,
+        })
+    }
+
+    fn disable(&mut self) {
+        self.enabled = false;
+        self.active = false;
+        self.readback.invalidate();
+        self.slots = std::array::from_fn(|_| None);
+        self.frame_map = None;
+        self.context = None;
+        self.device = None;
+    }
+
+    fn attach_frame_map(&mut self) -> Result<(), ControlError> {
+        let frame_map = SharedFrameMap::open(self.control.clone())?;
+        let capacity = frame_map.capacity();
+        if self.width > capacity.width || self.height > capacity.height {
+            return Err(ProtocolError::InvalidMetadata("frame-map capacity").into());
+        }
+        self.frame_map = Some(frame_map);
+        self.active = true;
+        self.control.set_state(BackendState::Active);
+        Ok(())
+    }
+
+    fn ensure_geometry(
+        &mut self,
+        this: *mut c_void,
+        desc: &DXGI_SWAP_CHAIN_DESC,
+    ) -> Result<(), ControlError> {
+        let width = desc.BufferDesc.Width;
+        let height = desc.BufferDesc.Height;
+        let layout = FrameMapLayout::new(width, height)?;
+        if width == self.width && height == self.height && self.slots.iter().all(Option::is_some) {
+            return Ok(());
+        }
+
+        self.active = false;
+        self.readback.invalidate();
+        self.slots = std::array::from_fn(|_| None);
+        self.width = width;
+        self.height = height;
+        self.device = Some(get_device(this)?);
+        self.context = Some(
+            // SAFETY: the device is a live COM interface returned by the swapchain.
+            unsafe {
+                self.device
+                    .as_ref()
+                    .expect("device assigned above")
+                    .GetImmediateContext()?
+            },
+        );
+        self.create_slots(desc)?;
+
+        let needs_larger_map = self.frame_map.as_ref().is_some_and(|frame_map| {
+            let capacity = frame_map.capacity();
+            width > capacity.width || height > capacity.height
+        });
+        if needs_larger_map {
+            self.frame_map = None;
+            self.control.require_new_frame_map();
+            self.control
+                .set_required(layout, BackendState::ResizeRequired)?;
+        } else if self.frame_map.is_none() {
+            self.control
+                .set_required(layout, BackendState::AwaitingFrameMap)?;
+        } else {
+            self.active = true;
+            self.control.set_state(BackendState::Active);
+        }
+        Ok(())
+    }
+
+    fn create_slots(&mut self, desc: &DXGI_SWAP_CHAIN_DESC) -> Result<(), ControlError> {
+        if desc.SampleDesc.Count != 1 {
+            return Err(ProtocolError::InvalidMetadata("multisampled back buffer").into());
+        }
+        let texture_desc = D3D11_TEXTURE2D_DESC {
+            Width: desc.BufferDesc.Width,
+            Height: desc.BufferDesc.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: desc.SampleDesc,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let query_desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        let device = self.device.as_ref().expect("device initialized");
+        for slot in &mut self.slots {
+            let mut staging = None;
+            let mut query = None;
+            // SAFETY: descriptors are initialized and output pointers are valid;
+            // no initial texture data is supplied.
+            unsafe {
+                device.CreateTexture2D(&texture_desc, None, Some(&mut staging))?;
+                device.CreateQuery(&query_desc, Some(&mut query))?;
+            }
+            *slot = Some(RealSlot {
+                staging: staging.ok_or(ProtocolError::InvalidMetadata("staging texture"))?,
+                query: query.ok_or(ProtocolError::InvalidMetadata("event query"))?,
+            });
+        }
+        Ok(())
+    }
+
+    fn present(&mut self, this: *mut c_void, desc: &DXGI_SWAP_CHAIN_DESC, timestamp_qpc: i64) {
+        if !self.enabled {
+            return;
+        }
+        if let Err(error) = self.ensure_geometry(this, desc) {
+            self.control
+                .fail(TerminalStatus::ProtocolError, error.hresult());
+            self.disable();
+            return;
+        }
+        if !self.active || self.frame_map.is_none() {
+            return;
+        }
+        for slot in 0..READBACK_SLOTS {
+            if self.readback.pending[slot].is_none() {
+                continue;
+            }
+            let status = self.query_status(slot);
+            match self.readback.poll_one(slot, status) {
+                Ok(Some(timestamp)) => {
+                    if let Err(error) = self.complete_readback(slot, timestamp) {
+                        self.control
+                            .fail(TerminalStatus::ProtocolError, error.hresult());
+                        self.disable();
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(hresult) => {
+                    let terminal = if is_device_error(hresult) {
+                        TerminalStatus::DeviceLost
+                    } else {
+                        TerminalStatus::ProtocolError
+                    };
+                    self.control.fail(terminal, hresult);
+                    self.disable();
+                    return;
+                }
+            }
+        }
+
+        if timestamp_qpc < self.next_capture_qpc {
+            return;
+        }
+        let interval = (self.qpc_frequency / i64::from(self.capture_fps)).max(1);
+        self.next_capture_qpc = timestamp_qpc.saturating_add(interval);
+        let Some(slot) = self.readback.submit(timestamp_qpc) else {
+            self.control.record_drop();
+            return;
+        };
+        if let Err(hresult) = self.submit_copy(this, slot) {
+            self.readback.cancel(slot);
+            if is_device_error(hresult) {
+                self.control.fail(TerminalStatus::DeviceLost, hresult);
+                self.disable();
+            }
+        }
+    }
+
+    fn query_status(&self, slot: usize) -> HRESULT {
+        let (Some(context), Some(slot)) = (&self.context, &self.slots[slot]) else {
+            return E_FAIL;
+        };
+        // SAFETY: both COM interfaces are live. A null/zero output requests only
+        // event status and DONOTFLUSH guarantees this poll never drains the GPU.
+        unsafe {
+            (Interface::vtable(context).GetData)(
+                Interface::as_raw(context),
+                Interface::as_raw(&slot.query),
+                null_mut(),
+                0,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+            )
+        }
+    }
+
+    fn submit_copy(&self, this: *mut c_void, slot: usize) -> Result<(), HRESULT> {
+        let back_buffer = get_back_buffer(this)?;
+        let slot = self.slots[slot].as_ref().ok_or(E_FAIL)?;
+        let context = self.context.as_ref().ok_or(E_FAIL)?;
+        // SAFETY: back buffer and staging have identical checked geometry and
+        // format. End records completion after the copy on the same context.
+        unsafe {
+            context.CopySubresourceRegion(&slot.staging, 0, 0, 0, 0, &back_buffer, 0, None);
+            context.End(&slot.query);
+        }
+        Ok(())
+    }
+
+    fn complete_readback(&mut self, slot: usize, timestamp_qpc: i64) -> Result<(), ControlError> {
+        let context = self
+            .context
+            .as_ref()
+            .ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
+        let slot = self.slots[slot]
+            .as_ref()
+            .ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: the event query completed and staging was created for READ.
+        unsafe { context.Map(&slot.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+        let copy_result = copy_mapped_rows(&mapped, self.width, self.height);
+        // SAFETY: every successful Map above is balanced exactly once here,
+        // including malformed pointer/pitch and allocation-failure paths.
+        unsafe { context.Unmap(&slot.staging, 0) };
+        let pixels = copy_result?;
+        self.frame_map
+            .as_mut()
+            .ok_or(ProtocolError::InvalidMetadata("frame map"))?
+            .publish(self.width, self.height, timestamp_qpc, &pixels)?;
+        self.control.record_readback(qpc().unwrap_or(timestamp_qpc));
+        Ok(())
+    }
+
+    fn prepare_resize(&mut self, this: *mut c_void) {
+        if !self.enabled || !is_consented(this, self.target_hwnd) {
+            return;
+        }
+        self.active = false;
+        self.readback.invalidate();
+        self.slots = std::array::from_fn(|_| None);
+        self.width = 0;
+        self.height = 0;
+    }
+
+    fn finish_resize(&mut self, this: *mut c_void, result: HRESULT) {
+        if !self.enabled || result.is_err() || !is_consented(this, self.target_hwnd) {
+            if self.enabled {
+                self.active = self.frame_map.is_some();
+            }
+            return;
+        }
+        // The next Present reads the resulting descriptor and performs the
+        // capacity/generation handshake before any new write.
+        self.next_capture_qpc = 0;
+    }
+}
+
+#[cfg(test)]
+struct TestSession {
+    control: Arc<Control>,
+    backend: TestBackend,
+}
+
+#[cfg(test)]
+struct TestBackend {
+    target_hwnd: i64,
+    active: bool,
+    readback: ReadbackRing,
+    ring: FrameRing,
+    query_results: [HRESULT; READBACK_SLOTS],
+    pixels: Vec<u8>,
+    published: Vec<Vec<u8>>,
+    scheduled_hwnds: Vec<i64>,
+    observed_markers: Vec<u32>,
+    schedule_count: usize,
+    panic_on_present: bool,
+}
+
+#[cfg(test)]
+impl TestBackend {
+    fn new(_control: Arc<Control>, target_hwnd: i64) -> Self {
+        Self {
+            target_hwnd,
+            active: true,
+            readback: ReadbackRing::new(),
+            ring: FrameRing::new(
+                2,
+                2,
+                7,
+                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            )
+            .unwrap(),
+            query_results: [S_FALSE; READBACK_SLOTS],
+            pixels: vec![37; 16],
+            published: Vec::new(),
+            scheduled_hwnds: Vec::new(),
+            observed_markers: Vec::new(),
+            schedule_count: 0,
+            panic_on_present: false,
+        }
+    }
+
+    fn present(&mut self, desc_hwnd: i64, marker: u32, timestamp_qpc: i64) {
+        if self.panic_on_present {
+            panic!("injected unit-test capture panic");
+        }
+        if !self.active || desc_hwnd != self.target_hwnd {
+            return;
+        }
+        for slot in 0..READBACK_SLOTS {
+            if let Ok(Some(timestamp)) = self.readback.poll_one(slot, self.query_results[slot]) {
+                if matches!(
+                    self.ring.publish(2, 2, timestamp, &self.pixels),
+                    Ok(Some(_))
+                ) {
+                    self.published.push(self.pixels.clone());
+                }
+            }
+        }
+        if self.readback.submit(timestamp_qpc).is_some() {
+            self.schedule_count += 1;
+            self.scheduled_hwnds.push(desc_hwnd);
+            self.observed_markers.push(marker);
+        }
+    }
+}
+
+enum Session {
+    Real(RealSession),
+    #[cfg(test)]
+    Test(TestSession),
+}
+
+pub(crate) fn enable_session(control: Arc<Control>) -> Result<(), ControlError> {
+    let snapshot = control.snapshot()?;
+    if !DETOURS_INSTALLED.load(Ordering::Acquire) {
+        install_detours(snapshot.target_hwnd)?;
+    }
+    let session = RealSession::new(control)?;
+    *lock_session() = Some(Session::Real(session));
+    Ok(())
+}
+
+pub(crate) fn attach_frame_map(control: &Arc<Control>) -> Result<(), ControlError> {
+    let mut guard = lock_session();
+    match guard.as_mut() {
+        Some(Session::Real(session)) if same_session(&session.control, control) => {
+            session.attach_frame_map()
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn disable_session(control: &Arc<Control>, dormant: bool) {
+    let generation = control
+        .snapshot()
+        .ok()
+        .map(|snapshot| snapshot.session_generation);
+    let mut guard = lock_session();
+    let matches = match guard.as_ref() {
+        Some(Session::Real(session)) => {
+            Some(
+                session
+                    .control
+                    .snapshot()
+                    .ok()
+                    .map(|snapshot| snapshot.session_generation),
+            ) == Some(generation)
+        }
+        #[cfg(test)]
+        Some(Session::Test(session)) => {
+            std::ptr::eq(Arc::as_ptr(&session.control), Arc::as_ptr(control))
+        }
+        None => false,
+    };
+    if matches {
+        if let Some(Session::Real(session)) = guard.as_mut() {
+            session.disable();
+        }
+        *guard = None;
+        if dormant {
+            control.set_state(BackendState::Dormant);
+        }
+    }
+}
+
+pub(crate) fn disable_after_panic() {
+    let mut guard = lock_session();
+    match guard.as_mut() {
+        Some(Session::Real(session)) => {
+            session.control.fail(TerminalStatus::BackendPanic, E_FAIL);
+            session.disable();
+        }
+        #[cfg(test)]
+        Some(Session::Test(session)) => {
+            session.control.fail(TerminalStatus::BackendPanic, E_FAIL);
+            session.backend.active = false;
+            session.backend.readback.invalidate();
+        }
+        None => {}
+    }
+}
+
+fn same_session(left: &Arc<Control>, right: &Arc<Control>) -> bool {
+    match (left.snapshot(), right.snapshot()) {
+        (Ok(left), Ok(right)) => {
+            left.session_generation == right.session_generation
+                && left.session_nonce == right.session_nonce
+        }
+        _ => false,
+    }
+}
+
+fn lock_session() -> std::sync::MutexGuard<'static, Option<Session>> {
+    SESSION.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+unsafe extern "system" fn present_detour(
+    this: *mut c_void,
+    sync_interval: u32,
+    flags: DXGI_PRESENT,
+) -> HRESULT {
+    let original_result = Cell::new(None);
+    ffi_guard(
+        || {
+            before_present(this);
+            // SAFETY: installation stored the exact original vtable signature.
+            let result = unsafe { call_original_present(this, sync_interval, flags) };
+            original_result.set(Some(result));
+            after_present_result(this, result);
+            result
+        },
+        || {
+            disable_after_panic();
+            original_result.get().unwrap_or_else(|| {
+                // SAFETY: capture panicked before the first original call.
+                unsafe { call_original_present(this, sync_interval, flags) }
+            })
+        },
+    )
+}
+
+unsafe extern "system" fn present1_detour(
+    this: *mut c_void,
+    sync_interval: u32,
+    flags: DXGI_PRESENT,
+    present_parameters: *const DXGI_PRESENT_PARAMETERS,
+) -> HRESULT {
+    let original_result = Cell::new(None);
+    ffi_guard(
+        || {
+            before_present(this);
+            // SAFETY: every argument is forwarded unchanged to the exact original ABI.
+            let result =
+                unsafe { call_original_present1(this, sync_interval, flags, present_parameters) };
+            original_result.set(Some(result));
+            after_present_result(this, result);
+            result
+        },
+        || {
+            disable_after_panic();
+            original_result.get().unwrap_or_else(|| {
+                // SAFETY: capture panicked before the first original call.
+                unsafe { call_original_present1(this, sync_interval, flags, present_parameters) }
+            })
+        },
+    )
+}
+
+unsafe extern "system" fn resize_buffers_detour(
+    this: *mut c_void,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    new_format: DXGI_FORMAT,
+    swap_chain_flags: u32,
+) -> HRESULT {
+    let original_result = Cell::new(None);
+    ffi_guard(
+        || {
+            before_resize(this);
+            // SAFETY: all arguments are forwarded unchanged after our owned
+            // back-buffer-independent readback resources are invalidated.
+            let result = unsafe {
+                call_original_resize_buffers(
+                    this,
+                    buffer_count,
+                    width,
+                    height,
+                    new_format,
+                    swap_chain_flags,
+                )
+            };
+            original_result.set(Some(result));
+            after_resize(this, result);
+            result
+        },
+        || {
+            disable_after_panic();
+            original_result.get().unwrap_or_else(|| {
+                // SAFETY: capture panicked before the first original call.
+                unsafe {
+                    call_original_resize_buffers(
+                        this,
+                        buffer_count,
+                        width,
+                        height,
+                        new_format,
+                        swap_chain_flags,
+                    )
+                }
+            })
+        },
+    )
+}
+
+fn before_present(this: *mut c_void) {
+    let mut guard = lock_session();
+    let Some(session) = guard.as_mut() else {
+        return;
+    };
+    match session {
+        Session::Real(session) => {
+            session.control.record_detour_call();
+            if !session.enabled {
+                return;
+            }
+            let Ok(desc) = swapchain_desc(this) else {
+                return;
+            };
+            if desc.OutputWindow.0 as i64 != session.target_hwnd {
+                return;
+            }
+            if desc.BufferDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                session
+                    .control
+                    .fail(TerminalStatus::UnsupportedFormat, E_INVALIDARG);
+                session.disable();
+                return;
+            }
+            let started = qpc().unwrap_or(0);
+            session.present(this, &desc, started);
+            session
+                .control
+                .record_present_duration(qpc().unwrap_or(started) - started);
+            session.control.heartbeat(started);
+        }
+        #[cfg(test)]
+        Session::Test(session) => {
+            session.control.record_detour_call();
+            if !session.backend.active {
+                return;
+            }
+            let Ok(desc) = swapchain_desc(this) else {
+                return;
+            };
+            if desc.BufferDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                && desc.OutputWindow.0 as i64 == session.backend.target_hwnd
+            {
+                session
+                    .control
+                    .fail(TerminalStatus::UnsupportedFormat, E_INVALIDARG);
+                session.backend.active = false;
+                return;
+            }
+            session.backend.present(
+                desc.OutputWindow.0 as i64,
+                desc.BufferDesc.RefreshRate.Numerator,
+                qpc().unwrap_or(0),
+            );
+        }
+    }
+}
+
+fn after_present_result(this: *mut c_void, result: HRESULT) {
+    if !result.is_err() {
+        return;
+    }
+    let mut guard = lock_session();
+    match guard.as_mut() {
+        Some(Session::Real(session))
+            if session.enabled && is_consented(this, session.target_hwnd) =>
+        {
+            session.control.record_native_error(result);
+            if is_device_error(result) {
+                session.control.fail(TerminalStatus::DeviceLost, result);
+                session.disable();
+            }
+        }
+        #[cfg(test)]
+        Some(Session::Test(session)) => session.control.record_native_error(result),
+        _ => {}
+    }
+}
+
+fn before_resize(this: *mut c_void) {
+    if let Some(Session::Real(session)) = lock_session().as_mut() {
+        session.prepare_resize(this);
+    }
+}
+
+fn after_resize(this: *mut c_void, result: HRESULT) {
+    if let Some(Session::Real(session)) = lock_session().as_mut() {
+        session.finish_resize(this, result);
+    }
+}
+
+fn is_consented(this: *mut c_void, target_hwnd: i64) -> bool {
+    swapchain_desc(this).is_ok_and(|desc| desc.OutputWindow.0 as i64 == target_hwnd)
+}
+
+fn is_device_error(hresult: HRESULT) -> bool {
+    hresult == DXGI_ERROR_DEVICE_REMOVED || hresult == DXGI_ERROR_DEVICE_RESET
+}
+
+unsafe fn call_original_present(
+    this: *mut c_void,
+    sync_interval: u32,
+    flags: DXGI_PRESENT,
+) -> HRESULT {
+    let pointer = ORIGINAL_PRESENT.load(Ordering::Acquire);
+    if pointer.is_null() {
+        return E_FAIL;
+    }
+    // SAFETY: installation stores only the exact native function pointer type.
+    let original: PresentFn = unsafe { transmute_copy(&pointer) };
+    // SAFETY: arguments are the detour's unchanged native arguments.
+    unsafe { original(this, sync_interval, flags) }
+}
+
+unsafe fn call_original_present1(
+    this: *mut c_void,
+    sync_interval: u32,
+    flags: DXGI_PRESENT,
+    parameters: *const DXGI_PRESENT_PARAMETERS,
+) -> HRESULT {
+    let pointer = ORIGINAL_PRESENT1.load(Ordering::Acquire);
+    if pointer.is_null() {
+        return E_FAIL;
+    }
+    // SAFETY: installation stores only the exact native function pointer type.
+    let original: Present1Fn = unsafe { transmute_copy(&pointer) };
+    // SAFETY: arguments, including the caller's parameter pointer, are unchanged.
+    unsafe { original(this, sync_interval, flags, parameters) }
+}
+
+unsafe fn call_original_resize_buffers(
+    this: *mut c_void,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    new_format: DXGI_FORMAT,
+    flags: u32,
+) -> HRESULT {
+    let pointer = ORIGINAL_RESIZE_BUFFERS.load(Ordering::Acquire);
+    if pointer.is_null() {
+        return E_FAIL;
+    }
+    // SAFETY: installation stores only the exact native function pointer type.
+    let original: ResizeBuffersFn = unsafe { transmute_copy(&pointer) };
+    // SAFETY: every native argument is forwarded unchanged.
+    unsafe { original(this, buffer_count, width, height, new_format, flags) }
+}
+
+fn install_detours(target_hwnd: i64) -> Result<(), ControlError> {
+    let mut desc = DXGI_SWAP_CHAIN_DESC::default();
+    desc.BufferDesc.Width = 16;
+    desc.BufferDesc.Height = 16;
+    desc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.OutputWindow = windows::Win32::Foundation::HWND(target_hwnd as *mut c_void);
+    desc.Windowed = true.into();
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    let mut swapchain = None;
+    let mut device = None;
+    let mut context = None;
+    // SAFETY: the temporary swapchain is created in this process on the
+    // consented HWND and all output objects remain alive through discovery.
+    unsafe {
+        D3D11CreateDeviceAndSwapChain(
+            None::<&IDXGIAdapter>,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE(null_mut()),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&desc),
+            Some(&mut swapchain),
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+    }
+    let swapchain = swapchain.ok_or(ProtocolError::InvalidMetadata("discovery swapchain"))?;
+    let swapchain1 = swapchain.cast::<IDXGISwapChain1>().ok();
+    let base = Interface::as_raw(&swapchain);
+    // SAFETY: the live base COM object begins with its native vtable pointer.
+    let base_vtable = unsafe { object_vtable(base) };
+    if let Some(swapchain1) = &swapchain1 {
+        // SAFETY: the live derived COM object also begins with its vtable pointer.
+        let derived_vtable = unsafe { object_vtable(Interface::as_raw(swapchain1)) };
+        if base_vtable != derived_vtable {
+            return Err(ProtocolError::InvalidMetadata("split DXGI vtables").into());
+        }
+    }
+    // SAFETY: every slot index/signature is fixed by the IDXGISwapChain[1] ABI.
+    unsafe {
+        install_vtable_entry(
+            base_vtable,
+            PRESENT_SLOT,
+            present_detour as *mut c_void,
+            &ORIGINAL_PRESENT,
+        )?;
+        install_vtable_entry(
+            base_vtable,
+            RESIZE_BUFFERS_SLOT,
+            resize_buffers_detour as *mut c_void,
+            &ORIGINAL_RESIZE_BUFFERS,
+        )?;
+        if swapchain1.is_some() {
+            install_vtable_entry(
+                base_vtable,
+                PRESENT1_SLOT,
+                present1_detour as *mut c_void,
+                &ORIGINAL_PRESENT1,
+            )?;
+        }
+    }
+    DETOURS_INSTALLED.store(true, Ordering::Release);
+    Ok(())
+}
+
+unsafe fn install_vtable_entry(
+    vtable: *mut *mut c_void,
+    slot: usize,
+    replacement: *mut c_void,
+    original: &AtomicPtr<c_void>,
+) -> Result<(), ControlError> {
+    // SAFETY: the caller guarantees a live vtable with this slot.
+    let entry = unsafe { vtable.add(slot) };
+    // SAFETY: entry is readable for one function pointer.
+    let original_pointer = unsafe { entry.read() };
+    if original_pointer.is_null() {
+        return Err(ProtocolError::InvalidMetadata("null vtable entry").into());
+    }
+    if original_pointer == replacement {
+        // A prior partial install already preserved this original; retrying
+        // must never record our own detour as the original and recurse.
+        return Ok(());
+    }
+    original.store(original_pointer, Ordering::Release);
+    let mut previous = Default::default();
+    // SAFETY: the entry is one pointer in this process's vtable; protection is
+    // restored immediately after the aligned pointer write.
+    unsafe {
+        VirtualProtect(
+            entry.cast(),
+            size_of::<*mut c_void>(),
+            PAGE_EXECUTE_READWRITE,
+            &mut previous,
+        )?
+    };
+    // SAFETY: VirtualProtect made this exact aligned entry writable.
+    unsafe { entry.write_volatile(replacement) };
+    // SAFETY: previous was returned by VirtualProtect for the same range.
+    unsafe {
+        VirtualProtect(
+            entry.cast(),
+            size_of::<*mut c_void>(),
+            previous,
+            &mut previous,
+        )?
+    };
+    Ok(())
+}
+
+unsafe fn object_vtable(object: *mut c_void) -> *mut *mut c_void {
+    // SAFETY: the caller supplies a live COM interface pointer.
+    unsafe { *object.cast::<*mut *mut c_void>() }
+}
+
+fn swapchain_desc(this: *mut c_void) -> Result<DXGI_SWAP_CHAIN_DESC, HRESULT> {
+    let mut desc = DXGI_SWAP_CHAIN_DESC::default();
+    // SAFETY: IDXGISwapChain::GetDesc is slot twelve and this is a live swapchain.
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut DXGI_SWAP_CHAIN_DESC) -> HRESULT =
+        unsafe { vtable_fn(this, GET_DESC_SLOT) };
+    // SAFETY: desc is writable and this is the exact native signature.
+    let result = unsafe { get_desc(this, &mut desc) };
+    if result.is_err() {
+        Err(result)
+    } else {
+        Ok(desc)
+    }
+}
+
+fn get_device(this: *mut c_void) -> Result<ID3D11Device, HRESULT> {
+    let mut device = null_mut();
+    // SAFETY: IDXGIDeviceSubObject::GetDevice is slot seven.
+    let get_device: unsafe extern "system" fn(
+        *mut c_void,
+        *const windows::core::GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { vtable_fn(this, 7) };
+    // SAFETY: IID and output storage match the native GetDevice signature.
+    let result = unsafe { get_device(this, &ID3D11Device::IID, &mut device) };
+    if result.is_err() || device.is_null() {
+        return Err(if result.is_err() { result } else { E_FAIL });
+    }
+    // SAFETY: GetDevice returned one owned ID3D11Device reference.
+    Ok(unsafe { ID3D11Device::from_raw(device) })
+}
+
+fn get_back_buffer(this: *mut c_void) -> Result<ID3D11Texture2D, HRESULT> {
+    let mut texture = null_mut();
+    // SAFETY: IDXGISwapChain::GetBuffer is slot nine.
+    let get_buffer: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const windows::core::GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { vtable_fn(this, 9) };
+    // SAFETY: buffer zero, the texture IID, and output storage are valid.
+    let result = unsafe { get_buffer(this, 0, &ID3D11Texture2D::IID, &mut texture) };
+    if result.is_err() || texture.is_null() {
+        return Err(if result.is_err() { result } else { E_FAIL });
+    }
+    // SAFETY: GetBuffer returned one owned ID3D11Texture2D reference.
+    Ok(unsafe { ID3D11Texture2D::from_raw(texture) })
+}
+
+unsafe fn vtable_fn<T>(object: *mut c_void, slot: usize) -> T {
+    assert_eq!(size_of::<T>(), size_of::<*mut c_void>());
+    // SAFETY: callers provide a live COM object and its exact slot signature.
+    let vtable = unsafe { object_vtable(object) };
+    // SAFETY: the caller guarantees this slot exists.
+    let pointer = unsafe { *vtable.add(slot) };
+    // SAFETY: the size check and exact-signature contract validate the copy.
+    unsafe { transmute_copy(&pointer) }
+}
+
+fn copy_mapped_rows(
+    mapped: &D3D11_MAPPED_SUBRESOURCE,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ControlError> {
+    let row_bytes = usize::try_from(
+        width
+            .checked_mul(4)
+            .ok_or(ProtocolError::ArithmeticOverflow)?,
+    )
+    .map_err(|_| ProtocolError::ArithmeticOverflow)?;
+    let payload_bytes = row_bytes
+        .checked_mul(height as usize)
+        .ok_or(ProtocolError::ArithmeticOverflow)?;
+    if mapped.pData.is_null() || (mapped.RowPitch as usize) < row_bytes {
+        return Err(ProtocolError::InvalidMetadata("mapped readback").into());
+    }
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(payload_bytes)
+        .map_err(|_| ProtocolError::AllocationFailed)?;
+    pixels.resize(payload_bytes, 0);
+    for row in 0..height as usize {
+        // SAFETY: Map exposes at least RowPitch bytes per row; source and
+        // destination row ranges were checked against width/height arithmetic.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                mapped
+                    .pData
+                    .cast::<u8>()
+                    .add(row * mapped.RowPitch as usize),
+                pixels.as_mut_ptr().add(row * row_bytes),
+                row_bytes,
+            );
+        }
+    }
+    Ok(pixels)
+}
+
+#[cfg(test)]
+fn with_test_session<R>(action: impl FnOnce(&mut TestSession) -> R) -> R {
+    let mut guard = SESSION.lock().unwrap_or_else(|error| error.into_inner());
+    match guard.as_mut().expect("test session installed") {
+        Session::Test(session) => action(session),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(non_snake_case)]
+
+    use super::*;
+    use std::{ffi::c_void, mem::transmute, ptr::null_mut, sync::Mutex as StdMutex};
+    use windows::Win32::{
+        Foundation::HWND,
+        Graphics::Dxgi::{
+            Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM},
+            DXGI_SWAP_CHAIN_DESC,
+        },
+    };
+
+    static TEST_GATE: StdMutex<()> = StdMutex::new(());
+    #[repr(C)]
+    struct FakeSwapChain {
+        vtable: *mut *mut c_void,
+        desc: DXGI_SWAP_CHAIN_DESC,
+        present_result: HRESULT,
+        present1_result: HRESULT,
+        present_calls: usize,
+        present1_calls: usize,
+        last_sync: u32,
+        last_flags: u32,
+        last_parameters: usize,
+    }
+
+    impl FakeSwapChain {
+        fn new(vtable: *mut *mut c_void, hwnd: i64, format: DXGI_FORMAT) -> Self {
+            let mut desc = DXGI_SWAP_CHAIN_DESC::default();
+            desc.OutputWindow = HWND(hwnd as *mut c_void);
+            desc.BufferDesc.Width = 2;
+            desc.BufferDesc.Height = 2;
+            desc.BufferDesc.Format = format;
+            Self {
+                vtable,
+                desc,
+                present_result: S_OK,
+                present1_result: S_OK,
+                present_calls: 0,
+                present1_calls: 0,
+                last_sync: 0,
+                last_flags: 0,
+                last_parameters: 0,
+            }
+        }
+
+        fn present(&mut self, sync: u32, flags: u32) -> HRESULT {
+            // SAFETY: the fake vtable has the exact native Present signature at slot eight.
+            unsafe {
+                let present: unsafe extern "system" fn(*mut c_void, u32, DXGI_PRESENT) -> HRESULT =
+                    transmute(*self.vtable.add(8));
+                present((self as *mut Self).cast(), sync, DXGI_PRESENT(flags))
+            }
+        }
+
+        fn present1(
+            &mut self,
+            sync: u32,
+            flags: u32,
+            parameters: *const DXGI_PRESENT_PARAMETERS,
+        ) -> HRESULT {
+            // SAFETY: the fake vtable has the exact native Present1 signature at slot twenty-two.
+            unsafe {
+                let present: unsafe extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    DXGI_PRESENT,
+                    *const DXGI_PRESENT_PARAMETERS,
+                ) -> HRESULT = transmute(*self.vtable.add(22));
+                present(
+                    (self as *mut Self).cast(),
+                    sync,
+                    DXGI_PRESENT(flags),
+                    parameters,
+                )
+            }
+        }
+    }
+
+    unsafe extern "system" fn fake_present(
+        this: *mut c_void,
+        sync: u32,
+        flags: DXGI_PRESENT,
+    ) -> HRESULT {
+        // SAFETY: every call comes from FakeSwapChain::present on a live fake object.
+        let this = unsafe { &mut *this.cast::<FakeSwapChain>() };
+        this.present_calls += 1;
+        this.desc.BufferDesc.RefreshRate.Numerator = 99;
+        this.last_sync = sync;
+        this.last_flags = flags.0 as u32;
+        this.present_result
+    }
+
+    unsafe extern "system" fn fake_present1(
+        this: *mut c_void,
+        sync: u32,
+        flags: DXGI_PRESENT,
+        parameters: *const DXGI_PRESENT_PARAMETERS,
+    ) -> HRESULT {
+        // SAFETY: every call comes from FakeSwapChain::present1 on a live fake object.
+        let this = unsafe { &mut *this.cast::<FakeSwapChain>() };
+        this.present1_calls += 1;
+        this.last_sync = sync;
+        this.last_flags = flags.0 as u32;
+        this.last_parameters = parameters as usize;
+        this.present1_result
+    }
+
+    unsafe extern "system" fn fake_get_desc(
+        this: *mut c_void,
+        desc: *mut DXGI_SWAP_CHAIN_DESC,
+    ) -> HRESULT {
+        // SAFETY: the fake object and writable descriptor outlive this call.
+        unsafe {
+            *desc = (*this.cast::<FakeSwapChain>()).desc;
+        }
+        S_OK
+    }
+
+    struct FakeVtable {
+        entries: Vec<*mut c_void>,
+    }
+
+    impl FakeVtable {
+        fn new() -> Self {
+            let mut entries = vec![null_mut(); 23];
+            entries[8] = fake_present as *mut c_void;
+            entries[12] = fake_get_desc as *mut c_void;
+            entries[22] = fake_present1 as *mut c_void;
+            Self { entries }
+        }
+
+        fn as_ptr(&mut self) -> *mut *mut c_void {
+            self.entries.as_mut_ptr()
+        }
+    }
+
+    struct DetourGuard {
+        vtable: *mut *mut c_void,
+        present: *mut c_void,
+        present1: *mut c_void,
+    }
+
+    impl DetourGuard {
+        fn install(vtable: *mut *mut c_void) -> Self {
+            // SAFETY: the fake vtable owns 23 writable entries for the whole guard lifetime.
+            unsafe {
+                let guard = Self {
+                    vtable,
+                    present: *vtable.add(8),
+                    present1: *vtable.add(22),
+                };
+                ORIGINAL_PRESENT.store(guard.present, std::sync::atomic::Ordering::Release);
+                ORIGINAL_PRESENT1.store(guard.present1, std::sync::atomic::Ordering::Release);
+                *vtable.add(8) = present_detour as *mut c_void;
+                *vtable.add(22) = present1_detour as *mut c_void;
+                guard
+            }
+        }
+    }
+
+    impl Drop for DetourGuard {
+        fn drop(&mut self) {
+            // SAFETY: tests hold TEST_GATE and the fake vtable remains alive.
+            unsafe {
+                *self.vtable.add(8) = self.present;
+                *self.vtable.add(22) = self.present1;
+            }
+            ORIGINAL_PRESENT.store(null_mut(), std::sync::atomic::Ordering::Release);
+            ORIGINAL_PRESENT1.store(null_mut(), std::sync::atomic::Ordering::Release);
+            *SESSION.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        }
+    }
+
+    fn install_session(control: &Arc<Control>, target_hwnd: i64) {
+        let backend = TestBackend::new(control.clone(), target_hwnd);
+        *SESSION.lock().unwrap_or_else(|error| error.into_inner()) =
+            Some(Session::Test(TestSession {
+                control: control.clone(),
+                backend,
+            }));
+    }
+
+    #[test]
+    fn ExistingSwapchain_ConsentedHwnd_IsCaptured() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let temporary = FakeSwapChain::new(vtable.as_ptr(), 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let mut existing = FakeSwapChain::new(temporary.vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let _detours = DetourGuard::install(temporary.vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+        with_test_session(|session| session.backend.query_results = [S_OK; 3]);
+
+        let _ = existing.present(0, 0);
+        let _ = existing.present(0, 0);
+
+        with_test_session(|session| {
+            assert_eq!(session.backend.published.len(), 1);
+            assert_eq!(session.backend.published[0], vec![37; 16]);
+            assert_eq!(session.backend.scheduled_hwnds, [0x1234, 0x1234]);
+        });
+        assert_eq!(existing.present_calls, 2);
+    }
+
+    #[test]
+    fn OtherSwapchain_IsNeverPublished() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut other = FakeSwapChain::new(vtable, 0x9999, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let mut consented = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+        with_test_session(|session| session.backend.query_results = [S_OK; 3]);
+
+        let _ = other.present(0, 0);
+        let _ = other.present(0, 0);
+        let _ = consented.present(0, 0);
+        let _ = consented.present(0, 0);
+
+        with_test_session(|session| {
+            assert_eq!(session.backend.published.len(), 1);
+            assert!(
+                session
+                    .backend
+                    .scheduled_hwnds
+                    .iter()
+                    .all(|hwnd| *hwnd == 0x1234)
+            );
+            assert_eq!(session.backend.scheduled_hwnds.len(), 2);
+        });
+    }
+
+    #[test]
+    fn BusyReadback_DropsCaptureTick() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut swapchain = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+
+        for _ in 0..4 {
+            let _ = swapchain.present(0, 0);
+        }
+
+        with_test_session(|session| {
+            assert_eq!(session.backend.schedule_count, 3);
+            assert_eq!(session.backend.readback.dropped, 1);
+            assert!(session.backend.published.is_empty());
+            assert_eq!(
+                session
+                    .backend
+                    .readback
+                    .pending
+                    .iter()
+                    .filter(|slot| slot.is_some())
+                    .count(),
+                3
+            );
+        });
+    }
+
+    #[test]
+    fn present_capture_reads_back_buffer_before_original() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut swapchain = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        swapchain.desc.BufferDesc.RefreshRate.Numerator = 41;
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+
+        let _ = swapchain.present(0, 0);
+        swapchain.desc.BufferDesc.RefreshRate.Numerator = 41;
+        let _ = swapchain.present(0, 0);
+
+        with_test_session(|session| assert_eq!(session.backend.observed_markers, [41, 41]));
+    }
+
+    #[test]
+    fn PresentFailure_StillCallsOriginal() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut swapchain = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        swapchain.present_result = HRESULT(0x8000_4005_u32 as i32);
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+
+        let result = swapchain.present(3, 0x42);
+
+        assert_eq!(result, HRESULT(0x8000_4005_u32 as i32));
+        assert_eq!(swapchain.present_calls, 1);
+        assert_eq!(swapchain.last_sync, 3);
+        assert_eq!(swapchain.last_flags, 0x42);
+    }
+
+    #[test]
+    fn Present1_UsesOriginalReturn() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut swapchain = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        swapchain.present1_result = HRESULT(0x0002_0003);
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+        let parameters = DXGI_PRESENT_PARAMETERS::default();
+
+        let result = swapchain.present1(2, 0x18, &parameters);
+
+        assert_eq!(result, HRESULT(0x0002_0003));
+        assert_eq!(swapchain.present1_calls, 1);
+        assert_eq!(swapchain.last_sync, 2);
+        assert_eq!(swapchain.last_flags, 0x18);
+        assert_eq!(swapchain.last_parameters, &parameters as *const _ as usize);
+    }
+
+    #[test]
+    fn UnsupportedFormat_IsTerminal() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut swapchain = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT(28));
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+
+        let result = swapchain.present(0, 0);
+
+        assert_eq!(result, S_OK);
+        let snapshot = control.snapshot().unwrap();
+        assert_eq!(snapshot.backend_state, crate::control::BackendState::Error);
+        assert_eq!(
+            snapshot.terminal_status,
+            crate::control::TerminalStatus::UnsupportedFormat
+        );
+        assert_eq!(
+            snapshot.requested_state,
+            crate::control::RequestedState::Disabled
+        );
+        with_test_session(|session| {
+            assert!(!session.backend.active);
+            assert_eq!(session.backend.schedule_count, 0);
+        });
+    }
+
+    #[test]
+    fn Panic_DisablesBackendWithoutUnwind() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut swapchain = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        swapchain.present_result = HRESULT(0x0000_0001);
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+        with_test_session(|session| session.backend.panic_on_present = true);
+
+        let result = swapchain.present(0, 0);
+        let second = swapchain.present(0, 0);
+
+        assert_eq!(result, HRESULT(1));
+        assert_eq!(second, HRESULT(1));
+        assert_eq!(swapchain.present_calls, 2);
+        let snapshot = control.snapshot().unwrap();
+        assert_eq!(snapshot.backend_state, crate::control::BackendState::Error);
+        assert_eq!(
+            snapshot.terminal_status,
+            crate::control::TerminalStatus::BackendPanic
+        );
+        with_test_session(|session| assert!(!session.backend.active));
+    }
+}

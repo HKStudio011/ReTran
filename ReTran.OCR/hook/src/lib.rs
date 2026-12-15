@@ -1,7 +1,8 @@
 //! ReTran native hook support shared by the DLL, tests, and ABI vector generator.
 
-// Keep the scaffolded Windows SDK dependency used by both crate types.
-use windows as _;
+mod control;
+mod d3d11;
+mod dll;
 
 pub mod protocol;
 pub mod ring;
