@@ -3,8 +3,8 @@ using Microsoft.EntityFrameworkCore;
 namespace ReTran_App.Data;
 
 /// <summary>
-/// SQLite-backed DbContext for the App-owned translation cache (%LOCALAPPDATA%\ReTran\retran.db).
-/// DbContext dùng SQLite cho cache dịch thuật do App sở hữu (%LOCALAPPDATA%\ReTran\retran.db).
+/// SQLite-backed DbContext for App-owned translations and hook consent (%LOCALAPPDATA%\ReTran\retran.db).
+/// DbContext dùng SQLite cho bản dịch và consent hook do App sở hữu (%LOCALAPPDATA%\ReTran\retran.db).
 /// </summary>
 /// <param name="options">Context options for the configured provider. Tùy chọn context với provider đã cấu hình.</param>
 public sealed class RetranDbContext(DbContextOptions<RetranDbContext> options) : DbContext(options)
@@ -15,8 +15,13 @@ public sealed class RetranDbContext(DbContextOptions<RetranDbContext> options) :
     public DbSet<TranslationEntry> Translations => Set<TranslationEntry>();
 
     /// <summary>
-    /// Configures the unique cache key (Context, Text, Src, Dst).
-    /// Cấu hình key cache độc nhất (Context, Text, Src, Dst).
+    /// Durable per-executable hook consent rows. Các dòng consent hook bền vững theo executable.
+    /// </summary>
+    public DbSet<HookAllowlistEntry> HookAllowlist => Set<HookAllowlistEntry>();
+
+    /// <summary>
+    /// Configures the unique translation cache and normalized hook path keys.
+    /// Cấu hình các key độc nhất cho cache dịch thuật và path hook đã chuẩn hóa.
     /// </summary>
     /// <param name="modelBuilder">Builder used to configure entity mappings. Builder dùng để cấu hình ánh xạ entity.</param>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -24,6 +29,10 @@ public sealed class RetranDbContext(DbContextOptions<RetranDbContext> options) :
         modelBuilder.Entity<TranslationEntry>(entity =>
         {
             entity.HasIndex(e => new { e.Context, e.Text, e.Src, e.Dst }).IsUnique();
+        });
+        modelBuilder.Entity<HookAllowlistEntry>(entity =>
+        {
+            entity.HasIndex(e => e.PathKey).IsUnique();
         });
     }
 }

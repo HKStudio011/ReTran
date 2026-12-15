@@ -118,6 +118,7 @@ namespace ReTran_App
                 options => options.UseSqlite($"Data Source={dbPath}"),
                 ServiceLifetime.Singleton,
                 ServiceLifetime.Singleton);
+            builder.Services.AddSingleton<HookAllowlist>();
             builder.Services.AddSingleton<AppSettingsService>();
             builder.Services.AddSingleton<CoreProcessClient>();
             builder.Services.AddSingleton<ICorePeer>(sp => sp.GetRequiredService<CoreProcessClient>());
