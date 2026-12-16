@@ -72,7 +72,8 @@ public class PipelineControllerTests : IDisposable
             logger ?? NullLogger<PipelineController>.Instance,
             preview,
             previewMapName ?? UniquePreviewName("controller"),
-            wallpaperStore);
+            wallpaperStore,
+            new HookAllowlist(_controllerDb));
     }
 
     private AppWallpaperStore CreateWallpaperStore()
@@ -1360,6 +1361,223 @@ public class PipelineControllerTests : IDisposable
         Assert.Equal(PipelineController.IsOcrModelMissing(ocrError), ui.IsOcrModelMissing(ocrError));
         Assert.Equal(PipelineController.IsLlmComponentMissing(llmError), ui.IsLlmComponentMissing(llmError));
         Assert.False(ui.IsOcrModelMissing(new InvalidOperationException("ocr-model-missing: det/rec")));
+    }
+
+    private const string HookHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    private const string HookHwnd = "0x0000000000010A3C";
+    private const string HookPermit = "6e2f1c8d-86f4-4d5b-a0b3-28e0ebdbf8c3";
+    private static readonly string HookPath = Path.Combine(
+        Path.GetTempPath(), "ReTran Hook Games", "d3d11_fixture.exe");
+
+    [Fact]
+    public async Task HookStart_ChecksAllowlistBeforeAuthorize()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        UseLocalLlm();
+        peer.Reply = HookReply;
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        RpcException error = await Assert.ThrowsAsync<RpcException>(() =>
+            controller.StartAsync(HookSource(), CancellationToken.None));
+
+        Assert.Contains("capture-error:consent-denied", error.Message, StringComparison.Ordinal);
+        Assert.Equal(new[] { "hook.inspect" }, peer.Calls.Select(call => call.Method));
+        Assert.Equal(HookHwnd, peer.Calls[0].Params!["hwnd"]!.GetValue<string>());
+        Assert.Single(peer.Calls[0].Params!.AsObject());
+    }
+
+    [Fact]
+    public async Task HookStart_SendsProcessIdHwndAndPermit()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        await GrantHookAsync();
+        peer.Reply = HookReply;
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        await controller.StartAsync(HookSource(), CancellationToken.None);
+
+        Assert.Equal(new[] { "hook.inspect", "hook.authorize", "core.start" },
+            peer.Calls.Select(call => call.Method));
+        JsonObject authorize = peer.Calls[1].Params!.AsObject();
+        Assert.Equal(2, authorize.Count);
+        Assert.Equal(1234, authorize["processId"]!.GetValue<int>());
+        Assert.Equal(HookHwnd, authorize["hwnd"]!.GetValue<string>());
+
+        JsonObject source = peer.Calls[2].Params!["source"]!.AsObject();
+        Assert.Equal(4, source.Count);
+        Assert.Equal("hook", source["kind"]!.GetValue<string>());
+        Assert.Equal(1234, source["processId"]!.GetValue<int>());
+        Assert.Equal(HookHwnd, source["hwnd"]!.GetValue<string>());
+        Assert.Equal(HookPermit, source["permit"]!.GetValue<string>());
+
+        SourceSelection active = Assert.IsType<SourceSelection>(controller.ActiveSource);
+        Assert.True(active.UseWindow);
+        Assert.True(active.UseHook);
+        Assert.Equal(HookHwnd, active.HwndHex);
+        Assert.Equal(1234, active.ProcessId);
+    }
+
+    [Fact]
+    public async Task HookStart_LocalLlm_AuthorizesAfterReadyImmediatelyBeforeCoreStart()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        await GrantHookAsync();
+        UseLocalLlm();
+        peer.Reply = HookReply;
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        await controller.StartAsync(HookSource(), CancellationToken.None);
+
+        Assert.Equal(
+            new[]
+            {
+                "hook.inspect", "llm.models.set", "llm.server.start", "llm.server.status",
+                "hook.authorize", "core.start",
+            },
+            peer.Calls.Select(call => call.Method));
+    }
+
+    [Fact]
+    public async Task HookStart_LocalLlm_RechecksAllowlistAfterReady()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        await GrantHookAsync();
+        UseLocalLlm();
+        peer.Reply = HookReply;
+        peer.Called += method =>
+        {
+            if (method != "llm.server.status") return;
+            using var db = new RetranDbContext(_options);
+            new HookAllowlist(db).RevokeAsync(HookPath, CancellationToken.None).GetAwaiter().GetResult();
+        };
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        RpcException error = await Assert.ThrowsAsync<RpcException>(() =>
+            controller.StartAsync(HookSource(), CancellationToken.None));
+
+        Assert.Contains("capture-error:consent-denied", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(peer.Calls, call => call.Method is "hook.authorize" or "core.start");
+        Assert.Contains(peer.Calls, call => call.Method == "llm.server.stop");
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("not-a-guid")]
+    [InlineData("00000000-0000-0000-0000-000000000000")]
+    public async Task HookStart_MalformedOrMissingPermit_DeniesWithoutCoreStart(string permit)
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        await GrantHookAsync();
+        peer.Reply = method => method switch
+        {
+            "hook.inspect" => HookInspection(),
+            "hook.authorize" => permit == "missing"
+                ? new JsonObject()
+                : new JsonObject { ["permit"] = permit },
+            _ => null,
+        };
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        RpcException error = await Assert.ThrowsAsync<RpcException>(() =>
+            controller.StartAsync(HookSource(), CancellationToken.None));
+
+        Assert.Contains("capture-error:consent-denied", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(peer.Calls, call => call.Method is "core.start" or "hook.revoke");
+    }
+
+    [Fact]
+    public async Task HookStart_CoreStartFailure_RevokesPermitAndPreservesOriginalError()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        await GrantHookAsync();
+        peer.Reply = method => method == "core.start"
+            ? throw new RpcException(-32603, "core start exploded")
+            : HookReply(method);
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        RpcException error = await Assert.ThrowsAsync<RpcException>(() =>
+            controller.StartAsync(HookSource(), CancellationToken.None));
+
+        Assert.Equal("core start exploded", error.Message);
+        (string Method, JsonNode? Params) revoke = Assert.Single(peer.Calls, call => call.Method == "hook.revoke");
+        Assert.Equal(HookPermit, revoke.Params!["permit"]!.GetValue<string>());
+        Assert.Single(revoke.Params!.AsObject());
+        Assert.Contains(peer.Calls, call => call.Method == "core.stop");
+    }
+
+    [Fact]
+    public async Task HookStart_PipelineAlreadyRunning_RevokesOwnPermitWithoutCoreStop()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        await GrantHookAsync();
+        peer.Reply = method => method == "core.start"
+            ? throw new RpcException(-32603, "pipeline already running")
+            : HookReply(method);
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        RpcException error = await Assert.ThrowsAsync<RpcException>(() =>
+            controller.StartAsync(HookSource(), CancellationToken.None));
+
+        Assert.Equal("pipeline already running", error.Message);
+        Assert.Equal(HookPermit, Assert.Single(peer.Calls,
+            call => call.Method == "hook.revoke").Params!["permit"]!.GetValue<string>());
+        Assert.DoesNotContain(peer.Calls, call => call.Method is "core.stop" or "llm.server.stop");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Start_LegacySourceJson_RemainsUnchanged(bool useWindow)
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        SourceSelection selection = useWindow
+            ? new SourceSelection(true, 0, "0x1234")
+            : new SourceSelection(false, 2, null);
+
+        await controller.StartAsync(selection, CancellationToken.None);
+
+        (string Method, JsonNode? Params) start = Assert.Single(peer.Calls);
+        Assert.Equal("core.start", start.Method);
+        JsonObject source = start.Params!["source"]!.AsObject();
+        if (useWindow)
+        {
+            Assert.Equal(2, source.Count);
+            Assert.Equal("window", source["kind"]!.GetValue<string>());
+            Assert.Equal("0x1234", source["hwnd"]!.GetValue<string>());
+        }
+        else
+        {
+            Assert.Equal(2, source.Count);
+            Assert.Equal("screen", source["kind"]!.GetValue<string>());
+            Assert.Equal(2, source["monitor"]!.GetValue<int>());
+        }
+    }
+
+    private static SourceSelection HookSource() =>
+        new(UseWindow: true, Monitor: 0, HwndHex: HookHwnd, UseHook: true, ProcessId: 0);
+
+    private static JsonObject HookInspection() => new()
+    {
+        ["processId"] = 1234,
+        ["hwnd"] = HookHwnd,
+        ["path"] = HookPath,
+        ["sha256"] = HookHash,
+        ["displayName"] = "d3d11_fixture.exe",
+    };
+
+    private static JsonNode? HookReply(string method) => method switch
+    {
+        "hook.inspect" => HookInspection(),
+        "hook.authorize" => new JsonObject { ["permit"] = HookPermit },
+        _ => null,
+    };
+
+    private async Task GrantHookAsync()
+    {
+        await using var db = new RetranDbContext(_options);
+        await new HookAllowlist(db).GrantAsync(HookPath, HookHash, "d3d11_fixture.exe",
+            TestContext.Current.CancellationToken);
     }
 
     private void UseLocalLlm() => new AppSettingsService(_settingsPath).Save(AppSettings.Default with

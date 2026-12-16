@@ -1,4 +1,6 @@
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using ReTran_App.Data;
 using ReTran_App.Services;
 
@@ -172,6 +174,85 @@ public sealed class HookAllowlistTests : IDisposable
         HookAllowlistEntry row = await db.HookAllowlist.SingleAsync(Ct);
         Assert.False(row.Enabled);
         Assert.False(await allowlist.IsAllowedAsync(path, HashA, Ct));
+    }
+
+    [Fact]
+    public async Task Grant_And_Revoke_ClearChangeTrackerAfterWrites()
+    {
+        string path = ExePath("Game.exe");
+        await using var db = new RetranDbContext(_options);
+        var allowlist = new HookAllowlist(db);
+
+        await allowlist.GrantAsync(path, HashA, "Game", Ct);
+        Assert.Empty(db.ChangeTracker.Entries());
+
+        await allowlist.RevokeAsync(path, Ct);
+        Assert.Empty(db.ChangeTracker.Entries());
+        Assert.False(await allowlist.IsAllowedAsync(path, HashA, Ct));
+    }
+
+    [Fact]
+    public async Task ConcurrentOperations_AreSerializedOnSharedContext()
+    {
+        var blocker = new BlockingCommandInterceptor();
+        var options = new DbContextOptionsBuilder<RetranDbContext>()
+            .UseSqlite($"Data Source={_dbPath};Pooling=False")
+            .AddInterceptors(blocker)
+            .Options;
+        await using var db = new RetranDbContext(options);
+        var allowlist = new HookAllowlist(db);
+        string path = ExePath("Game.exe");
+        blocker.IsEnabled = true;
+
+        Task grant = allowlist.GrantAsync(path, HashA, "Game", Ct);
+        await blocker.FirstCommand.Task.WaitAsync(Ct);
+        Task<bool> check = allowlist.IsAllowedAsync(path, HashA, Ct);
+        blocker.Release();
+
+        await grant;
+        Assert.True(await check);
+        Assert.Empty(db.ChangeTracker.Entries());
+    }
+
+    [Fact]
+    public async Task Revoke_UnknownPath_IsNoOpAndLeavesOtherConsentEnabled()
+    {
+        string path = ExePath("Game.exe");
+        await using var db = new RetranDbContext(_options);
+        var allowlist = new HookAllowlist(db);
+        await allowlist.GrantAsync(path, HashA, "Game", Ct);
+
+        await allowlist.RevokeAsync(ExePath("Other.exe"), Ct);
+
+        Assert.True(await allowlist.IsAllowedAsync(path, HashA, Ct));
+        HookAllowlistEntry row = Assert.Single(await db.HookAllowlist.AsNoTracking().ToListAsync(Ct));
+        Assert.True(row.Enabled);
+        Assert.Empty(db.ChangeTracker.Entries());
+    }
+
+    private sealed class BlockingCommandInterceptor : DbCommandInterceptor
+    {
+        private int _armed = 1;
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool IsEnabled { get; set; }
+        public TaskCompletionSource FirstCommand { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (IsEnabled && Interlocked.Exchange(ref _armed, 0) == 1)
+            {
+                FirstCommand.TrySetResult();
+                await _release.Task.WaitAsync(cancellationToken);
+            }
+            return result;
+        }
+
+        public void Release() => _release.TrySetResult();
     }
 
     private static string ExePath(string fileName) =>

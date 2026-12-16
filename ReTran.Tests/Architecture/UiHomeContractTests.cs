@@ -170,6 +170,29 @@ public class UiHomeContractTests
     }
 
     [Fact]
+    public void SourceSelection_HookKeepsWindowAnchorAndThreeArgumentDefaults()
+    {
+        var legacy = new SourceSelection(true, 0, "0x42");
+        Assert.False(legacy.UseHook);
+        Assert.Equal(0, legacy.ProcessId);
+
+        var game = new SourceSelection(true, 0, "0x42", UseHook: true, ProcessId: 99);
+        Assert.True(game.UseWindow);
+        Assert.Equal("0x42", game.HwndHex);
+        Assert.True(game.UseHook);
+        Assert.Equal(99, game.ProcessId);
+
+        ParameterInfo[] parameters = typeof(SourceSelection).GetConstructors().Single().GetParameters();
+        Assert.Equal(
+            new[] { "UseWindow", "Monitor", "HwndHex", "UseHook", "ProcessId" },
+            parameters.Select(parameter => parameter.Name));
+        Assert.True(parameters[3].HasDefaultValue);
+        Assert.Equal(false, parameters[3].DefaultValue);
+        Assert.True(parameters[4].HasDefaultValue);
+        Assert.Equal(0, parameters[4].DefaultValue);
+    }
+
+    [Fact]
     public async Task Home_RuntimeSmoke_SourceGateStartStopFloatingOverlayAndQuickSettings()
     {
         await using var fx = new HomeTestHarness();

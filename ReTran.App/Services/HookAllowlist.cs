@@ -11,6 +11,7 @@ namespace ReTran_App.Services;
 public sealed class HookAllowlist(RetranDbContext db)
 {
     private readonly RetranDbContext _db = db ?? throw new ArgumentNullException(nameof(db));
+    private readonly SemaphoreSlim _gate = new(1, 1);
 
     /// <summary>
     /// Explicitly grants or refreshes consent for one executable, upserting by normalized path.
@@ -25,25 +26,34 @@ public sealed class HookAllowlist(RetranDbContext db)
     public async Task GrantAsync(
         string executablePath, string sha256, string displayName, CancellationToken ct)
     {
-        (string fullPath, string pathKey) = NormalizePath(executablePath);
-        if (!IsValidHash(sha256))
-            throw new ArgumentException("SHA-256 must contain exactly 64 lowercase hexadecimal characters.", nameof(sha256));
-        ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
-
-        HookAllowlistEntry? row = await _db.HookAllowlist
-            .SingleOrDefaultAsync(e => e.PathKey == pathKey, ct);
-        if (row is null)
+        await _gate.WaitAsync(ct);
+        try
         {
-            row = new HookAllowlistEntry { PathKey = pathKey };
-            _db.HookAllowlist.Add(row);
-        }
+            (string fullPath, string pathKey) = NormalizePath(executablePath);
+            if (!IsValidHash(sha256))
+                throw new ArgumentException("SHA-256 must contain exactly 64 lowercase hexadecimal characters.", nameof(sha256));
+            ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
 
-        row.ExecutablePath = fullPath;
-        row.Sha256 = sha256;
-        row.DisplayName = displayName;
-        row.ConsentedAtUtc = DateTime.UtcNow;
-        row.Enabled = true;
-        await _db.SaveChangesAsync(ct);
+            HookAllowlistEntry? row = await _db.HookAllowlist
+                .SingleOrDefaultAsync(e => e.PathKey == pathKey, ct);
+            if (row is null)
+            {
+                row = new HookAllowlistEntry { PathKey = pathKey };
+                _db.HookAllowlist.Add(row);
+            }
+
+            row.ExecutablePath = fullPath;
+            row.Sha256 = sha256;
+            row.DisplayName = displayName;
+            row.ConsentedAtUtc = DateTime.UtcNow;
+            row.Enabled = true;
+            try { await _db.SaveChangesAsync(ct); }
+            finally { _db.ChangeTracker.Clear(); }
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
@@ -56,13 +66,21 @@ public sealed class HookAllowlist(RetranDbContext db)
     /// <returns><see langword="true"/> only for an enabled exact match; otherwise <see langword="false"/>. <see langword="true"/> chỉ khi có dòng đang bật khớp chính xác; ngược lại <see langword="false"/>.</returns>
     public async Task<bool> IsAllowedAsync(string executablePath, string sha256, CancellationToken ct)
     {
-        ArgumentNullException.ThrowIfNull(executablePath);
-        ArgumentNullException.ThrowIfNull(sha256);
-        if (!IsValidHash(sha256)) return false;
+        await _gate.WaitAsync(ct);
+        try
+        {
+            ArgumentNullException.ThrowIfNull(executablePath);
+            ArgumentNullException.ThrowIfNull(sha256);
+            if (!IsValidHash(sha256)) return false;
 
-        string pathKey = Path.GetFullPath(executablePath).ToUpperInvariant();
-        return await _db.HookAllowlist.AsNoTracking().AnyAsync(
-            e => e.Enabled && e.PathKey == pathKey && e.Sha256 == sha256, ct);
+            string pathKey = Path.GetFullPath(executablePath).ToUpperInvariant();
+            return await _db.HookAllowlist.AsNoTracking().AnyAsync(
+                e => e.Enabled && e.PathKey == pathKey && e.Sha256 == sha256, ct);
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
@@ -71,8 +89,18 @@ public sealed class HookAllowlist(RetranDbContext db)
     /// </summary>
     /// <param name="ct">Token used to cancel the query. Token dùng để hủy truy vấn.</param>
     /// <returns>Enabled consent rows. Các dòng consent đang bật.</returns>
-    public async Task<IReadOnlyList<HookAllowlistEntry>> ListEnabledAsync(CancellationToken ct) =>
-        await _db.HookAllowlist.AsNoTracking().Where(e => e.Enabled).ToListAsync(ct);
+    public async Task<IReadOnlyList<HookAllowlistEntry>> ListEnabledAsync(CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            return await _db.HookAllowlist.AsNoTracking().Where(e => e.Enabled).ToListAsync(ct);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
 
     /// <summary>
     /// Disables consent for a normalized executable path without deleting the row or other App data.
@@ -83,13 +111,26 @@ public sealed class HookAllowlist(RetranDbContext db)
     /// <returns>A task that completes once revocation is committed; unknown paths are a no-op. Task hoàn tất khi revoke đã commit; path không tồn tại được bỏ qua.</returns>
     public async Task RevokeAsync(string executablePath, CancellationToken ct)
     {
-        string pathKey = Path.GetFullPath(executablePath).ToUpperInvariant();
-        HookAllowlistEntry? row = await _db.HookAllowlist
-            .SingleOrDefaultAsync(e => e.PathKey == pathKey, ct);
-        if (row is null || !row.Enabled) return;
+        await _gate.WaitAsync(ct);
+        try
+        {
+            string pathKey = Path.GetFullPath(executablePath).ToUpperInvariant();
+            HookAllowlistEntry? row = await _db.HookAllowlist
+                .SingleOrDefaultAsync(e => e.PathKey == pathKey, ct);
+            if (row is null || !row.Enabled)
+            {
+                _db.ChangeTracker.Clear();
+                return;
+            }
 
-        row.Enabled = false;
-        await _db.SaveChangesAsync(ct);
+            row.Enabled = false;
+            try { await _db.SaveChangesAsync(ct); }
+            finally { _db.ChangeTracker.Clear(); }
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     private static (string FullPath, string PathKey) NormalizePath(string executablePath)

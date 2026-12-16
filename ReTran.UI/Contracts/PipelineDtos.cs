@@ -7,7 +7,14 @@ namespace ReTran_App.Core;
 /// <param name="UseWindow">True to capture a window, false to capture a monitor. True để capture cửa sổ, false để capture màn hình.</param>
 /// <param name="Monitor">Zero-based monitor index used when <paramref name="UseWindow"/> is false. Chỉ số màn hình (bắt đầu từ 0) dùng khi <paramref name="UseWindow"/> là false.</param>
 /// <param name="HwndHex">Window handle as a hex string (<c>0x…</c>) used when <paramref name="UseWindow"/> is true. Handle cửa sổ dạng chuỗi hex (<c>0x…</c>) dùng khi <paramref name="UseWindow"/> là true.</param>
-public sealed record SourceSelection(bool UseWindow, int Monitor, string? HwndHex);
+/// <param name="UseHook">True to capture through the game hook while retaining HWND anchoring. True để capture qua game hook trong khi vẫn neo theo HWND.</param>
+/// <param name="ProcessId">Inspected game process ID, or zero before inspection. PID của game đã inspect, hoặc zero trước khi inspect.</param>
+public sealed record SourceSelection(
+    bool UseWindow,
+    int Monitor,
+    string? HwndHex,
+    bool UseHook = false,
+    int ProcessId = 0);
 
 /// <summary>
 /// One display monitor offered as a capture source. Một màn hình được liệt kê làm nguồn capture.
