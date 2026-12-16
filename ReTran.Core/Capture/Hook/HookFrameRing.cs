@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 
 namespace ReTran.Core.Capture.Hook;
@@ -9,7 +10,7 @@ namespace ReTran.Core.Capture.Hook;
 /// </summary>
 public sealed class HookFrameRing
 {
-    private readonly Memory<byte> _mapping;
+    private readonly IHookRingView _view;
     private readonly HookFrameMapLayout _layout;
     private ulong _lastEmittedSequence;
     private long _lastTimestampQpc;
@@ -27,7 +28,19 @@ public sealed class HookFrameRing
     public HookFrameRing(Memory<byte> mapping, ulong expectedGeneration, ReadOnlySpan<byte> expectedNonce)
     {
         _layout = HookProtocol.ValidateFrameMap(mapping.Span, expectedGeneration, expectedNonce);
-        _mapping = mapping;
+        _view = new ManagedRingView(mapping);
+    }
+
+    internal HookFrameRing(
+        MemoryMappedViewAccessor mapping,
+        ulong mappingBytes,
+        ulong expectedGeneration,
+        ReadOnlySpan<byte> expectedNonce)
+    {
+        byte[] header = new byte[128];
+        mapping.ReadArray(0, header, 0, header.Length);
+        _layout = HookProtocol.ValidateFrameMapHeader(header, mappingBytes, expectedGeneration, expectedNonce);
+        _view = new SharedRingView(mapping);
     }
 
     /// <summary>
@@ -44,10 +57,9 @@ public sealed class HookFrameRing
         {
             for (int slot = 0; slot < 3; slot++)
             {
-                // ABI offsets preserve alignment. The successful CAS has acquire semantics, so the
-                // producer's metadata/pixel writes are visible before this reader accesses them.
-                ref int state = ref SlotState(slot);
-                if (Interlocked.CompareExchange(ref state, 3, 2) == 2)
+                // The successful CAS has acquire semantics, so the producer's metadata/pixel writes
+                // are visible before this reader accesses them. Rust must never reclaim Reading.
+                if (_view.CompareExchange(SlotOffset(slot) + 8, 3, 2) == 2)
                     claimed[claimedCount++] = slot;
             }
 
@@ -70,7 +82,7 @@ public sealed class HookFrameRing
             if (latest.Sequence == 0) return null;
 
             byte[] pixels = new byte[latest.PayloadBytes];
-            _mapping.Span.Slice(latest.SlotOffset + 64, latest.PayloadBytes).CopyTo(pixels);
+            _view.Read(latest.SlotOffset + 64, pixels);
             Frame frame = Frame.FromBgra(latest.Width, latest.Height, pixels);
             _lastEmittedSequence = latest.Sequence;
             _lastTimestampQpc = latest.TimestampQpc;
@@ -79,26 +91,21 @@ public sealed class HookFrameRing
         finally
         {
             for (int i = 0; i < claimedCount; i++)
-            {
-                // Release-store Free only after the owned copy is complete; Rust must never reclaim Reading.
-                Volatile.Write(ref SlotState(claimed[i]), 0);
-            }
+                _view.Release(SlotOffset(claimed[i]) + 8);
         }
     }
-
-    private ref int SlotState(int slot) =>
-        ref MemoryMarshal.Cast<byte, int>(_mapping.Span.Slice(SlotOffset(slot) + 8, 4))[0];
 
     private SlotMetadata ValidateSlot(int slot)
     {
         int offset = SlotOffset(slot);
-        ReadOnlySpan<byte> header = _mapping.Span.Slice(offset, 64);
+        byte[] header = new byte[64];
+        _view.Read(offset, header);
         ulong sequence = U64(header, 0);
         uint width = U32(header, 16);
         uint height = U32(header, 20);
         uint stride = U32(header, 24);
         uint payloadBytes = U32(header, 28);
-        long timestampQpc = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(32, 8));
+        long timestampQpc = BinaryPrimitives.ReadInt64LittleEndian(header.AsSpan(32, 8));
 
         if (sequence == 0) throw Invalid("sequence");
         if (U32(header, 12) != 1) throw Invalid("slot format");
@@ -108,7 +115,7 @@ public sealed class HookFrameRing
         if (payloadBytes != checked(stride * height)) throw Invalid("payload bytes");
         if (timestampQpc < 0) throw Invalid("timestamp");
         if (U64(header, 40) != 64) throw Invalid("payload offset");
-        if (header.Slice(48, 16).IndexOfAnyExcept((byte)0) >= 0) throw Invalid("slot reserved bytes");
+        if (header.AsSpan(48, 16).IndexOfAnyExcept((byte)0) >= 0) throw Invalid("slot reserved bytes");
 
         int payload = checked((int)payloadBytes);
         if (checked((ulong)64 + payloadBytes) > _layout.SlotStrideBytes) throw Invalid("payload capacity");
@@ -133,4 +140,52 @@ public sealed class HookFrameRing
         int Height,
         int PayloadBytes,
         long TimestampQpc);
+
+    private interface IHookRingView
+    {
+        int CompareExchange(int offset, int value, int comparand);
+        void Release(int offset);
+        void Read(int offset, byte[] destination);
+    }
+
+    private sealed class ManagedRingView(Memory<byte> mapping) : IHookRingView
+    {
+        public int CompareExchange(int offset, int value, int comparand)
+        {
+            ref int state = ref MemoryMarshal.Cast<byte, int>(mapping.Span.Slice(offset, 4))[0];
+            return Interlocked.CompareExchange(ref state, value, comparand);
+        }
+
+        public void Release(int offset)
+        {
+            ref int state = ref MemoryMarshal.Cast<byte, int>(mapping.Span.Slice(offset, 4))[0];
+            Volatile.Write(ref state, 0);
+        }
+
+        public void Read(int offset, byte[] destination) =>
+            mapping.Span.Slice(offset, destination.Length).CopyTo(destination);
+    }
+
+    private sealed class SharedRingView(MemoryMappedViewAccessor mapping) : IHookRingView
+    {
+        private readonly nint _base = mapping.SafeMemoryMappedViewHandle.DangerousGetHandle();
+
+        public unsafe int CompareExchange(int offset, int value, int comparand)
+        {
+            ref int state = ref *(int*)(_base + offset);
+            return Interlocked.CompareExchange(ref state, value, comparand);
+        }
+
+        public unsafe void Release(int offset)
+        {
+            ref int state = ref *(int*)(_base + offset);
+            Volatile.Write(ref state, 0);
+        }
+
+        public void Read(int offset, byte[] destination)
+        {
+            int read = mapping.ReadArray(offset, destination, 0, destination.Length);
+            if (read != destination.Length) throw Invalid("short shared-memory read");
+        }
+    }
 }

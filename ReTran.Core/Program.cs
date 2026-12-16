@@ -134,7 +134,7 @@ public static class Program
 
         await using var host = new PipelineHost(rpc, registry, server, Console.Error,
             sourceFactory: null, annotator: new FrameAnnotator(), annotatorFps: config.CaptureFps,
-            llmFactory: LlmFactory);
+            llmFactory: LlmFactory, preparedHookFactory: hookSessions.PrepareSourceAsync);
         server.Register("core.start", p => host.StartAsync(p, CancellationToken.None));
         server.Register("core.stop", async p =>
         {

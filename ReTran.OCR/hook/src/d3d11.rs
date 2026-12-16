@@ -66,6 +66,30 @@ type Present1Fn = unsafe extern "system" fn(
 type ResizeBuffersFn =
     unsafe extern "system" fn(*mut c_void, u32, u32, u32, DXGI_FORMAT, u32) -> HRESULT;
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    #[link_name = "CreateWindowExW"]
+    fn create_window_ex_w(
+        extended_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: *mut c_void,
+        menu: *mut c_void,
+        instance: *mut c_void,
+        parameter: *const c_void,
+    ) -> *mut c_void;
+    #[link_name = "DestroyWindow"]
+    fn destroy_window(hwnd: *mut c_void) -> i32;
+    #[cfg(test)]
+    #[link_name = "IsWindow"]
+    fn is_window(hwnd: *mut c_void) -> i32;
+}
+
 static ORIGINAL_PRESENT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIGINAL_PRESENT1: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIGINAL_RESIZE_BUFFERS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -863,72 +887,140 @@ unsafe fn call_original_resize_buffers(
     unsafe { original(this, buffer_count, width, height, new_format, flags) }
 }
 
-fn install_detours(target_hwnd: i64) -> Result<(), ControlError> {
-    let mut desc = DXGI_SWAP_CHAIN_DESC::default();
-    desc.BufferDesc.Width = 16;
-    desc.BufferDesc.Height = 16;
-    desc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    desc.SampleDesc.Count = 1;
-    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = 2;
-    desc.OutputWindow = windows::Win32::Foundation::HWND(target_hwnd as *mut c_void);
-    desc.Windowed = true.into();
-    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    let mut swapchain = None;
-    let mut device = None;
-    let mut context = None;
-    // SAFETY: the temporary swapchain is created in this process on the
-    // consented HWND and all output objects remain alive through discovery.
-    unsafe {
-        D3D11CreateDeviceAndSwapChain(
-            None::<&IDXGIAdapter>,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE(null_mut()),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&desc),
-            Some(&mut swapchain),
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )?;
+struct DiscoveryWindow(*mut c_void);
+
+impl DiscoveryWindow {
+    fn new() -> Result<Self, ControlError> {
+        let class_name: Vec<u16> = "Static\0".encode_utf16().collect();
+        let window_name: Vec<u16> = "ReTran.Hook.Discovery\0".encode_utf16().collect();
+        // SAFETY: strings are NUL-terminated, the built-in Static class needs no
+        // module handle, and WS_POPUP without WS_VISIBLE keeps the helper hidden.
+        let hwnd = unsafe {
+            create_window_ex_w(
+                0,
+                class_name.as_ptr(),
+                window_name.as_ptr(),
+                0x8000_0000,
+                0,
+                0,
+                16,
+                16,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(windows::core::Error::from_thread().into());
+        }
+        Ok(Self(hwnd))
     }
-    let swapchain = swapchain.ok_or(ProtocolError::InvalidMetadata("discovery swapchain"))?;
-    let swapchain1 = swapchain.cast::<IDXGISwapChain1>().ok();
-    let base = Interface::as_raw(&swapchain);
-    // SAFETY: the live base COM object begins with its native vtable pointer.
-    let base_vtable = unsafe { object_vtable(base) };
-    if let Some(swapchain1) = &swapchain1 {
-        // SAFETY: the live derived COM object also begins with its vtable pointer.
-        let derived_vtable = unsafe { object_vtable(Interface::as_raw(swapchain1)) };
-        if base_vtable != derived_vtable {
-            return Err(ProtocolError::InvalidMetadata("split DXGI vtables").into());
+}
+
+impl Drop for DiscoveryWindow {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: this owner drops on the same worker that created the HWND.
+            unsafe { destroy_window(self.0) };
         }
     }
-    // SAFETY: every slot index/signature is fixed by the IDXGISwapChain[1] ABI.
-    unsafe {
-        install_vtable_entry(
-            base_vtable,
-            PRESENT_SLOT,
-            present_detour as *mut c_void,
-            &ORIGINAL_PRESENT,
-        )?;
-        install_vtable_entry(
-            base_vtable,
-            RESIZE_BUFFERS_SLOT,
-            resize_buffers_detour as *mut c_void,
-            &ORIGINAL_RESIZE_BUFFERS,
-        )?;
-        if swapchain1.is_some() {
-            install_vtable_entry(
-                base_vtable,
-                PRESENT1_SLOT,
-                present1_detour as *mut c_void,
-                &ORIGINAL_PRESENT1,
+}
+
+fn with_discovery_window<R>(
+    operation: impl FnOnce(*mut c_void) -> Result<R, ControlError>,
+) -> Result<R, ControlError> {
+    let window = DiscoveryWindow::new()?;
+    let result = operation(window.0);
+    // The helper is destroyed after the operation on success, error, or panic;
+    // COM discovery values inside the operation have their own RAII cleanup.
+    drop(window);
+    result
+}
+
+fn install_detours(_target_hwnd: i64) -> Result<(), ControlError> {
+    with_discovery_window(|helper_hwnd| {
+        let mut desc = DXGI_SWAP_CHAIN_DESC::default();
+        desc.BufferDesc.Width = 16;
+        desc.BufferDesc.Height = 16;
+        desc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        // Discovery must never target the consented/game HWND, which may already
+        // own a flip swapchain. Real capture still checks the consented HWND.
+        desc.OutputWindow = windows::Win32::Foundation::HWND(helper_hwnd);
+        desc.Windowed = true.into();
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        let mut swapchain = None;
+        let mut device = None;
+        let mut context = None;
+        // SAFETY: the temporary swapchain is created on the hidden worker-owned
+        // helper and all output COM objects remain alive through vtable discovery.
+        unsafe {
+            D3D11CreateDeviceAndSwapChain(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE(null_mut()),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&desc),
+                Some(&mut swapchain),
+                Some(&mut device),
+                None,
+                Some(&mut context),
             )?;
         }
-    }
+        let swapchain = swapchain.ok_or(ProtocolError::InvalidMetadata("discovery swapchain"))?;
+        let swapchain1 = swapchain.cast::<IDXGISwapChain1>().ok();
+        let base = Interface::as_raw(&swapchain);
+        // SAFETY: the live base COM object begins with its native vtable pointer.
+        let base_vtable = unsafe { object_vtable(base) };
+        if let Some(swapchain1) = &swapchain1 {
+            // SAFETY: the live derived COM object also begins with its vtable pointer.
+            let derived_vtable = unsafe { object_vtable(Interface::as_raw(swapchain1)) };
+            if base_vtable != derived_vtable {
+                return Err(ProtocolError::InvalidMetadata("split DXGI vtables").into());
+            }
+        }
+        // SAFETY: every slot index/signature is fixed by the IDXGISwapChain[1] ABI.
+        unsafe {
+            install_vtable_entry(
+                base_vtable,
+                PRESENT_SLOT,
+                present_detour as *mut c_void,
+                &ORIGINAL_PRESENT,
+            )?;
+            install_vtable_entry(
+                base_vtable,
+                RESIZE_BUFFERS_SLOT,
+                resize_buffers_detour as *mut c_void,
+                &ORIGINAL_RESIZE_BUFFERS,
+            )?;
+            if swapchain1.is_some() {
+                install_vtable_entry(
+                    base_vtable,
+                    PRESENT1_SLOT,
+                    present1_detour as *mut c_void,
+                    &ORIGINAL_PRESENT1,
+                )?;
+            }
+        }
+        // Success cleanup is explicit; early errors use the same COM RAII drops.
+        drop(swapchain1);
+        drop(swapchain);
+        if let Some(context) = &context {
+            // SAFETY: the helper context is live and no discovery frame is bound.
+            unsafe {
+                context.ClearState();
+                context.Flush();
+            }
+        }
+        drop(context);
+        drop(device);
+        Ok(())
+    })?;
     DETOURS_INSTALLED.store(true, Ordering::Release);
     Ok(())
 }
@@ -1394,6 +1486,29 @@ mod tests {
                 control: control.clone(),
                 backend,
             }));
+    }
+
+    #[test]
+    fn DiscoveryWindow_NeverUsesConsentedHwndAndIsDestroyedOnSuccessAndError() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        for succeeds in [true, false] {
+            let target_hwnd = 0x1234;
+            let helper = Cell::new(null_mut());
+            let result = with_discovery_window(|hwnd| {
+                helper.set(hwnd);
+                assert_ne!(target_hwnd, hwnd as i64);
+                if succeeds {
+                    Ok(())
+                } else {
+                    Err(ProtocolError::InvalidMetadata("injected discovery failure").into())
+                }
+            });
+
+            assert_eq!(succeeds, result.is_ok());
+            assert!(!helper.get().is_null());
+            // DestroyWindow must run on the creating worker thread on both paths.
+            assert_eq!(0, unsafe { is_window(helper.get()) });
+        }
     }
 
     #[test]

@@ -38,6 +38,13 @@ public static class HookProtocol
     public static HookFrameMapLayout ValidateFrameMap(
         ReadOnlySpan<byte> mapping,
         ulong expectedGeneration,
+        ReadOnlySpan<byte> expectedNonce) =>
+        ValidateFrameMapHeader(mapping, checked((ulong)mapping.Length), expectedGeneration, expectedNonce);
+
+    internal static HookFrameMapLayout ValidateFrameMapHeader(
+        ReadOnlySpan<byte> mapping,
+        ulong mappingBytes,
+        ulong expectedGeneration,
         ReadOnlySpan<byte> expectedNonce)
     {
         if (expectedNonce.Length != 16)
@@ -55,13 +62,13 @@ public static class HookProtocol
         if (U32(mapping, 56) != 3) throw Invalid("slot count");
         if (U32(mapping, 60) != 64) throw Invalid("slot header bytes");
         if (U64(mapping, 64) != layout.SlotStrideBytes) throw Invalid("slot stride");
-        if (U64(mapping, 72) != layout.MappingBytes || layout.MappingBytes != (ulong)mapping.Length)
+        if (U64(mapping, 72) != layout.MappingBytes || layout.MappingBytes != mappingBytes)
             throw Invalid("mapping bytes");
         if (mapping.Slice(80, 48).IndexOfAnyExcept((byte)0) >= 0) throw Invalid("reserved bytes");
         return layout;
     }
 
-    private static HookFrameMapLayout CreateLayout(uint width, uint height)
+    internal static HookFrameMapLayout CreateLayout(uint width, uint height)
     {
         if (width == 0 || height == 0) throw Invalid("dimensions");
         uint stride = checked(width * 4);

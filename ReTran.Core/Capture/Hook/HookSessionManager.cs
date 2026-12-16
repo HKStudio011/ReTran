@@ -28,7 +28,7 @@ public sealed class HookSessionManager : IDisposable
     /// Tạo manager dùng Win32 inspection thật và đồng hồ hệ thống.
     /// </summary>
     public HookSessionManager()
-        : this(new HookProcessInspector(), injector: null, TimeProvider.System)
+        : this(new HookProcessInspector(), new ProcessInjector(), TimeProvider.System)
     {
     }
 
@@ -257,6 +257,30 @@ public sealed class HookSessionManager : IDisposable
         finally
         {
             current?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Binds a single-use permit to a prepared hook source without starting capture or injecting.
+    /// Bind permit dùng một lần vào hook source đã chuẩn bị mà không start capture hoặc inject.
+    /// </summary>
+    /// <param name="target">Authorized process and window. Process và cửa sổ đã được cấp phép.</param>
+    /// <param name="permitId">Nonzero permit returned by <c>hook.authorize</c>. Permit khác zero do <c>hook.authorize</c> trả về.</param>
+    /// <param name="ct">Token used to cancel binding. Token để hủy binding.</param>
+    /// <returns>The unstarted source owning the bound permit. Source chưa start và sở hữu permit đã bind.</returns>
+    /// <exception cref="HookCaptureException">The permit or current identity is denied. Permit hoặc identity hiện tại bị từ chối.</exception>
+    public async Task<ICaptureSource> PrepareSourceAsync(HookTarget target, Guid permitId, CancellationToken ct)
+    {
+        HookPermitBinding binding = await BindAsync(target, permitId, ct).ConfigureAwait(false);
+        try
+        {
+            IHookInjector injector = Injector ?? throw Denied("hook injection is unavailable.");
+            return new HookCaptureSource(binding, injector);
+        }
+        catch
+        {
+            binding.Dispose();
+            throw;
         }
     }
 
