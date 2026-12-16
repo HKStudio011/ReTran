@@ -47,6 +47,8 @@ internal sealed class HookSharedMemory : IDisposable
     private FrameMapResources? _frame;
     private byte[] _nonce = [];
     private bool _initialized;
+    private bool _quiescenceRequired;
+    private Task? _cleanupOwner;
     private bool _disposed;
 
     internal HookSharedMemory(HookTarget target, int captureFps = 10)
@@ -68,12 +70,13 @@ internal sealed class HookSharedMemory : IDisposable
             _controlMapping = NativeMethods.CreateMapping($@"Local\ReTran.Hook.Control.V1.{_pid}", ControlBytes);
             _control = _controlMapping.CreateViewAccessor(0, ControlBytes, MemoryMappedFileAccess.ReadWrite);
             _controlEvent = NativeMethods.CreateEvent($@"Local\ReTran.Hook.ControlEvent.V1.{_pid}");
-            InitializeControl(wait == WaitAbandoned);
+            InitializeControl();
             _initialized = true;
         }
         catch
         {
-            DisposeResources(requestStop: false);
+            if (_quiescenceRequired) StartCleanupOwner();
+            else ReleaseResources();
             throw;
         }
     }
@@ -174,23 +177,36 @@ internal sealed class HookSharedMemory : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed || _cleanupOwner is not null) return;
+            if (_initialized)
+            {
+                _quiescenceRequired = true;
+                if (_control!.ReadUInt32(20) != 0) _control.Write(20, 2u);
+                Thread.MemoryBarrier();
+                Signal();
+                if (!WaitForNativeQuiescence(DormantTimeout))
+                {
+                    // A background owner keeps the control objects and mutex until the native
+                    // backend acknowledges. The caller gets a bounded, typed failure instead.
+                    StartCleanupOwner();
+                    throw new HookCaptureException("hook-timeout", "native backend did not become quiescent in time.");
+                }
+            }
             _disposed = true;
-            DisposeResources(requestStop: _initialized);
+            ReleaseResources();
         }
     }
 
-    private void InitializeControl(bool abandoned)
+    private void InitializeControl()
     {
         byte[] existingBytes = ReadControlBytes();
         HookControlSnapshot? previous = null;
         if (existingBytes.Any(b => b != 0))
         {
             previous = ParseControl(existingBytes, _pid);
-            if (abandoned && !IsStale(previous.Value.CoreHeartbeatQpc, DormantTimeout))
-                throw Denied("an abandoned session still has a live Core heartbeat.");
-            if (previous.Value.BackendState is not (4 or 5) && previous.Value.HookHeartbeatQpc != 0)
-                DisablePreviousBackend();
+            // A zero heartbeat can mean a worker is still initializing. Never replace a live
+            // generation until that worker acknowledges Disabled with Dormant/Error/terminal.
+            if (previous.Value.BackendState is not (4 or 5)) DisablePreviousBackend();
         }
 
         ulong generation = previous is null ? 1 : checked(previous.Value.Generation + 1);
@@ -233,17 +249,60 @@ internal sealed class HookSharedMemory : IDisposable
 
     private void DisablePreviousBackend()
     {
+        _quiescenceRequired = true;
         _control!.Write(20, 0u);
         Thread.MemoryBarrier();
         NativeMethods.SetEvent(_controlEvent!);
-        long deadline = Stopwatch.GetTimestamp() + checked(Stopwatch.Frequency * 2);
-        while (Stopwatch.GetTimestamp() < deadline)
+        if (!WaitForNativeQuiescence(DormantTimeout))
+            throw new HookCaptureException("hook-timeout", "the previous native backend did not become dormant in time.");
+    }
+
+    private bool WaitForNativeQuiescence(TimeSpan timeout)
+    {
+        long deadline = Stopwatch.GetTimestamp() + checked((long)(Stopwatch.Frequency * timeout.TotalSeconds));
+        do
+        {
+            if (IsNativeQuiescent()) return true;
+            Thread.Sleep(10);
+        } while (Stopwatch.GetTimestamp() < deadline);
+        return IsNativeQuiescent();
+    }
+
+    private bool IsNativeQuiescent()
+    {
+        try
         {
             HookControlSnapshot current = ParseControl(ReadControlBytes(), _pid);
-            if (current.BackendState is 4 or 5) return;
-            Thread.Sleep(10);
+            return current.BackendState is 4 or 5 || current.TerminalStatus != 0;
         }
-        throw new HookCaptureException("hook-timeout", "the previous native backend did not become dormant in time.");
+        catch (Exception ex) when (ex is HookCaptureException or IOException or ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    private void StartCleanupOwner()
+    {
+        if (_cleanupOwner is not null) return;
+        // The task holds this object and every native resource until quiescence. If the backend
+        // never acknowledges, the session mutex remains owned and a replacement cannot start.
+        _cleanupOwner = Task.Run(() =>
+        {
+            while (true)
+            {
+                lock (_gate)
+                {
+                    if (IsNativeQuiescent())
+                    {
+                        _disposed = true;
+                        ReleaseResources();
+                        return;
+                    }
+                    try { Signal(); } catch (Exception) { /* keep the cleanup owner alive */ }
+                }
+                Thread.Sleep(10);
+            }
+        });
     }
 
     private void CreateFrameMap(HookControlSnapshot snapshot)
@@ -346,22 +405,13 @@ internal sealed class HookSharedMemory : IDisposable
             I64(bytes, 88), I64(bytes, 96), I32(bytes, 104), U64(bytes, 160), U64(bytes, 112));
     }
 
-    private static bool IsStale(long heartbeat, TimeSpan timeout) =>
-        heartbeat <= 0 || Stopwatch.GetElapsedTime(heartbeat) > timeout;
-
     private static uint U32(byte[] bytes, int offset) => BitConverter.ToUInt32(bytes, offset);
     private static int I32(byte[] bytes, int offset) => BitConverter.ToInt32(bytes, offset);
     private static ulong U64(byte[] bytes, int offset) => BitConverter.ToUInt64(bytes, offset);
     private static long I64(byte[] bytes, int offset) => BitConverter.ToInt64(bytes, offset);
 
-    private void DisposeResources(bool requestStop)
+    private void ReleaseResources()
     {
-        if (requestStop && _control is not null)
-        {
-            if (_control.ReadUInt32(20) != 0) _control.Write(20, 2u);
-            Thread.MemoryBarrier();
-            if (_controlEvent is not null) NativeMethods.SetEvent(_controlEvent);
-        }
         _frame?.Dispose();
         _frame = null;
         _control?.Dispose();
@@ -401,6 +451,8 @@ internal sealed class HookSharedMemory : IDisposable
         {
             if (Interlocked.Exchange(ref _disposeSignaled, 1) == 0) _release.Set();
             if (Thread.CurrentThread != _thread && _thread.IsAlive) _thread.Join(TimeSpan.FromSeconds(2));
+            // Only this caller disposes the event, after the owner thread can no longer touch it.
+            _release.Dispose();
         }
 
         private void Run()
@@ -418,7 +470,6 @@ internal sealed class HookSharedMemory : IDisposable
             finally
             {
                 _acquired.TrySetResult(0xFFFF_FFFF);
-                _release.Dispose();
                 _mutex.Dispose();
             }
         }

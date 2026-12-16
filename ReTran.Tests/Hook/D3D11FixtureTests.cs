@@ -25,11 +25,8 @@ public sealed class D3D11FixtureTests
         Assert.True(File.Exists(fixture), $"Build the repository fixture first: {fixture}");
         Assert.True(File.Exists(stagedDll), $"Run Tools/Hook/BuildHook.ps1 first: {stagedDll}");
 
-        // ProcessInjector accepts only its packaged relative location. Materialize that layout in
-        // the live test output; no user-selected or alternate DLL path is involved.
-        string packagedNative = Path.Combine(AppContext.BaseDirectory, "native");
-        Directory.CreateDirectory(packagedNative);
-        File.Copy(stagedDll, Path.Combine(packagedNative, "retran_hook.dll"), overwrite: true);
+        Assert.True(File.Exists(Path.Combine(AppContext.BaseDirectory, "native", "retran_hook.dll")),
+            "The ordinary Core project build must copy the optional staged DLL to output.");
 
         string reportPath = Path.Combine(Path.GetTempPath(), "opencode", "retran-hook",
             $"managed-{presentApi}-{Guid.NewGuid():N}.json");

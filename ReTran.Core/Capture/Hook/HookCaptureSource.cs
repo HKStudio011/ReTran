@@ -82,6 +82,12 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
                 ObjectDisposedException.ThrowIf(_disposed != 0, this);
                 _memory = _memoryFactory(_target, 10);
             }
+
+            // Memory initialization can wait for the previous owner/backend. Revalidate after all
+            // of that blocking work and before entering the injector at all.
+            _binding.ValidateAsync(CancellationToken.None).GetAwaiter().GetResult();
+            if (_binding.IsReleased || _binding.Permit.Revoked || !_binding.Permit.Bound)
+                throw new HookCaptureException("consent-denied", "the bound permit changed during memory initialization.");
             try
             {
                 _injector.Inject(_binding);
@@ -119,7 +125,15 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
             if (memory is not null)
             {
                 memory.RequestDisable();
-                memory.Dispose();
+                try
+                {
+                    memory.Dispose();
+                }
+                catch (HookCaptureException ex) when (ex.Reason == "hook-timeout")
+                {
+                    // The shared-memory cleanup owner remains alive. Preserve the original
+                    // consent/injection failure instead of replacing it with cleanup timeout.
+                }
             }
             throw;
         }
@@ -157,9 +171,15 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        Stop();
-        DisposeMemoryIfReaderStopped();
-        _binding.Dispose();
+        try
+        {
+            Stop();
+            DisposeMemoryIfReaderStopped();
+        }
+        finally
+        {
+            _binding.Dispose();
+        }
     }
 
     private void ReadLoop()

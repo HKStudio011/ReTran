@@ -77,6 +77,11 @@ internal sealed class ProcessInjector : IHookInjector
                 || written != (nuint)pathBytes.Length)
                 throw FailedLast("WriteProcessMemory");
 
+            // OpenProcess/allocation/write can also block. No remote thread is created until the
+            // same bound permit and current identity pass one final check at this exact boundary.
+            binding.ValidateAsync(CancellationToken.None).GetAwaiter().GetResult();
+            if (binding.IsReleased || binding.Permit.Revoked || !binding.Permit.Bound)
+                throw new HookCaptureException("consent-denied", "the bound permit changed before remote thread creation.");
             thread = _api.CreateRemoteThread(process, loadLibrary, remotePath, out _);
             if (thread == 0) throw FailedLast("CreateRemoteThread");
 

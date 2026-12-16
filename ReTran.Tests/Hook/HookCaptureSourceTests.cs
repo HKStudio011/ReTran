@@ -93,6 +93,7 @@ public sealed class HookCaptureSourceTests
             using Frame resized = memory.ReadLatest()!;
             Assert.Equal(resizedPixels, resized.Pixels);
             Assert.Equal(new byte[] { 255, 0, 0, 255, 0, 255, 0, 255 }, first.Pixels[..8]);
+            control.SetBackendState(4);
         }
     }
 
@@ -106,6 +107,7 @@ public sealed class HookCaptureSourceTests
         byte[] firstNonce = control.ReadBytes(40, 16);
         Assert.Equal(1UL, control.U64(32));
         first.RequestStop();
+        control.SetBackendState(4);
         first.Dispose();
 
         using var second = new HookSharedMemory(target);
@@ -114,6 +116,7 @@ public sealed class HookCaptureSourceTests
         Assert.Equal(1u, control.U32(20));
         Assert.Equal(0u, control.U32(64));
         Assert.Equal(0UL, control.U64(80));
+        control.SetBackendState(4);
     }
 
     [Fact]
@@ -123,6 +126,7 @@ public sealed class HookCaptureSourceTests
         var target = new HookTarget(pid, Hwnd);
         var first = new HookSharedMemory(target);
         using var control = NativeControl.Open(pid);
+        control.SetBackendState(4);
         first.Dispose();
         control.WriteBytes(0, "CORRUPT!"u8.ToArray());
 
@@ -193,6 +197,7 @@ public sealed class HookCaptureSourceTests
     public async Task StopAndDispose_AreBoundedAndReleasePermit()
     {
         var h = await Harness.CreateAsync(NextPid());
+        h.Fake.Callback = () => h.OpenNative().SetBackendState(4);
         h.Source.Start();
         long start = Stopwatch.GetTimestamp();
 
@@ -254,6 +259,8 @@ public sealed class HookCaptureSourceTests
         string coreRoot = CreatePackagedDll();
         var injector = new ProcessInjector(api, coreRoot, TimeSpan.FromMilliseconds(10));
         var h = await Harness.CreateAsync(pid, injector);
+        var frames = new List<byte[]>();
+        h.Source.FrameArrived += (_, e) => { using (e.Frame) frames.Add(e.Frame.Pixels); };
 
         HookCaptureException ex = Assert.Throws<HookCaptureException>(() => h.Source.Start());
 
@@ -262,10 +269,25 @@ public sealed class HookCaptureSourceTests
         Assert.Equal(0u, control.U32(20));
         Assert.Equal(0u, control.U32(64));
         Assert.Equal(0UL, control.U64(112));
-        // A late DLL worker must observe Disabled and therefore never publish a frame.
-        if (control.U32(20) == 1)
-            control.SetAwaitingFrameMap(2, 2, 512);
+        Assert.Equal(0, api.VirtualFreeCount);
+
+        // Complete the preserved remote-thread call asynchronously after timeout. The fake worker
+        // uses the actual control mapping; the source subscription is the consumer tripwire.
+        Task lateLoad = Task.Run(async () =>
+        {
+            await Task.Delay(25, Ct);
+            string expected = Path.Combine(coreRoot, "native", "retran_hook.dll") + "\0";
+            Assert.Equal(expected, Encoding.Unicode.GetString(api.WrittenBytes!));
+            if (control.U32(20) == 1)
+            {
+                control.SetAwaitingFrameMap(2, 2, 512);
+                control.OpenFrameMap().Publish(1, 100, 2, 2, new byte[16]);
+            }
+        });
+        await lateLoad;
         Assert.Equal(0UL, control.U64(112));
+        Assert.Empty(frames);
+        Assert.Equal(0, api.VirtualFreeCount);
         Assert.True(api.CloseCount >= 2);
         Assert.Equal(0, api.FreeLibraryCalls);
         h.Dispose();
@@ -306,6 +328,162 @@ public sealed class HookCaptureSourceTests
         Assert.Equal(1, api.VirtualFreeCount);
         Assert.Equal(0, api.CreateThreadCalls);
         Assert.Equal(0, api.FreeLibraryCalls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Start_PermitOrIdentityChangeWhileMemoryBlocked_DeniesWithoutInjector(bool revoke)
+    {
+        var h = await Harness.CreateAsync(NextPid());
+        h.MemoryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.ReleaseMemory = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task start = Task.Run(() => h.Source.Start());
+        await h.MemoryEntered.Task.WaitAsync(TimeSpan.FromSeconds(2), Ct);
+
+        if (revoke)
+            await h.Manager.RevokeAsync(new JsonObject { ["permit"] = h.Permit.ToString() }, Ct);
+        else
+            h.Inspector.Identity = h.Inspector.Identity with { Sha256 = new string('f', 64) };
+        h.ReleaseMemory.SetResult();
+
+        HookCaptureException ex = await Assert.ThrowsAsync<HookCaptureException>(() => start);
+        Assert.Equal("consent-denied", ex.Reason);
+        Assert.Equal(0, h.Fake.CallCount);
+        h.Dispose();
+    }
+
+    [Fact]
+    public async Task Reattach_ZeroHeartbeatInitializing_WaitsForDormantBeforeReset()
+    {
+        int pid = NextPid();
+        using var control = NativeControl.CreateAbandoned(pid, backendState: 0);
+        Task<HookSharedMemory> reattach = Task.Run(() => new HookSharedMemory(new HookTarget(pid, Hwnd)));
+        try
+        {
+            Thread.Sleep(100);
+            Assert.False(reattach.IsCompleted);
+            Assert.Equal(0u, control.U32(20));
+            Assert.Equal(7UL, control.U64(32));
+            byte[] oldNonce = control.ReadBytes(40, 16);
+
+            control.SetBackendState(4);
+            using HookSharedMemory memory = await reattach.WaitAsync(TimeSpan.FromSeconds(2), Ct);
+            Assert.Equal(8UL, control.U64(32));
+            Assert.NotEqual(oldNonce, control.ReadBytes(40, 16));
+            control.SetBackendState(4);
+        }
+        finally
+        {
+            control.SetBackendState(4);
+            if (reattach.IsCompletedSuccessfully) (await reattach).Dispose();
+        }
+    }
+
+    [Fact]
+    public void Reattach_DisableTimeout_LeavesOldGenerationAndNonceIntact()
+    {
+        int pid = NextPid();
+        using var control = NativeControl.CreateAbandoned(pid, backendState: 2);
+        byte[] oldNonce = control.ReadBytes(40, 16);
+
+        HookCaptureException ex = Assert.Throws<HookCaptureException>(
+            () => new HookSharedMemory(new HookTarget(pid, Hwnd)));
+
+        Assert.Equal("hook-timeout", ex.Reason);
+        Assert.Equal(7UL, control.U64(32));
+        Assert.Equal(oldNonce, control.ReadBytes(40, 16));
+        control.SetBackendState(4); // Let the retained cleanup owner finish after the assertion.
+    }
+
+    [Fact]
+    public async Task StopDuringReadback_WaitsForNativeQuiescenceAndBlocksLatePublication()
+    {
+        var h = await Harness.CreateAsync(NextPid());
+        h.Fake.Callback = () => h.OpenNative().SetAwaitingFrameMap(2, 2, 512);
+        int frameCount = 0;
+        h.Source.FrameArrived += (_, e) => { e.Frame.Dispose(); Interlocked.Increment(ref frameCount); };
+        h.Source.Start();
+        h.WaitUntil(() => h.Native!.U32(108) == 1);
+        using NativeFrameMap map = h.Native!.OpenFrameMap();
+        map.Publish(1, 100, 2, 2, new byte[16]);
+        h.WaitUntil(() => frameCount == 1);
+        h.Native.SetBackendState(2);
+
+        Task stop = Task.Run(() => h.Source.Stop());
+        Thread.Sleep(50);
+        Assert.False(stop.IsCompleted);
+        h.Native.SetBackendState(4);
+        await stop.WaitAsync(TimeSpan.FromSeconds(2), Ct);
+
+        ulong latest = h.Native.U64(112);
+        if (h.Native.U32(20) == 1) map.Publish(2, 200, 2, 2, new byte[16]);
+        Assert.Equal(latest, h.Native.U64(112));
+        Assert.Equal(1, frameCount);
+        h.Dispose();
+    }
+
+    [Fact]
+    public void DisposeTimeout_RetainsCleanupOwnerUntilNativeDormant()
+    {
+        int pid = NextPid();
+        var memory = new HookSharedMemory(new HookTarget(pid, Hwnd));
+        using var control = NativeControl.Open(pid);
+        control.SetBackendState(2);
+
+        HookCaptureException ex = Assert.Throws<HookCaptureException>(memory.Dispose);
+
+        Assert.Equal("hook-timeout", ex.Reason);
+        using var probe = new Mutex(false, $@"Local\ReTran.Hook.SessionMutex.V1.{pid}");
+        bool acquired = probe.WaitOne(0);
+        if (acquired) probe.ReleaseMutex();
+        Assert.False(acquired, "Mutex was released before native quiescence.");
+        control.SetBackendState(4);
+        WaitUntil(() =>
+        {
+            bool free = probe.WaitOne(0);
+            if (free) probe.ReleaseMutex();
+            return free;
+        }, "Cleanup owner did not release after Dormant acknowledgement.");
+    }
+
+    [Fact]
+    public void DuplicateSession_MutexWaitFailure_ReturnsTypedDenialWithoutEventRace()
+    {
+        int pid = NextPid();
+        using var blocker = new Mutex(false, $@"Local\ReTran.Hook.SessionMutex.V1.{pid}");
+        Assert.True(blocker.WaitOne(0));
+        try
+        {
+            HookCaptureException ex = Assert.Throws<HookCaptureException>(
+                () => new HookSharedMemory(new HookTarget(pid, Hwnd)));
+            Assert.Equal("consent-denied", ex.Reason);
+        }
+        finally
+        {
+            blocker.ReleaseMutex();
+        }
+    }
+
+    [Fact]
+    public void ProcessInjector_RevocationImmediatelyBeforeRemoteThread_DeniesAndCleans()
+    {
+        var api = new FakeInjectionApi();
+        string coreRoot = CreatePackagedDll();
+        var injector = new ProcessInjector(api, coreRoot, TimeSpan.FromMilliseconds(10));
+        int pid = NextPid();
+        using var manager = new HookSessionManager(new FakeInspector(pid), new FakeInjector(), TimeProvider.System);
+        Guid permit = AuthorizeAsync(manager, pid).GetAwaiter().GetResult();
+        using HookPermitBinding binding = manager.BindAsync(new HookTarget(pid, Hwnd), permit, Ct).GetAwaiter().GetResult();
+        api.AfterWrite = () => manager.RevokeAsync(
+            new JsonObject { ["permit"] = permit.ToString() }, Ct).GetAwaiter().GetResult();
+
+        HookCaptureException ex = Assert.Throws<HookCaptureException>(() => injector.Inject(binding));
+
+        Assert.Equal("consent-denied", ex.Reason);
+        Assert.Equal(0, api.CreateThreadCalls);
+        Assert.Equal(1, api.VirtualFreeCount);
+        Assert.True(api.CloseCount >= 1);
     }
 
     [Fact]
@@ -383,6 +561,9 @@ public sealed class HookCaptureSourceTests
         public HookPermitBinding Binding { get; private set; } = null!;
         public HookCaptureSource Source { get; private set; } = null!;
         public NativeControl? Native { get; private set; }
+        public TaskCompletionSource? MemoryEntered { get; set; }
+        public TaskCompletionSource? ReleaseMemory { get; set; }
+        public bool AutoAcknowledgeStop { get; set; } = true;
         public int MemoryFactoryCalls { get; private set; }
 
         public static async Task<Harness> CreateAsync(int pid, IHookInjector? injector = null)
@@ -396,6 +577,8 @@ public sealed class HookCaptureSourceTests
                 h.MemoryFactoryCalls++;
                 var memory = new HookSharedMemory(target, fps);
                 h.OpenNative(); // Keep an independent view alive for post-disable assertions.
+                h.MemoryEntered?.TrySetResult();
+                h.ReleaseMemory?.Task.GetAwaiter().GetResult();
                 return memory;
             }, h.Timing);
             return h;
@@ -407,6 +590,7 @@ public sealed class HookCaptureSourceTests
 
         public void Dispose()
         {
+            if (AutoAcknowledgeStop) Native?.SetBackendState(4);
             Source.Dispose();
             Native?.Dispose();
             Manager.Dispose();
@@ -459,6 +643,7 @@ public sealed class HookCaptureSourceTests
         public int CreateThreadCalls { get; private set; }
         public int FreeLibraryCalls { get; }
         public byte[]? WrittenBytes { get; private set; }
+        public Action? AfterWrite { get; set; }
 
         public nint OpenProcess(uint access, bool inherit, uint processId) => ++_nextHandle;
         public nint VirtualAllocEx(nint process, nint address, nuint size, uint type, uint protect) => ++_nextHandle;
@@ -467,6 +652,7 @@ public sealed class HookCaptureSourceTests
         {
             WrittenBytes = buffer;
             written = WriteSucceeds ? (nuint)buffer.Length : 0;
+            AfterWrite?.Invoke();
             return WriteSucceeds;
         }
 
@@ -506,6 +692,7 @@ public sealed class HookCaptureSourceTests
         private readonly MemoryMappedFile _mapping;
         internal readonly MemoryMappedViewAccessor _view;
         private readonly EventWaitHandle _event;
+        private Mutex? _abandonedMutex;
 
         private NativeControl(MemoryMappedFile mapping, MemoryMappedViewAccessor view, EventWaitHandle @event)
         {
@@ -521,6 +708,38 @@ public sealed class HookCaptureSourceTests
                 EventWaitHandle.OpenExisting($@"Local\ReTran.Hook.ControlEvent.V1.{pid}"));
         }
 
+        public static NativeControl CreateAbandoned(int pid, uint backendState)
+        {
+            var mapping = MemoryMappedFile.CreateNew($@"Local\ReTran.Hook.Control.V1.{pid}", 256,
+                MemoryMappedFileAccess.ReadWrite, MemoryMappedFileOptions.None, HandleInheritability.None);
+            var view = mapping.CreateViewAccessor(0, 256, MemoryMappedFileAccess.ReadWrite);
+            var control = new NativeControl(mapping, view,
+                new EventWaitHandle(false, EventResetMode.AutoReset, $@"Local\ReTran.Hook.ControlEvent.V1.{pid}"));
+            control.WriteBytes(0, "RTHKCTL1"u8.ToArray());
+            view.Write(8, 1u);
+            view.Write(12, 256u);
+            view.Write(16, (uint)pid);
+            view.Write(20, 1u);
+            view.Write(24, Hwnd.ToInt64());
+            view.Write(32, 7UL);
+            view.WriteArray(40, Enumerable.Range(1, 16).Select(i => (byte)i).ToArray(), 0, 16);
+            view.Write(56, 10u);
+            view.Write(64, backendState);
+            view.Write(88, Stopwatch.GetTimestamp() - Stopwatch.Frequency * 10);
+
+            control._abandonedMutex = new Mutex(false, $@"Local\ReTran.Hook.SessionMutex.V1.{pid}");
+            using var acquired = new ManualResetEventSlim(false);
+            var thread = new Thread(() =>
+            {
+                control._abandonedMutex.WaitOne();
+                acquired.Set();
+            });
+            thread.Start();
+            Assert.True(acquired.Wait(TimeSpan.FromSeconds(2)));
+            thread.Join(); // Exit without ReleaseMutex: the named mutex is now abandoned.
+            return control;
+        }
+
         public byte[] ReadBytes(int offset, int count)
         {
             byte[] bytes = new byte[count];
@@ -533,6 +752,12 @@ public sealed class HookCaptureSourceTests
         public ulong U64(int offset) => _view.ReadUInt64(offset);
         public long I64(int offset) => _view.ReadInt64(offset);
         public void WriteBytes(int offset, byte[] bytes) => _view.WriteArray(offset, bytes, 0, bytes.Length);
+
+        public void SetBackendState(uint state)
+        {
+            _view.Write(64, state);
+            _event.Set();
+        }
 
         public void SetAwaitingFrameMap(uint width, uint height, ulong requiredBytes)
         {
@@ -583,6 +808,7 @@ public sealed class HookCaptureSourceTests
             _event.Dispose();
             _view.Dispose();
             _mapping.Dispose();
+            _abandonedMutex?.Dispose();
         }
     }
 

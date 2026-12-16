@@ -20,5 +20,8 @@
   <ItemGroup>
     <!-- Curated GGUF catalog as data — adding a quant/size is a data edit, not a code change. -->
     <Content Include="Llm\llm-models.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Optional staged native hook: .NET-only builds do not require Cargo. -->
+    <Content Include="native\retran_hook.dll" Condition="Exists('native\retran_hook.dll')"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
