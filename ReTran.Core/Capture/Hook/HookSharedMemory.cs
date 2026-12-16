@@ -51,7 +51,7 @@ internal sealed class HookSharedMemory : IDisposable
     private Task? _cleanupOwner;
     private bool _disposed;
 
-    internal HookSharedMemory(HookTarget target, int captureFps = 10)
+    internal HookSharedMemory(HookTarget target, int captureFps = 10, Action? beforeMutexWait = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         if (target.ProcessId <= 0 || target.Hwnd == 0)
@@ -63,7 +63,7 @@ internal sealed class HookSharedMemory : IDisposable
         _sessionMutex = NativeMethods.CreateMutex($@"Local\ReTran.Hook.SessionMutex.V1.{_pid}");
         try
         {
-            _mutexOwner = new MutexOwner(_sessionMutex);
+            _mutexOwner = new MutexOwner(_sessionMutex, beforeMutexWait);
             uint wait = _mutexOwner.WaitResult;
             if (wait is not (WaitObject0 or WaitAbandoned))
                 throw Denied($"another active hook session owns this process (wait=0x{wait:X8}, error={Marshal.GetLastWin32Error()}).");
@@ -434,12 +434,16 @@ internal sealed class HookSharedMemory : IDisposable
         private readonly NativeHandle _mutex;
         private readonly ManualResetEventSlim _release = new(false);
         private readonly TaskCompletionSource<uint> _acquired = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Thread _thread;
+        private readonly Action? _beforeWait;
         private int _disposeSignaled;
+        private int _eventDisposed;
 
-        internal MutexOwner(NativeHandle mutex)
+        internal MutexOwner(NativeHandle mutex, Action? beforeWait)
         {
             _mutex = mutex;
+            _beforeWait = beforeWait;
             _thread = new Thread(Run) { IsBackground = true, Name = "ReTranHookSessionMutex" };
             _thread.Start();
             WaitResult = _acquired.Task.GetAwaiter().GetResult();
@@ -450,9 +454,28 @@ internal sealed class HookSharedMemory : IDisposable
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposeSignaled, 1) == 0) _release.Set();
-            if (Thread.CurrentThread != _thread && _thread.IsAlive) _thread.Join(TimeSpan.FromSeconds(2));
-            // Only this caller disposes the event, after the owner thread can no longer touch it.
-            _release.Dispose();
+            bool completed = _completed.Task.IsCompleted || !_thread.IsAlive;
+            if (!completed && Thread.CurrentThread != _thread)
+                completed = _thread.Join(TimeSpan.FromSeconds(2));
+            if (!completed)
+            {
+                // The continuation owns the event until the worker has passed Wait/ReleaseMutex.
+                // Do not dispose it on this bounded caller's timeout path.
+                DisposeEventWhenCompleted();
+                throw new HookCaptureException("hook-timeout", "session mutex owner did not stop in time.");
+            }
+            DisposeEvent();
+        }
+
+        private void DisposeEventWhenCompleted()
+        {
+            _ = _completed.Task.ContinueWith(_ => DisposeEvent(), CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+
+        private void DisposeEvent()
+        {
+            if (Interlocked.Exchange(ref _eventDisposed, 1) == 0) _release.Dispose();
         }
 
         private void Run()
@@ -464,6 +487,7 @@ internal sealed class HookSharedMemory : IDisposable
                 owned = wait is WaitObject0 or WaitAbandoned;
                 _acquired.TrySetResult(wait);
                 if (!owned) return;
+                _beforeWait?.Invoke();
                 _release.Wait();
                 NativeMethods.ReleaseMutex(_mutex);
             }
@@ -471,6 +495,7 @@ internal sealed class HookSharedMemory : IDisposable
             {
                 _acquired.TrySetResult(0xFFFF_FFFF);
                 _mutex.Dispose();
+                _completed.TrySetResult();
             }
         }
     }

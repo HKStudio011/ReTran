@@ -266,7 +266,16 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
             memory = _memory;
             _memory = null;
         }
-        memory?.Dispose();
+        try
+        {
+            memory?.Dispose();
+        }
+        catch (HookCaptureException ex) when (ex.Reason == "hook-timeout")
+        {
+            // Dispose can run on the reader itself. Convert only the typed timeout to the existing
+            // once-only failure event; the shared-memory cleanup owner remains responsible for handles.
+            ReportFailure("hook-timeout", ex.Message);
+        }
     }
 
     private static string TerminalReason(uint status) => status switch

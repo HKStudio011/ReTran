@@ -487,6 +487,75 @@ public sealed class HookCaptureSourceTests
     }
 
     [Fact]
+    public async Task Stop_NativeNeverAcknowledges_ReaderReportsTimeoutOnceAndRetainsCleanupOwner()
+    {
+        var h = await Harness.CreateAsync(NextPid(), heartbeatTimeout: TimeSpan.FromSeconds(10));
+        h.AutoAcknowledgeStop = false;
+        h.Fake.Callback = () =>
+        {
+            h.OpenNative().SetBackendState(2);
+            h.Native!.SetHookHeartbeat(Stopwatch.GetTimestamp());
+        };
+        var failures = new List<string>();
+        h.Source.Failed += (_, e) => failures.Add(e.Reason);
+        h.Source.Start();
+
+        h.Source.Stop();
+        h.WaitUntil(() => failures.Count == 1);
+
+        Assert.Equal("hook-timeout", Assert.Single(failures));
+        using var probe = new Mutex(false, $@"Local\ReTran.Hook.SessionMutex.V1.{h.Pid}");
+        bool acquired = probe.WaitOne(0);
+        if (acquired) probe.ReleaseMutex();
+        Assert.False(acquired, "Reader timeout released the session mutex before acknowledgement.");
+        h.Native!.SetBackendState(4);
+        WaitUntil(() =>
+        {
+            bool free = probe.WaitOne(0);
+            if (free) probe.ReleaseMutex();
+            return free;
+        }, "Cleanup owner did not finish after Dormant acknowledgement.");
+        h.Dispose();
+    }
+
+    [Fact]
+    public void Dispose_OwnerDelayedBeforeWait_TransfersEventLifetimeUntilCompletion()
+    {
+        int pid = NextPid();
+        using var gate = new ManualResetEventSlim(false);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var memory = new HookSharedMemory(new HookTarget(pid, Hwnd), beforeMutexWait: () =>
+        {
+            entered.SetResult();
+            gate.Wait();
+        });
+        using var control = NativeControl.Open(pid);
+        control.SetBackendState(4);
+        Assert.True(entered.Task.Wait(TimeSpan.FromSeconds(2)));
+        Exception? failure;
+        try
+        {
+            failure = Record.Exception(memory.Dispose);
+        }
+        finally
+        {
+            gate.Set();
+        }
+
+        Assert.Equal("hook-timeout", Assert.IsType<HookCaptureException>(failure).Reason);
+        using var probe = new Mutex(false, $@"Local\ReTran.Hook.SessionMutex.V1.{pid}");
+        WaitUntil(() =>
+        {
+            bool free = probe.WaitOne(0);
+            if (free) probe.ReleaseMutex();
+            return free;
+        }, "Delayed owner did not release after the wait gate opened.");
+        // Reaching this assertion without a reader/owner ObjectDisposedException proves the event
+        // remained alive until the delayed Wait and mutex release had both completed.
+        Assert.True(control.U64(32) > 0);
+    }
+
+    [Fact]
     public async Task PrepareSource_BindsWithoutInjectingAndSourceOwnsBinding()
     {
         int pid = NextPid();
@@ -536,7 +605,7 @@ public sealed class HookCaptureSourceTests
 
     private sealed class Harness : IDisposable
     {
-        private Harness(int pid, IHookInjector injector)
+        private Harness(int pid, IHookInjector injector, TimeSpan? heartbeatTimeout)
         {
             Pid = pid;
             Inspector = new FakeInspector(pid);
@@ -545,7 +614,7 @@ public sealed class HookCaptureSourceTests
             Timing = new HookCaptureTiming
             {
                 PollInterval = TimeSpan.FromMilliseconds(5),
-                HeartbeatTimeout = TimeSpan.FromMilliseconds(100),
+                HeartbeatTimeout = heartbeatTimeout ?? TimeSpan.FromMilliseconds(100),
                 BootstrapTimeout = TimeSpan.FromSeconds(2),
                 StopTimeout = TimeSpan.FromMilliseconds(300),
             };
@@ -566,9 +635,10 @@ public sealed class HookCaptureSourceTests
         public bool AutoAcknowledgeStop { get; set; } = true;
         public int MemoryFactoryCalls { get; private set; }
 
-        public static async Task<Harness> CreateAsync(int pid, IHookInjector? injector = null)
+        public static async Task<Harness> CreateAsync(
+            int pid, IHookInjector? injector = null, TimeSpan? heartbeatTimeout = null)
         {
-            var h = new Harness(pid, injector ?? new FakeInjector());
+            var h = new Harness(pid, injector ?? new FakeInjector(), heartbeatTimeout);
             h.Fake = h.Injector as FakeInjector ?? new FakeInjector();
             h.Permit = await AuthorizeAsync(h.Manager, pid);
             h.Binding = await h.Manager.BindAsync(new HookTarget(pid, Hwnd), h.Permit, Ct);
