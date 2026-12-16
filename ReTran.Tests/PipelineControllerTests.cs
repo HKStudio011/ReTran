@@ -1527,6 +1527,127 @@ public class PipelineControllerTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task HookRevoke_StaleActiveCleanup_DoesNotStopReplacement(bool useHook)
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        await GrantHookAsync();
+        peer.Reply = HookReply;
+        PipelineController controller = CreateController(peer, new OverlayState());
+        await controller.StartAsync(HookSource(), CancellationToken.None);
+
+        var revokeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRevoke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        peer.AsyncReply = async (method, _, _) =>
+        {
+            if (method == "hook.revoke")
+            {
+                revokeStarted.TrySetResult();
+                await releaseRevoke.Task;
+                return new JsonObject { ["revoked"] = true };
+            }
+            return method switch
+            {
+                "hook.inspect" => HookInspection(),
+                "hook.authorize" => new JsonObject { ["permit"] = HookPermit },
+                "core.start" => new JsonObject { ["running"] = true },
+                _ => new JsonObject { ["running"] = false },
+            };
+        };
+
+        Task revoke = controller.RevokeHookAsync(HookPath, CancellationToken.None);
+        await revokeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        await controller.StopAsync(CancellationToken.None);
+        SourceSelection replacement = useHook
+            ? HookSource()
+            : new SourceSelection(false, 1, null);
+        await controller.StartAsync(replacement, CancellationToken.None);
+
+        releaseRevoke.TrySetResult();
+        await revoke;
+
+        Assert.True(controller.IsRunning);
+        Assert.NotNull(controller.ActiveSource);
+        Assert.Equal(useHook, controller.ActiveSource.UseHook);
+        Assert.Equal(1, peer.Calls.Count(call => call.Method == "core.stop"));
+    }
+
+    [Fact]
+    public async Task HookStart_RelativeInspectionPath_DeniesBeforeAuthorize()
+    {
+        const string relativePath = "d3d11_fixture.exe";
+        var peer = new FakeCorePeer { IsStarted = true };
+        await GrantHookAsync(Path.GetFullPath(relativePath));
+        JsonObject inspection = HookInspection();
+        inspection["path"] = relativePath;
+        peer.Reply = method => method == "hook.inspect" ? inspection : HookReply(method);
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        RpcException error = await Assert.ThrowsAsync<RpcException>(() =>
+            controller.StartAsync(HookSource(), CancellationToken.None));
+
+        Assert.Contains("capture-error:consent-denied", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(peer.Calls, call => call.Method is "hook.authorize" or "core.start");
+    }
+
+    [Theory]
+    [InlineData("not-a-hwnd")]
+    [InlineData("0x0")]
+    [InlineData("0x1")]
+    public async Task HookStart_MalformedZeroOrMismatchedInspectionHwnd_DeniesBeforeAuthorize(string hwnd)
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        await GrantHookAsync();
+        JsonObject inspection = HookInspection();
+        inspection["hwnd"] = hwnd;
+        peer.Reply = method => method == "hook.inspect" ? inspection : HookReply(method);
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        RpcException error = await Assert.ThrowsAsync<RpcException>(() =>
+            controller.StartAsync(HookSource(), CancellationToken.None));
+
+        Assert.Contains("capture-error:consent-denied", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(peer.Calls, call => call.Method is "hook.authorize" or "core.start");
+    }
+
+    [Fact]
+    public async Task HookStart_CancelAfterAuthorizeSent_RevokesLatePermit()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        await GrantHookAsync();
+        var authorizeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var authorizeResponse = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        peer.AsyncReply = async (method, _, ct) =>
+        {
+            if (method == "hook.authorize")
+            {
+                authorizeStarted.TrySetResult();
+                return await authorizeResponse.Task.WaitAsync(ct);
+            }
+            return method switch
+            {
+                "hook.inspect" => HookInspection(),
+                "core.start" => new JsonObject { ["running"] = true },
+                _ => new JsonObject { ["running"] = false },
+            };
+        };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        using var cts = new CancellationTokenSource();
+
+        Task start = controller.StartAsync(HookSource(), cts.Token);
+        await authorizeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        cts.Cancel();
+        await Task.Delay(50, CancellationToken.None);
+        authorizeResponse.TrySetResult(new JsonObject { ["permit"] = HookPermit });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start);
+        Assert.Equal(HookPermit, Assert.Single(peer.Calls,
+            call => call.Method == "hook.revoke").Params!["permit"]!.GetValue<string>());
+        Assert.DoesNotContain(peer.Calls, call => call.Method == "core.start");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task Start_LegacySourceJson_RemainsUnchanged(bool useWindow)
     {
         var peer = new FakeCorePeer { IsStarted = true };
@@ -1573,10 +1694,10 @@ public class PipelineControllerTests : IDisposable
         _ => null,
     };
 
-    private async Task GrantHookAsync()
+    private async Task GrantHookAsync(string? path = null)
     {
         await using var db = new RetranDbContext(_options);
-        await new HookAllowlist(db).GrantAsync(HookPath, HookHash, "d3d11_fixture.exe",
+        await new HookAllowlist(db).GrantAsync(path ?? HookPath, HookHash, "d3d11_fixture.exe",
             TestContext.Current.CancellationToken);
     }
 

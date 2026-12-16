@@ -11,7 +11,7 @@ namespace ReTran_App.Services;
 public sealed class HookAllowlist(RetranDbContext db)
 {
     private readonly RetranDbContext _db = db ?? throw new ArgumentNullException(nameof(db));
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SemaphoreSlim _gate = db.OperationGate;
 
     /// <summary>
     /// Explicitly grants or refreshes consent for one executable, upserting by normalized path.

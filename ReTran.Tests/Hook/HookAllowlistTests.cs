@@ -215,6 +215,31 @@ public sealed class HookAllowlistTests : IDisposable
     }
 
     [Fact]
+    public async Task CacheAndAllowlistOperations_AreSerializedOnSharedContext()
+    {
+        var blocker = new BlockingCommandInterceptor();
+        var options = new DbContextOptionsBuilder<RetranDbContext>()
+            .UseSqlite($"Data Source={_dbPath};Pooling=False")
+            .AddInterceptors(blocker)
+            .Options;
+        await using var db = new RetranDbContext(options);
+        var cache = new TranslationCache(db);
+        var allowlist = new HookAllowlist(db);
+        string path = ExePath("Game.exe");
+        blocker.IsEnabled = true;
+
+        Task<CacheLookupResult> lookup = cache.LookupAsync(
+            "game.exe", "en", "vi", new[] { "Play" }, Ct);
+        await blocker.FirstCommand.Task.WaitAsync(Ct);
+        Task grant = allowlist.GrantAsync(path, HashA, "Game", Ct);
+        blocker.Release();
+
+        await lookup;
+        await grant;
+        Assert.True(await allowlist.IsAllowedAsync(path, HashA, Ct));
+    }
+
+    [Fact]
     public async Task Revoke_UnknownPath_IsNoOpAndLeavesOtherConsentEnabled()
     {
         string path = ExePath("Game.exe");

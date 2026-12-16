@@ -39,6 +39,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     private bool _appearanceMismatchLogged;
     private readonly SemaphoreSlim _cacheGate = new(1, 1);
     private readonly object _startupGate = new();
+    private readonly SemaphoreSlim _sessionGate = new(1, 1);
     private readonly object _hookGate = new();
     private HookStartState? _pendingHook;
     private HookStartState? _activeHook;
@@ -200,6 +201,20 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     public async Task StartAsync(SourceSelection source, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(source);
+        if (!_sessionGate.Wait(0, ct))
+            throw new InvalidOperationException("pipeline start is already in progress");
+        try
+        {
+            await StartAcceptedAsync(source, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
+    private async Task StartAcceptedAsync(SourceSelection source, CancellationToken ct)
+    {
         AppSettings settings = _settings.Load();
         bool localLlm = string.Equals(settings.Provider, "llm", StringComparison.OrdinalIgnoreCase)
             && string.Equals(settings.LlmMode, "local", StringComparison.OrdinalIgnoreCase);
@@ -342,8 +357,8 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         {
             if (pending is not null)
                 await CancelLlmStartupAsync(pending.Generation, ct).ConfigureAwait(false);
-            else
-                await StopAsync(ct).ConfigureAwait(false);
+            else if (active is not null)
+                await StopActiveHookAsync(active, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -355,6 +370,25 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             throw new InvalidOperationException(
                 $"Hook cleanup failed ({string.Join("; ", errors.Select(ex => ex.Message))}).",
                 new AggregateException(errors));
+        }
+    }
+
+    private async Task StopActiveHookAsync(HookStartState expected, CancellationToken ct)
+    {
+        await _sessionGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            lock (_hookGate)
+            {
+                if (!ReferenceEquals(_activeHook, expected)) return;
+            }
+            // StartAsync uses this same gate through Core acknowledgement, so no replacement can
+            // commit between this identity check and the matching core.stop.
+            await StopAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sessionGate.Release();
         }
     }
 
@@ -523,11 +557,12 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             {
                 await RequireHookAllowedAsync(hookState.ExecutablePath, hookState.Sha256, ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
+                // Once sent, wait for the permit even after cancellation so rollback can revoke it.
                 JsonNode? authorized = await _peer.CallAsync("hook.authorize", new JsonObject
                 {
                     ["processId"] = source.ProcessId,
                     ["hwnd"] = source.HwndHex,
-                }, ct).ConfigureAwait(false);
+                }, CancellationToken.None).ConfigureAwait(false);
                 hookPermit = ReadHookPermit(authorized);
                 lock (_hookGate) hookState.Permit = hookPermit;
                 @params["source"] = new JsonObject
@@ -699,6 +734,8 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     {
         if (string.IsNullOrWhiteSpace(source.HwndHex))
             throw HookConsentDenied("a target HWND is required.");
+        nint requestedHwnd = ParseHookHwnd(source.HwndHex);
+        if (requestedHwnd == 0) throw HookConsentDenied("the target HWND must be nonzero.");
         JsonNode? result = await _peer.CallAsync("hook.inspect",
             new JsonObject { ["hwnd"] = source.HwndHex }, ct).ConfigureAwait(false);
         if (result is not JsonObject identity)
@@ -710,6 +747,9 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         string sha256 = ReadString(identity, "sha256");
         if (processId <= 0 || string.IsNullOrWhiteSpace(hwnd))
             throw HookConsentDenied("hook.inspect returned an invalid PID/HWND.");
+        nint inspectedHwnd = ParseHookHwnd(hwnd);
+        if (inspectedHwnd == 0 || inspectedHwnd != requestedHwnd)
+            throw HookConsentDenied("hook.inspect returned a zero or mismatched HWND.");
         if (sha256 is not { Length: 64 }
             || sha256.Any(c => c is not ((>= '0' and <= '9') or (>= 'a' and <= 'f'))))
         {
@@ -719,9 +759,9 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         string fullPath;
         try
         {
-            fullPath = Path.GetFullPath(path);
-            if (!Path.IsPathFullyQualified(fullPath))
+            if (!Path.IsPathFullyQualified(path))
                 throw HookConsentDenied("hook.inspect returned a relative executable path.");
+            fullPath = Path.GetFullPath(path);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -752,6 +792,24 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             return permit;
         }
         throw HookConsentDenied("hook.authorize returned a missing or malformed permit.");
+    }
+
+    private static nint ParseHookHwnd(string text)
+    {
+        string value = text.Trim();
+        if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            && long.TryParse(value.AsSpan(2), System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out long hex))
+        {
+            return (nint)hex;
+        }
+        if (!value.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            && long.TryParse(value, System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out long decimalValue))
+        {
+            return (nint)decimalValue;
+        }
+        throw HookConsentDenied($"invalid HWND value '{text}'. Expected 0xHEX or decimal.");
     }
 
     private static RpcException HookConsentDenied(string message) =>

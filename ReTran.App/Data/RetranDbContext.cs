@@ -19,6 +19,8 @@ public sealed class RetranDbContext(DbContextOptions<RetranDbContext> options) :
     /// </summary>
     public DbSet<HookAllowlistEntry> HookAllowlist => Set<HookAllowlistEntry>();
 
+    internal SemaphoreSlim OperationGate { get; } = new(1, 1);
+
     /// <summary>
     /// Configures the unique translation cache and normalized hook path keys.
     /// Cấu hình các key độc nhất cho cache dịch thuật và path hook đã chuẩn hóa.

@@ -21,6 +21,7 @@ public sealed record CacheLookupResult(IReadOnlyDictionary<string, string> Hits,
 public sealed class TranslationCache(RetranDbContext db)
 {
     private readonly RetranDbContext _db = db ?? throw new ArgumentNullException(nameof(db));
+    private readonly SemaphoreSlim _gate = db.OperationGate;
 
     /// <summary>
     /// Default database file (%LOCALAPPDATA%\ReTran\retran.db), for DI registration
@@ -58,27 +59,35 @@ public sealed class TranslationCache(RetranDbContext db)
         if (texts.Count == 0)
             return new CacheLookupResult(new Dictionary<string, string>(), Array.Empty<string>());
 
-        string[] distinct = texts.Distinct().ToArray();
-        List<TranslationEntry> rows = await _db.Translations
-            .AsNoTracking()
-            .Where(e => e.Context == context && e.Src == src && e.Dst == dst
-                        && distinct.Contains(e.Text))
-            .ToListAsync(ct);
-
-        var byText = new Dictionary<string, string>(rows.Count);
-        foreach (TranslationEntry row in rows)
-            byText[row.Text] = row.Translated;
-
-        var hits = new Dictionary<string, string>();
-        var misses = new List<string>();
-        foreach (string text in texts)
+        await _gate.WaitAsync(ct);
+        try
         {
-            if (byText.TryGetValue(text, out string? translated))
-                hits[text] = translated;
-            else
-                misses.Add(text);
+            string[] distinct = texts.Distinct().ToArray();
+            List<TranslationEntry> rows = await _db.Translations
+                .AsNoTracking()
+                .Where(e => e.Context == context && e.Src == src && e.Dst == dst
+                            && distinct.Contains(e.Text))
+                .ToListAsync(ct);
+
+            var byText = new Dictionary<string, string>(rows.Count);
+            foreach (TranslationEntry row in rows)
+                byText[row.Text] = row.Translated;
+
+            var hits = new Dictionary<string, string>();
+            var misses = new List<string>();
+            foreach (string text in texts)
+            {
+                if (byText.TryGetValue(text, out string? translated))
+                    hits[text] = translated;
+                else
+                    misses.Add(text);
+            }
+            return new CacheLookupResult(hits, misses);
         }
-        return new CacheLookupResult(hits, misses);
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
@@ -104,44 +113,52 @@ public sealed class TranslationCache(RetranDbContext db)
         ArgumentNullException.ThrowIfNull(entries);
         if (entries.Count == 0) return;
 
-        await using Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction tx =
-            await _db.Database.BeginTransactionAsync(ct);
-
-        string[] distinctTexts = entries.Select(e => e.Text).Distinct().ToArray();
-        List<TranslationEntry> existing = await _db.Translations
-            .Where(e => e.Context == context && e.Src == src && e.Dst == dst
-                        && distinctTexts.Contains(e.Text))
-            .ToListAsync(ct);
-
-        // Also covers a text repeated inside this same batch: the pending insert is reused.
-        var byText = new Dictionary<string, TranslationEntry>(existing.Count);
-        foreach (TranslationEntry row in existing)
-            byText[row.Text] = row;
-
-        foreach ((string text, string translated) in entries)
+        await _gate.WaitAsync(ct);
+        try
         {
-            if (byText.TryGetValue(text, out TranslationEntry? row))
-            {
-                row.Translated = translated;
-            }
-            else
-            {
-                row = new TranslationEntry
-                {
-                    Context = context,
-                    Text = text,
-                    Src = src,
-                    Dst = dst,
-                    Translated = translated,
-                    CreatedAtUtc = DateTime.UtcNow,
-                };
-                _db.Translations.Add(row);
-                byText[text] = row;
-            }
-        }
+            await using Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction tx =
+                await _db.Database.BeginTransactionAsync(ct);
 
-        await _db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
-        _db.ChangeTracker.Clear();
+            string[] distinctTexts = entries.Select(e => e.Text).Distinct().ToArray();
+            List<TranslationEntry> existing = await _db.Translations
+                .Where(e => e.Context == context && e.Src == src && e.Dst == dst
+                            && distinctTexts.Contains(e.Text))
+                .ToListAsync(ct);
+
+            // Also covers a text repeated inside this same batch: the pending insert is reused.
+            var byText = new Dictionary<string, TranslationEntry>(existing.Count);
+            foreach (TranslationEntry row in existing)
+                byText[row.Text] = row;
+
+            foreach ((string text, string translated) in entries)
+            {
+                if (byText.TryGetValue(text, out TranslationEntry? row))
+                {
+                    row.Translated = translated;
+                }
+                else
+                {
+                    row = new TranslationEntry
+                    {
+                        Context = context,
+                        Text = text,
+                        Src = src,
+                        Dst = dst,
+                        Translated = translated,
+                        CreatedAtUtc = DateTime.UtcNow,
+                    };
+                    _db.Translations.Add(row);
+                    byText[text] = row;
+                }
+            }
+
+            await _db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+            _db.ChangeTracker.Clear();
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 }
