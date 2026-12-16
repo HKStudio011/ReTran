@@ -309,6 +309,16 @@ impl Control {
     }
 
     pub(crate) fn snapshot(&self) -> Result<ControlSnapshot, ControlError> {
+        self.snapshot_inner(
+            #[cfg(test)]
+            &mut || {},
+        )
+    }
+
+    fn snapshot_inner(
+        &self,
+        #[cfg(test)] after_payload: &mut dyn FnMut(),
+    ) -> Result<ControlSnapshot, ControlError> {
         let header = self.header();
         if header.magic != *b"RTHKCTL1" {
             return Err(ProtocolError::InvalidMetadata("control magic").into());
@@ -316,8 +326,25 @@ impl Control {
         if header.abi_version != ABI_VERSION || header.control_bytes as usize != CONTROL_BYTES {
             return Err(ProtocolError::InvalidMetadata("control version/size").into());
         }
-        // SAFETY: Core publishes these scalar fields before release-storing an
-        // enabled/ready state. Volatile reads prevent caching a stale handshake.
+        let requested_raw = header.requested_state.load(Ordering::Acquire);
+        let backend_raw = header.backend_state.load(Ordering::Acquire);
+        let terminal_raw = header.terminal_status.load(Ordering::Acquire);
+        let ready_raw = header.frame_map_ready.load(Ordering::Acquire);
+        let requested_state = RequestedState::from_raw(requested_raw)
+            .ok_or(ProtocolError::InvalidMetadata("requested state"))?;
+        let backend_state = BackendState::from_raw(backend_raw)
+            .ok_or(ProtocolError::InvalidMetadata("backend state"))?;
+        let terminal_status = TerminalStatus::from_raw(terminal_raw)
+            .ok_or(ProtocolError::InvalidMetadata("terminal status"))?;
+        let frame_map_ready = match ready_raw {
+            0 => false,
+            1 => true,
+            _ => return Err(ProtocolError::InvalidMetadata("frame-map ready").into()),
+        };
+
+        // SAFETY: acquire loads above synchronize with Core's release-published
+        // state before any payload is consumed. Volatile reads observe shared
+        // mapping writes; a second complete validation below rejects every tear.
         let process_id = unsafe { ptr::read_volatile(ptr::addr_of!(header.process_id)) };
         let target_hwnd = unsafe { ptr::read_volatile(ptr::addr_of!(header.target_hwnd)) };
         let session_generation =
@@ -331,16 +358,8 @@ impl Control {
             unsafe { ptr::read_volatile(ptr::addr_of!(header.frame_map_generation)) };
         let required_mapping_bytes =
             unsafe { ptr::read_volatile(ptr::addr_of!(header.required_mapping_bytes)) };
-        let requested_state =
-            RequestedState::from_raw(header.requested_state.load(Ordering::Acquire))
-                .ok_or(ProtocolError::InvalidMetadata("requested state"))?;
         let backend_api = BackendApi::from_raw(backend_api)
             .ok_or(ProtocolError::InvalidMetadata("backend API"))?;
-        let backend_state = BackendState::from_raw(header.backend_state.load(Ordering::Acquire))
-            .ok_or(ProtocolError::InvalidMetadata("backend state"))?;
-        let terminal_status =
-            TerminalStatus::from_raw(header.terminal_status.load(Ordering::Acquire))
-                .ok_or(ProtocolError::InvalidMetadata("terminal status"))?;
         if process_id != std::process::id() {
             return Err(ProtocolError::InvalidMetadata("control PID").into());
         }
@@ -353,11 +372,33 @@ impl Control {
         if header.reserved.iter().any(|byte| *byte != 0) {
             return Err(ProtocolError::InvalidMetadata("control reserved bytes").into());
         }
-        let frame_map_ready = match header.frame_map_ready.load(Ordering::Acquire) {
-            0 => false,
-            1 => true,
-            _ => return Err(ProtocolError::InvalidMetadata("frame-map ready").into()),
+        #[cfg(test)]
+        after_payload();
+
+        // SAFETY: re-reading every published scalar after acquire-checking all
+        // handshakes proves this snapshot did not mix two sessions or layouts.
+        let stable = unsafe {
+            header.requested_state.load(Ordering::Acquire) == requested_raw
+                && header.backend_state.load(Ordering::Acquire) == backend_raw
+                && header.terminal_status.load(Ordering::Acquire) == terminal_raw
+                && header.frame_map_ready.load(Ordering::Acquire) == ready_raw
+                && ptr::read_volatile(ptr::addr_of!(header.process_id)) == process_id
+                && ptr::read_volatile(ptr::addr_of!(header.target_hwnd)) == target_hwnd
+                && ptr::read_volatile(ptr::addr_of!(header.session_generation))
+                    == session_generation
+                && ptr::read_volatile(ptr::addr_of!(header.session_nonce)) == session_nonce
+                && ptr::read_volatile(ptr::addr_of!(header.capture_fps)) == capture_fps
+                && ptr::read_volatile(ptr::addr_of!(header.backend_api)) == backend_api as u32
+                && ptr::read_volatile(ptr::addr_of!(header.required_width)) == required_width
+                && ptr::read_volatile(ptr::addr_of!(header.required_height)) == required_height
+                && ptr::read_volatile(ptr::addr_of!(header.frame_map_generation))
+                    == frame_map_generation
+                && ptr::read_volatile(ptr::addr_of!(header.required_mapping_bytes))
+                    == required_mapping_bytes
         };
+        if !stable {
+            return Err(ProtocolError::InvalidMetadata("racing control snapshot").into());
+        }
 
         Ok(ControlSnapshot {
             process_id,
@@ -402,15 +443,45 @@ impl Control {
         self.signal();
     }
 
+    pub(crate) fn requested_state(&self) -> Result<RequestedState, ControlError> {
+        RequestedState::from_raw(self.header().requested_state.load(Ordering::Acquire))
+            .ok_or_else(|| ProtocolError::InvalidMetadata("requested state").into())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_requested_for_test(&self, state: RequestedState) {
+        self.header()
+            .requested_state
+            .store(state as u32, Ordering::Release);
+    }
+
     pub(crate) fn set_required(
         &self,
         layout: FrameMapLayout,
         state: BackendState,
     ) -> Result<(), ControlError> {
+        self.set_required_inner(
+            layout,
+            state,
+            #[cfg(test)]
+            &mut |_| {},
+        )
+    }
+
+    fn set_required_inner(
+        &self,
+        layout: FrameMapLayout,
+        state: BackendState,
+        #[cfg(test)] before_state: &mut dyn FnMut(&Control),
+    ) -> Result<(), ControlError> {
         if layout.width == 0 || layout.height == 0 {
             return Err(ProtocolError::InvalidMetadata("required dimensions").into());
         }
-        // SAFETY: these fields are completely written before the state release.
+        if state == BackendState::ResizeRequired {
+            self.header().frame_map_ready.store(0, Ordering::Release);
+        }
+        // SAFETY: ready=0 (for resize) and every geometry field are completely
+        // written before the single state release/signal below.
         unsafe {
             ptr::write_volatile(ptr::addr_of_mut!((*self.view).required_width), layout.width);
             ptr::write_volatile(
@@ -422,13 +493,10 @@ impl Control {
                 layout.mapping_bytes,
             );
         }
+        #[cfg(test)]
+        before_state(self);
         self.set_state(state);
         Ok(())
-    }
-
-    pub(crate) fn require_new_frame_map(&self) {
-        self.header().frame_map_ready.store(0, Ordering::Release);
-        self.set_state(BackendState::ResizeRequired);
     }
 
     pub(crate) fn fail(&self, status: TerminalStatus, hresult: HRESULT) {
@@ -554,6 +622,8 @@ pub(crate) struct SharedFrameMap {
     layout: FrameMapLayout,
     last_sequence: u64,
     last_timestamp_qpc: Option<i64>,
+    #[cfg(test)]
+    owned: Option<Vec<u64>>,
 }
 
 // SAFETY: the mapping remains alive until Drop and all shared slot states are
@@ -561,6 +631,37 @@ pub(crate) struct SharedFrameMap {
 unsafe impl Send for SharedFrameMap {}
 
 impl SharedFrameMap {
+    #[cfg(test)]
+    fn new_test(control: std::sync::Arc<Control>) -> Self {
+        let layout = FrameMapLayout::new(2, 2).unwrap();
+        let mut owned = vec![0_u64; layout.mapping_bytes as usize / size_of::<u64>()];
+        let view = owned.as_mut_ptr().cast::<u8>();
+        // SAFETY: the aligned allocation fits the complete ABI header and all
+        // three slots; each slot is initialized exactly once.
+        unsafe {
+            view.cast::<crate::protocol::FrameMapHeader>().write(
+                crate::protocol::FrameMapHeader::new(
+                    layout,
+                    1,
+                    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+                ),
+            );
+            for slot in 0..FRAME_SLOT_COUNT {
+                slot_pointer(view, layout, slot).write(FrameSlotHeader::free());
+            }
+        }
+        Self {
+            control,
+            mapping: HANDLE(std::ptr::null_mut()),
+            event: HANDLE(std::ptr::null_mut()),
+            view,
+            layout,
+            last_sequence: 0,
+            last_timestamp_qpc: None,
+            owned: Some(owned),
+        }
+    }
+
     pub(crate) fn open(control: std::sync::Arc<Control>) -> Result<Self, ControlError> {
         let snapshot = control.snapshot()?;
         if !snapshot.frame_map_ready
@@ -629,6 +730,8 @@ impl SharedFrameMap {
             layout,
             last_sequence,
             last_timestamp_qpc: None,
+            #[cfg(test)]
+            owned: None,
         };
         // SAFETY: the complete mapped range is live for validation and is not
         // accessed beyond mapping_len. Early errors drop frame_map and close it.
@@ -651,12 +754,47 @@ impl SharedFrameMap {
         self.layout
     }
 
+    fn capture_enabled(&self) -> bool {
+        matches!(self.control.requested_state(), Ok(RequestedState::Enabled))
+    }
+
+    fn abort_claim(&self, slot: usize) {
+        // SAFETY: this producer owns the Writing claim; releasing it to Free
+        // without Ready cannot expose metadata or pixels to the consumer.
+        unsafe {
+            (*slot_pointer(self.view, self.layout, slot))
+                .state
+                .store(0, Ordering::Release);
+        }
+    }
+
     pub(crate) fn publish(
         &mut self,
         width: u32,
         height: u32,
         timestamp_qpc: i64,
         pixels: &[u8],
+    ) -> Result<Option<u64>, ProtocolError> {
+        self.publish_inner(
+            width,
+            height,
+            timestamp_qpc,
+            pixels,
+            #[cfg(test)]
+            &mut || {},
+            #[cfg(test)]
+            &mut || {},
+        )
+    }
+
+    fn publish_inner(
+        &mut self,
+        width: u32,
+        height: u32,
+        timestamp_qpc: i64,
+        pixels: &[u8],
+        #[cfg(test)] after_claim: &mut dyn FnMut(),
+        #[cfg(test)] before_ready: &mut dyn FnMut(),
     ) -> Result<Option<u64>, ProtocolError> {
         checked_frame_metadata(&self.layout, width, height, pixels.len())?;
         if timestamp_qpc < 0
@@ -671,6 +809,9 @@ impl SharedFrameMap {
             .checked_add(1)
             .filter(|sequence| *sequence != 0)
             .ok_or(ProtocolError::SequenceExhausted)?;
+        if !self.capture_enabled() {
+            return Ok(None);
+        }
         let Some(slot) = (0..FRAME_SLOT_COUNT).find(|slot| {
             // SAFETY: the checked slot header is a live ABI atomic.
             let state = unsafe { &(*slot_pointer(self.view, self.layout, *slot)).state };
@@ -681,6 +822,12 @@ impl SharedFrameMap {
             self.control.record_drop();
             return Ok(None);
         };
+        #[cfg(test)]
+        after_claim();
+        if !self.capture_enabled() {
+            self.abort_claim(slot);
+            return Ok(None);
+        }
 
         let metadata = checked_frame_metadata(&self.layout, width, height, pixels.len())?;
         // SAFETY: this producer exclusively owns the Writing slot. All writes
@@ -701,6 +848,12 @@ impl SharedFrameMap {
                 header.cast::<u8>().add(PAYLOAD_OFFSET as usize),
                 pixels.len(),
             );
+            #[cfg(test)]
+            before_ready();
+            if !self.capture_enabled() {
+                (*header).state.store(0, Ordering::Release);
+                return Ok(None);
+            }
             (*header).state.store(2, Ordering::Release);
         }
         self.last_sequence = sequence;
@@ -716,6 +869,10 @@ impl SharedFrameMap {
 
 impl Drop for SharedFrameMap {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.owned.is_some() {
+            return;
+        }
         // SAFETY: each OS resource is uniquely owned and closed exactly once.
         unsafe {
             let _ = UnmapViewOfFile(windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
@@ -823,5 +980,139 @@ mod tests {
 
         control.header_mut().session_generation = 0;
         assert!(control.snapshot().is_err());
+    }
+
+    #[test]
+    fn snapshot_rejects_session_generation_torn_during_read() {
+        let control = Control::new_test(0x1234);
+        let view = control.view;
+        let mut tear = || {
+            // SAFETY: simulates Core replacing the shared session payload after
+            // the reader consumed it; the field has its ABI-required alignment.
+            unsafe {
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*view).session_generation), 8)
+            };
+        };
+
+        assert!(control.snapshot_inner(&mut tear).is_err());
+    }
+
+    #[test]
+    fn snapshot_rejects_frame_ready_torn_during_read() {
+        let mut control = Control::new_test(0x1234);
+        control.header_mut().frame_map_generation = 1;
+        let view = control.view;
+        let mut tear = || {
+            // SAFETY: simulates Core release-publishing readiness after the payload read.
+            unsafe { (*view).frame_map_ready.store(1, Ordering::Release) };
+        };
+
+        assert!(control.snapshot_inner(&mut tear).is_err());
+    }
+
+    #[test]
+    fn resize_required_publishes_complete_layout_before_state() {
+        let mut control = Control::new_test(0x1234);
+        control
+            .header_mut()
+            .frame_map_ready
+            .store(1, Ordering::Release);
+        let layout = FrameMapLayout::new(4, 8).unwrap();
+        let mut observed = false;
+
+        control
+            .set_required_inner(layout, BackendState::ResizeRequired, &mut |control| {
+                observed = true;
+                let header = control.header();
+                assert_eq!(header.frame_map_ready.load(Ordering::Acquire), 0);
+                assert_eq!(header.required_width, 4);
+                assert_eq!(header.required_height, 8);
+                assert_eq!(header.required_mapping_bytes, 704);
+            })
+            .unwrap();
+
+        assert!(observed);
+    }
+
+    fn test_publisher() -> (std::sync::Arc<Control>, SharedFrameMap) {
+        let control = std::sync::Arc::new(Control::new_test(0x1234));
+        let frame_map = SharedFrameMap::new_test(control.clone());
+        (control, frame_map)
+    }
+
+    #[test]
+    fn disabled_before_claim_does_not_write_slot() {
+        let (control, mut frame_map) = test_publisher();
+        control.set_requested_for_test(RequestedState::Disabled);
+
+        let result = frame_map.publish(2, 2, 10, &[37; 16]).unwrap();
+
+        assert_eq!(result, None);
+        // SAFETY: the owned test mapping is idle and fully initialized.
+        unsafe {
+            assert_eq!(
+                (*slot_pointer(frame_map.view, frame_map.layout, 0))
+                    .state
+                    .load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                (*slot_pointer(frame_map.view, frame_map.layout, 0)).sequence,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn stop_after_claim_aborts_before_writing() {
+        let (control, mut frame_map) = test_publisher();
+        let mut after_claim = || control.set_requested_for_test(RequestedState::Stop);
+
+        let result = frame_map
+            .publish_inner(2, 2, 10, &[37; 16], &mut after_claim, &mut || {})
+            .unwrap();
+
+        assert_eq!(result, None);
+        // SAFETY: the owned test mapping is idle after the aborted claim.
+        unsafe {
+            let header = slot_pointer(frame_map.view, frame_map.layout, 0);
+            assert_eq!((*header).state.load(Ordering::Acquire), 0);
+            assert_eq!((*header).sequence, 0);
+        }
+        assert_eq!(
+            control
+                .header()
+                .latest_published_sequence
+                .load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn stop_before_ready_frees_claim_without_publication() {
+        let (control, mut frame_map) = test_publisher();
+        let mut before_ready = || control.set_requested_for_test(RequestedState::Stop);
+
+        let result = frame_map
+            .publish_inner(2, 2, 10, &[37; 16], &mut || {}, &mut before_ready)
+            .unwrap();
+
+        assert_eq!(result, None);
+        // SAFETY: the owned test mapping is idle after the aborted claim.
+        unsafe {
+            assert_eq!(
+                (*slot_pointer(frame_map.view, frame_map.layout, 0))
+                    .state
+                    .load(Ordering::Acquire),
+                0
+            );
+        }
+        assert_eq!(
+            control
+                .header()
+                .latest_published_sequence
+                .load(Ordering::Acquire),
+            0
+        );
     }
 }

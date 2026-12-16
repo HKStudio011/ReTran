@@ -31,7 +31,7 @@ use windows::{
             },
         },
         System::{
-            Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect},
+            Memory::{PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualProtect},
             Performance::QueryPerformanceFrequency,
         },
     },
@@ -40,7 +40,8 @@ use windows::{
 
 use crate::{
     control::{
-        BackendApi, BackendState, Control, ControlError, SharedFrameMap, TerminalStatus, qpc,
+        BackendApi, BackendState, Control, ControlError, RequestedState, SharedFrameMap,
+        TerminalStatus, qpc,
     },
     dll::ffi_guard,
     protocol::{FrameMapLayout, ProtocolError},
@@ -69,7 +70,17 @@ static ORIGINAL_PRESENT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIGINAL_PRESENT1: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIGINAL_RESIZE_BUFFERS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static DETOURS_INSTALLED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PANIC_AFTER_ORIGINAL: AtomicBool = AtomicBool::new(false);
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct ProtectionRecord {
+    entry: usize,
+    previous: PAGE_PROTECTION_FLAGS,
+}
+
+static PROTECTION_RECORDS: Mutex<Vec<ProtectionRecord>> = Mutex::new(Vec::new());
 
 struct ReadbackRing {
     pending: [Option<i64>; READBACK_SLOTS],
@@ -234,7 +245,6 @@ impl RealSession {
         });
         if needs_larger_map {
             self.frame_map = None;
-            self.control.require_new_frame_map();
             self.control
                 .set_required(layout, BackendState::ResizeRequired)?;
         } else if self.frame_map.is_none() {
@@ -441,6 +451,7 @@ struct TestBackend {
     observed_markers: Vec<u32>,
     schedule_count: usize,
     panic_on_present: bool,
+    resize_invalidations: usize,
 }
 
 #[cfg(test)]
@@ -464,6 +475,7 @@ impl TestBackend {
             observed_markers: Vec::new(),
             schedule_count: 0,
             panic_on_present: false,
+            resize_invalidations: 0,
         }
     }
 
@@ -689,7 +701,12 @@ fn before_present(this: *mut c_void) {
     match session {
         Session::Real(session) => {
             session.control.record_detour_call();
-            if !session.enabled {
+            if !session.enabled
+                || !matches!(
+                    session.control.requested_state(),
+                    Ok(RequestedState::Enabled)
+                )
+            {
                 return;
             }
             let Ok(desc) = swapchain_desc(this) else {
@@ -715,7 +732,12 @@ fn before_present(this: *mut c_void) {
         #[cfg(test)]
         Session::Test(session) => {
             session.control.record_detour_call();
-            if !session.backend.active {
+            if !session.backend.active
+                || !matches!(
+                    session.control.requested_state(),
+                    Ok(RequestedState::Enabled)
+                )
+            {
                 return;
             }
             let Ok(desc) = swapchain_desc(this) else {
@@ -740,6 +762,10 @@ fn before_present(this: *mut c_void) {
 }
 
 fn after_present_result(this: *mut c_void, result: HRESULT) {
+    #[cfg(test)]
+    if PANIC_AFTER_ORIGINAL.swap(false, Ordering::AcqRel) {
+        panic!("injected post-original unit-test panic");
+    }
     if !result.is_err() {
         return;
     }
@@ -761,8 +787,16 @@ fn after_present_result(this: *mut c_void, result: HRESULT) {
 }
 
 fn before_resize(this: *mut c_void) {
-    if let Some(Session::Real(session)) = lock_session().as_mut() {
-        session.prepare_resize(this);
+    let mut guard = lock_session();
+    match guard.as_mut() {
+        Some(Session::Real(session)) => session.prepare_resize(this),
+        #[cfg(test)]
+        Some(Session::Test(session)) if is_consented(this, session.backend.target_hwnd) => {
+            session.backend.active = false;
+            session.backend.readback.invalidate();
+            session.backend.resize_invalidations += 1;
+        }
+        _ => {}
     }
 }
 
@@ -905,6 +939,33 @@ unsafe fn install_vtable_entry(
     replacement: *mut c_void,
     original: &AtomicPtr<c_void>,
 ) -> Result<(), ControlError> {
+    // SAFETY: the caller upholds the vtable contract and VirtualProtect is the
+    // production protection primitive with the same native signature.
+    unsafe {
+        install_vtable_entry_with(
+            vtable,
+            slot,
+            replacement,
+            original,
+            |address, size, protection, previous| {
+                VirtualProtect(address, size, protection, previous)
+            },
+        )
+    }
+}
+
+unsafe fn install_vtable_entry_with(
+    vtable: *mut *mut c_void,
+    slot: usize,
+    replacement: *mut c_void,
+    original: &AtomicPtr<c_void>,
+    mut protect: impl FnMut(
+        *const c_void,
+        usize,
+        PAGE_PROTECTION_FLAGS,
+        *mut PAGE_PROTECTION_FLAGS,
+    ) -> windows::core::Result<()>,
+) -> Result<(), ControlError> {
     // SAFETY: the caller guarantees a live vtable with this slot.
     let entry = unsafe { vtable.add(slot) };
     // SAFETY: entry is readable for one function pointer.
@@ -912,6 +973,7 @@ unsafe fn install_vtable_entry(
     if original_pointer.is_null() {
         return Err(ProtocolError::InvalidMetadata("null vtable entry").into());
     }
+    restore_vtable_protection(entry.cast(), &mut protect)?;
     if original_pointer == replacement {
         // A prior partial install already preserved this original; retrying
         // must never record our own detour as the original and recurse.
@@ -921,25 +983,61 @@ unsafe fn install_vtable_entry(
     let mut previous = Default::default();
     // SAFETY: the entry is one pointer in this process's vtable; protection is
     // restored immediately after the aligned pointer write.
-    unsafe {
-        VirtualProtect(
-            entry.cast(),
-            size_of::<*mut c_void>(),
-            PAGE_EXECUTE_READWRITE,
-            &mut previous,
-        )?
-    };
+    protect(
+        entry.cast(),
+        size_of::<*mut c_void>(),
+        PAGE_EXECUTE_READWRITE,
+        &mut previous,
+    )?;
+    lock_protection_records().push(ProtectionRecord {
+        entry: entry as usize,
+        previous,
+    });
     // SAFETY: VirtualProtect made this exact aligned entry writable.
     unsafe { entry.write_volatile(replacement) };
     // SAFETY: previous was returned by VirtualProtect for the same range.
-    unsafe {
-        VirtualProtect(
+    let restored = protect(
+        entry.cast(),
+        size_of::<*mut c_void>(),
+        previous,
+        &mut previous,
+    );
+    if restored.is_ok() {
+        lock_protection_records().retain(|record| record.entry != entry as usize);
+    }
+    restored?;
+    Ok(())
+}
+
+fn lock_protection_records() -> std::sync::MutexGuard<'static, Vec<ProtectionRecord>> {
+    PROTECTION_RECORDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+fn restore_vtable_protection(
+    entry: *mut c_void,
+    protect: &mut impl FnMut(
+        *const c_void,
+        usize,
+        PAGE_PROTECTION_FLAGS,
+        *mut PAGE_PROTECTION_FLAGS,
+    ) -> windows::core::Result<()>,
+) -> Result<(), ControlError> {
+    let previous = lock_protection_records()
+        .iter()
+        .find(|record| record.entry == entry as usize)
+        .map(|record| record.previous);
+    if let Some(previous) = previous {
+        let mut ignored = Default::default();
+        protect(
             entry.cast(),
             size_of::<*mut c_void>(),
             previous,
-            &mut previous,
-        )?
-    };
+            &mut ignored,
+        )?;
+        lock_protection_records().retain(|record| record.entry != entry as usize);
+    }
     Ok(())
 }
 
@@ -1067,6 +1165,7 @@ mod tests {
             Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM},
             DXGI_SWAP_CHAIN_DESC,
         },
+        System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE},
     };
 
     static TEST_GATE: StdMutex<()> = StdMutex::new(());
@@ -1076,6 +1175,9 @@ mod tests {
         desc: DXGI_SWAP_CHAIN_DESC,
         present_result: HRESULT,
         present1_result: HRESULT,
+        resize_result: HRESULT,
+        resize_calls: usize,
+        last_resize: Option<(u32, u32, u32, DXGI_FORMAT, u32)>,
         present_calls: usize,
         present1_calls: usize,
         last_sync: u32,
@@ -1095,6 +1197,9 @@ mod tests {
                 desc,
                 present_result: S_OK,
                 present1_result: S_OK,
+                resize_result: S_OK,
+                resize_calls: 0,
+                last_resize: None,
                 present_calls: 0,
                 present1_calls: 0,
                 last_sync: 0,
@@ -1134,6 +1239,35 @@ mod tests {
                 )
             }
         }
+
+        fn resize_buffers(
+            &mut self,
+            buffer_count: u32,
+            width: u32,
+            height: u32,
+            format: DXGI_FORMAT,
+            flags: u32,
+        ) -> HRESULT {
+            // SAFETY: the fake vtable has the exact native ResizeBuffers ABI at slot thirteen.
+            unsafe {
+                let resize: unsafe extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    u32,
+                    u32,
+                    DXGI_FORMAT,
+                    u32,
+                ) -> HRESULT = transmute(*self.vtable.add(13));
+                resize(
+                    (self as *mut Self).cast(),
+                    buffer_count,
+                    width,
+                    height,
+                    format,
+                    flags,
+                )
+            }
+        }
     }
 
     unsafe extern "system" fn fake_present(
@@ -1165,6 +1299,21 @@ mod tests {
         this.present1_result
     }
 
+    unsafe extern "system" fn fake_resize_buffers(
+        this: *mut c_void,
+        buffer_count: u32,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        flags: u32,
+    ) -> HRESULT {
+        // SAFETY: every call comes from FakeSwapChain::resize_buffers on a live fake object.
+        let this = unsafe { &mut *this.cast::<FakeSwapChain>() };
+        this.resize_calls += 1;
+        this.last_resize = Some((buffer_count, width, height, format, flags));
+        this.resize_result
+    }
+
     unsafe extern "system" fn fake_get_desc(
         this: *mut c_void,
         desc: *mut DXGI_SWAP_CHAIN_DESC,
@@ -1185,6 +1334,7 @@ mod tests {
             let mut entries = vec![null_mut(); 23];
             entries[8] = fake_present as *mut c_void;
             entries[12] = fake_get_desc as *mut c_void;
+            entries[13] = fake_resize_buffers as *mut c_void;
             entries[22] = fake_present1 as *mut c_void;
             Self { entries }
         }
@@ -1198,6 +1348,7 @@ mod tests {
         vtable: *mut *mut c_void,
         present: *mut c_void,
         present1: *mut c_void,
+        resize: *mut c_void,
     }
 
     impl DetourGuard {
@@ -1208,11 +1359,14 @@ mod tests {
                     vtable,
                     present: *vtable.add(8),
                     present1: *vtable.add(22),
+                    resize: *vtable.add(13),
                 };
                 ORIGINAL_PRESENT.store(guard.present, std::sync::atomic::Ordering::Release);
                 ORIGINAL_PRESENT1.store(guard.present1, std::sync::atomic::Ordering::Release);
+                ORIGINAL_RESIZE_BUFFERS.store(guard.resize, std::sync::atomic::Ordering::Release);
                 *vtable.add(8) = present_detour as *mut c_void;
                 *vtable.add(22) = present1_detour as *mut c_void;
+                *vtable.add(13) = resize_buffers_detour as *mut c_void;
                 guard
             }
         }
@@ -1224,9 +1378,11 @@ mod tests {
             unsafe {
                 *self.vtable.add(8) = self.present;
                 *self.vtable.add(22) = self.present1;
+                *self.vtable.add(13) = self.resize;
             }
             ORIGINAL_PRESENT.store(null_mut(), std::sync::atomic::Ordering::Release);
             ORIGINAL_PRESENT1.store(null_mut(), std::sync::atomic::Ordering::Release);
+            ORIGINAL_RESIZE_BUFFERS.store(null_mut(), std::sync::atomic::Ordering::Release);
             *SESSION.lock().unwrap_or_else(|error| error.into_inner()) = None;
         }
     }
@@ -1435,5 +1591,158 @@ mod tests {
             crate::control::TerminalStatus::BackendPanic
         );
         with_test_session(|session| assert!(!session.backend.active));
+    }
+
+    #[test]
+    fn RequestedStop_SuppressesDetourCapture() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut swapchain = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+        control.set_requested_for_test(crate::control::RequestedState::Stop);
+
+        let result = swapchain.present(0, 0);
+
+        assert_eq!(result, S_OK);
+        assert_eq!(swapchain.present_calls, 1);
+        with_test_session(|session| {
+            assert_eq!(session.backend.schedule_count, 0);
+            assert!(session.backend.published.is_empty());
+        });
+    }
+
+    #[test]
+    fn ResizeBuffers_ForwardsOriginalAndInvalidates() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut swapchain = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        swapchain.resize_result = HRESULT(0x0002_0003);
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+        let _ = swapchain.present(0, 0);
+
+        let result = swapchain.resize_buffers(2, 640, 360, DXGI_FORMAT_B8G8R8A8_UNORM, 0x12);
+
+        assert_eq!(result, HRESULT(0x0002_0003));
+        assert_eq!(swapchain.resize_calls, 1);
+        assert_eq!(
+            swapchain.last_resize,
+            Some((2, 640, 360, DXGI_FORMAT_B8G8R8A8_UNORM, 0x12))
+        );
+        with_test_session(|session| {
+            assert_eq!(session.backend.resize_invalidations, 1);
+            assert!(!session.backend.active);
+            assert!(session.backend.readback.pending.iter().all(Option::is_none));
+        });
+    }
+
+    #[test]
+    fn ProtectionRestoreFailure_RetryRestoresBeforeSuccess() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let calls = Cell::new(0);
+        let mut protect = |_address,
+                           _size,
+                           protection: PAGE_PROTECTION_FLAGS,
+                           previous: *mut PAGE_PROTECTION_FLAGS| {
+            calls.set(calls.get() + 1);
+            if protection == PAGE_EXECUTE_READWRITE {
+                // SAFETY: the test passes a live old-protection output pointer.
+                unsafe { *previous = PAGE_READWRITE };
+                Ok(())
+            } else {
+                assert_eq!(protection, PAGE_READWRITE);
+                if calls.get() == 2 {
+                    Err(windows::core::Error::from_hresult(E_FAIL))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+
+        let first = unsafe {
+            install_vtable_entry_with(
+                vtable,
+                PRESENT_SLOT,
+                present_detour as *mut c_void,
+                &ORIGINAL_PRESENT,
+                &mut protect,
+            )
+        };
+        assert!(first.is_err());
+        assert_eq!(calls.get(), 2);
+
+        let retry = unsafe {
+            install_vtable_entry_with(
+                vtable,
+                PRESENT_SLOT,
+                present_detour as *mut c_void,
+                &ORIGINAL_PRESENT,
+                &mut protect,
+            )
+        };
+        assert!(retry.is_ok());
+        assert_eq!(
+            calls.get(),
+            3,
+            "retry must restore the saved page protection"
+        );
+        assert_eq!(
+            ORIGINAL_PRESENT.load(Ordering::Acquire),
+            fake_present as *mut c_void
+        );
+        // SAFETY: the fake vtable remains alive under TEST_GATE.
+        unsafe { *vtable.add(PRESENT_SLOT) = fake_present as *mut c_void };
+        ORIGINAL_PRESENT.store(null_mut(), Ordering::Release);
+    }
+
+    #[test]
+    fn PreOriginalPanic_CallsOriginalExactlyOnce() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut swapchain = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        swapchain.present_result = HRESULT(1);
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+        with_test_session(|session| session.backend.panic_on_present = true);
+
+        let result = swapchain.present(0, 0);
+
+        assert_eq!(result, HRESULT(1));
+        assert_eq!(swapchain.present_calls, 1);
+        assert_eq!(
+            control.snapshot().unwrap().terminal_status,
+            crate::control::TerminalStatus::BackendPanic
+        );
+    }
+
+    #[test]
+    fn PostOriginalPanic_DoesNotCallOriginalTwice() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut swapchain = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        swapchain.present_result = HRESULT(1);
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+        PANIC_AFTER_ORIGINAL.store(true, Ordering::Release);
+
+        let result = swapchain.present(0, 0);
+
+        assert_eq!(result, HRESULT(1));
+        assert_eq!(swapchain.present_calls, 1);
+        assert_eq!(
+            control.snapshot().unwrap().terminal_status,
+            crate::control::TerminalStatus::BackendPanic
+        );
     }
 }
