@@ -5,14 +5,15 @@ Kiểm tra release ReTran self-contained và có thể gộp output publish củ
 
 .DESCRIPTION
 When CorePublishDir is supplied, records App payload SHA-256 hashes, copies only the four
-Core artifacts plus Llm/**, and verifies that the App payload remains byte-identical.
-The publish gate checks all required files, including the UI assembly, host index and RCL
-static assets, plus non-empty includedFrameworks. It then runs Core capture list-monitors and
-verifies that updater no-args prints usage and exits 1.
-Khi có CorePublishDir, script ghi hash SHA-256 của payload App, chỉ copy bốn artifact Core
-cùng Llm/**, rồi xác nhận payload App không đổi. Publish gate kiểm tra mọi file bắt buộc, gồm
-UI assembly, host index và RCL static assets, cùng includedFrameworks không rỗng; sau đó chạy
-Core capture list-monitors và xác nhận updater không tham số in usage rồi thoát với mã 1.
+Core artifacts, native/retran_hook.dll and Llm/**, and verifies that the App payload remains
+byte-identical. The publish gate checks all required files, including the x64 native hook DLL,
+UI assembly, host index and RCL static assets, plus non-empty includedFrameworks. It then runs
+Core capture list-monitors and verifies that updater no-args prints usage and exits 1.
+Khi có CorePublishDir, script ghi hash SHA-256 của payload App, chỉ copy bốn artifact Core,
+native/retran_hook.dll cùng Llm/**, rồi xác nhận payload App không đổi. Publish gate kiểm tra mọi
+file bắt buộc, gồm native hook DLL x64, UI assembly, host index và RCL static assets, cùng
+includedFrameworks không rỗng; sau đó chạy Core capture list-monitors và xác nhận updater không
+tham số in usage rồi thoát với mã 1.
 
 .PARAMETER OutputDir
 Path to the App publish directory, or the merged package after Core copy.
@@ -52,6 +53,30 @@ $coreOwnedFiles = @(
     "ReTran.Core.deps.json",
     "ReTran.Core.runtimeconfig.json"
 )
+$nativeHookRelative = "native/retran_hook.dll"
+
+function Assert-X64PeDll([string]$Path) {
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+        throw "Not an MZ image: $Path"
+    }
+    $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+    if ($peOffset -lt 0 -or $peOffset + 24 -gt $bytes.Length) {
+        throw "Invalid PE header offset: $Path"
+    }
+    if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or
+        $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
+        throw "Invalid PE signature: $Path"
+    }
+    $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+    $characteristics = [System.BitConverter]::ToUInt16($bytes, $peOffset + 22)
+    if ($machine -ne 0x8664) {
+        throw "Expected x64 PE machine 0x8664, got 0x{0:X4}: $Path" -f $machine
+    }
+    if (($characteristics -band 0x2000) -eq 0) {
+        throw "PE image is not a DLL: $Path"
+    }
+}
 
 function Assert-ReleaseVersion {
     param(
@@ -92,7 +117,8 @@ function Get-AppPayloadHashes {
     $hashes = @{}
     foreach ($file in Get-ChildItem -LiteralPath $Root -Recurse -File) {
         $relative = [IO.Path]::GetRelativePath($Root, $file.FullName).Replace('\', '/')
-        if ($coreOwnedFiles -contains $relative -or $relative.StartsWith('Llm/', [StringComparison]::OrdinalIgnoreCase)) {
+        if ($coreOwnedFiles -contains $relative -or $relative -eq $nativeHookRelative -or
+            $relative.StartsWith('Llm/', [StringComparison]::OrdinalIgnoreCase)) {
             continue
         }
 
@@ -119,6 +145,12 @@ function Copy-CorePublishPayload {
         $sourcePaths += $sourcePath
     }
 
+    $nativeSource = Join-Path $Source $nativeHookRelative
+    if (-not (Test-Path -LiteralPath $nativeSource -PathType Leaf)) {
+        throw "Core publish native hook DLL missing: $nativeSource"
+    }
+    Assert-X64PeDll $nativeSource
+
     $llmSource = Join-Path $Source "Llm"
     if (-not (Test-Path -LiteralPath $llmSource -PathType Container)) {
         throw "Core publish LLM payload missing: $llmSource"
@@ -129,6 +161,9 @@ function Copy-CorePublishPayload {
     }
 
     Copy-Item -LiteralPath $sourcePaths -Destination $Destination -Force
+    $nativeDestination = Join-Path $Destination $nativeHookRelative
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $nativeDestination) | Out-Null
+    Copy-Item -LiteralPath $nativeSource -Destination $nativeDestination -Force
 
     # Copy files individually so merging an existing Llm directory is idempotent.
     # Copy từng file để gộp vào thư mục Llm có sẵn luôn idempotent.
@@ -197,6 +232,7 @@ function Assert-PublishGate {
         "ReTran.OCR/uv.lock",
         "runtimes/win-x64/uv.exe",
         "Llm/llm-models.json",
+        "native/retran_hook.dll",
         "wwwroot/index.html",
         "wwwroot/_content/ReTran.UI/build/assets/main.js",
         "wwwroot/_content/ReTran.UI/build/assets/styles.css"
@@ -212,6 +248,7 @@ function Assert-PublishGate {
     if ($missing.Count -gt 0) {
         throw "Publish gate failed; missing files: $($missing -join ', ')"
     }
+    Assert-X64PeDll (Join-Path $Root $nativeHookRelative)
 
     foreach ($name in @("ReTran.App", "ReTran.Core", "ReTran.Updater")) {
         $configPath = Join-Path $Root "$name.runtimeconfig.json"
@@ -228,7 +265,7 @@ function Assert-PublishGate {
         }
     }
 
-    Write-Host "Publish gate passed: executables, dependencies, UI assembly/static assets, self-contained runtime, OCR and LLM payload present."
+    Write-Host "Publish gate passed: executables, dependencies, x64 native hook, UI assembly/static assets, self-contained runtime, OCR and LLM payload present."
 }
 
 function Invoke-NativeCheck {

@@ -68,6 +68,14 @@ jobs:
       - name: Install MAUI workload
         run: dotnet workload install maui
 
+      - name: Build and stage native hook
+        working-directory: ReTran.OCR/hook
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "../../Tools/Hook/BuildHook.ps1"
+
       - name: Restore dependencies
         run: dotnet restore "${{ env.PROJECT_PATH }}"
 
@@ -128,7 +136,8 @@ jobs:
             -tr "http://timestamp.digicert.com" `
             -v "${{ env.OUTPUT_DIR }}/ReTran.App.exe" `
             "${{ env.OUTPUT_DIR }}/ReTran.Updater.exe" `
-            "${{ env.OUTPUT_DIR }}/runtimes/win-x64/uv.exe"
+            "${{ env.OUTPUT_DIR }}/runtimes/win-x64/uv.exe" `
+            "${{ env.OUTPUT_DIR }}/native/retran_hook.dll"
 
       - name: Package zip
         shell: pwsh
