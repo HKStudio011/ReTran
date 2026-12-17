@@ -1,11 +1,12 @@
 //! Deterministic D3D11 renderer used by ReTran's local hook acceptance tests.
 //!
-//! Every frame is BGRA8. The first eight bytes contain its little-endian `u64`
-//! sequence; every other pixel uses `(sequence * 37, sequence * 67, sequence *
-//! 97, 255)` modulo 256 in B, G, R, A order. A CPU readback compares every byte
-//! before each native Present call. The default is a finite, three-frame
-//! windowed run; `--frames 0` keeps the pre-existing swapchain alive until its
-//! window closes.
+//! BGRA8 frames store their little-endian `u64` sequence in the first eight
+//! bytes; every other pixel uses `(sequence * 37, sequence * 67, sequence * 97,
+//! 255)` modulo 256 in B, G, R, A order. The startup-only `r10g10b10a2` format
+//! uses actual packed 10-bit RGB pixels for unsupported-format acceptance. A CPU
+//! readback compares every byte in the selected format before each native Present
+//! call. The default is a finite, three-frame windowed run; `--frames 0` keeps the
+//! pre-existing swapchain alive until its window closes.
 
 use std::{
     env,
@@ -21,9 +22,13 @@ use std::{
 
 use windows::core::{GUID, HRESULT};
 
+const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
 const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 32;
+const DXGI_SWAP_EFFECT_DISCARD: u32 = 0;
+const DXGI_SWAP_EFFECT_SEQUENTIAL: u32 = 1;
 const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
+const DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH: u32 = 0x2;
 const D3D11_DRIVER_TYPE_HARDWARE: u32 = 1;
 const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
 const D3D11_SDK_VERSION: u32 = 7;
@@ -215,6 +220,59 @@ impl Mode {
             Self::Exclusive => "exclusive",
         }
     }
+
+    fn refresh_rate(self) -> DxgiRational {
+        match self {
+            Self::Windowed => DxgiRational {
+                numerator: 60,
+                denominator: 1,
+            },
+            Self::Exclusive => DxgiRational {
+                numerator: 0,
+                denominator: 0,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FixtureFormat {
+    Bgra8,
+    R10G10B10A2Unorm,
+}
+
+impl FixtureFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Bgra8 => "BGRA8",
+            Self::R10G10B10A2Unorm => "R10G10B10A2_UNORM",
+        }
+    }
+
+    fn dxgi_format(self) -> u32 {
+        match self {
+            Self::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
+            Self::R10G10B10A2Unorm => DXGI_FORMAT_R10G10B10A2_UNORM,
+        }
+    }
+
+    fn sequence_contract(self) -> &'static str {
+        match self {
+            Self::Bgra8 => "first 8 bytes as little-endian u64",
+            Self::R10G10B10A2Unorm => {
+                "packed 10-bit RGB channels with opaque alpha; no sequence prefix"
+            }
+        }
+    }
+
+    fn color_contract(self) -> &'static str {
+        match self {
+            Self::Bgra8 => "[(sequence*37)%256,(sequence*67)%256,(sequence*97)%256,255]",
+            Self::R10G10B10A2Unorm => {
+                "[(sequence*37)&1023,(sequence*67)&1023,(sequence*97)&1023,3] packed as R10G10B10A2"
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -232,10 +290,37 @@ impl PresentApi {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FixtureSwapEffect {
+    FlipDiscard,
+    Discard,
+    Sequential,
+}
+
+impl FixtureSwapEffect {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FlipDiscard => "FLIP_DISCARD",
+            Self::Discard => "DISCARD",
+            Self::Sequential => "SEQUENTIAL",
+        }
+    }
+
+    fn dxgi_swap_effect(self) -> u32 {
+        match self {
+            Self::FlipDiscard => DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            Self::Discard => DXGI_SWAP_EFFECT_DISCARD,
+            Self::Sequential => DXGI_SWAP_EFFECT_SEQUENTIAL,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Config {
     mode: Mode,
     present_api: PresentApi,
+    format: FixtureFormat,
+    swap_effect: FixtureSwapEffect,
     frames: u64,
     width: u32,
     height: u32,
@@ -248,6 +333,8 @@ impl Config {
     fn parse(args: Vec<String>) -> Result<Self, String> {
         let mut mode = Mode::Windowed;
         let mut present_api = PresentApi::Present;
+        let mut format = FixtureFormat::Bgra8;
+        let mut swap_effect = FixtureSwapEffect::FlipDiscard;
         let mut frames = 3;
         let mut width = 320;
         let mut height = 180;
@@ -279,6 +366,21 @@ impl Config {
                         other => return Err(format!("unsupported --present '{other}'")),
                     };
                 }
+                "--format" => {
+                    format = match value(index)? {
+                        "bgra8" => FixtureFormat::Bgra8,
+                        "r10g10b10a2" => FixtureFormat::R10G10B10A2Unorm,
+                        other => return Err(format!("unsupported --format '{other}'")),
+                    };
+                }
+                "--swap-effect" => {
+                    swap_effect = match value(index)? {
+                        "flip-discard" => FixtureSwapEffect::FlipDiscard,
+                        "discard" => FixtureSwapEffect::Discard,
+                        "sequential" => FixtureSwapEffect::Sequential,
+                        other => return Err(format!("unsupported --swap-effect '{other}'")),
+                    };
+                }
                 "--frames" => frames = parse_number(option, value(index)?)?,
                 "--width" => width = parse_dimension(option, value(index)?)?,
                 "--height" => height = parse_dimension(option, value(index)?)?,
@@ -298,6 +400,9 @@ impl Config {
             index += 2;
         }
 
+        if mode == Mode::Windowed && swap_effect != FixtureSwapEffect::FlipDiscard {
+            return Err("--swap-effect discard/sequential requires --mode exclusive".to_owned());
+        }
         if (resize_width.is_some() || resize_height.is_some()) && resize_at.is_none() {
             return Err("--resize-width/--resize-height require --resize-at".to_owned());
         }
@@ -326,6 +431,8 @@ impl Config {
         Ok(Self {
             mode,
             present_api,
+            format,
+            swap_effect,
             frames,
             width,
             height,
@@ -372,18 +479,31 @@ fn default_report_path(mode: Mode, present_api: PresentApi) -> PathBuf {
     ))
 }
 
-fn expected_frame(sequence: u64, width: u32, height: u32) -> Vec<u8> {
-    let color = [
-        sequence.wrapping_mul(37) as u8,
-        sequence.wrapping_mul(67) as u8,
-        sequence.wrapping_mul(97) as u8,
-        255,
-    ];
+fn expected_frame(sequence: u64, width: u32, height: u32, format: FixtureFormat) -> Vec<u8> {
     let mut bytes = vec![0; width as usize * height as usize * 4];
-    for pixel in bytes.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&color);
+    match format {
+        FixtureFormat::Bgra8 => {
+            let color = [
+                sequence.wrapping_mul(37) as u8,
+                sequence.wrapping_mul(67) as u8,
+                sequence.wrapping_mul(97) as u8,
+                255,
+            ];
+            for pixel in bytes.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&color);
+            }
+            bytes[..8].copy_from_slice(&sequence.to_le_bytes());
+        }
+        FixtureFormat::R10G10B10A2Unorm => {
+            let red = (sequence.wrapping_mul(37) & 0x3ff) as u32;
+            let green = (sequence.wrapping_mul(67) & 0x3ff) as u32;
+            let blue = (sequence.wrapping_mul(97) & 0x3ff) as u32;
+            let packed = red | (green << 10) | (blue << 20) | (3_u32 << 30);
+            for pixel in bytes.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&packed.to_le_bytes());
+            }
+        }
     }
-    bytes[..8].copy_from_slice(&sequence.to_le_bytes());
     bytes
 }
 
@@ -611,35 +731,59 @@ struct Renderer {
     device: ComPtr,
     window: Window,
     exclusive: bool,
+    fullscreen: bool,
+    format: FixtureFormat,
     width: u32,
     height: u32,
 }
 
+fn swap_chain_desc(config: &Config, output_window: Hwnd) -> DxgiSwapChainDesc {
+    DxgiSwapChainDesc {
+        buffer_desc: DxgiModeDesc {
+            width: config.width,
+            height: config.height,
+            refresh_rate: config.mode.refresh_rate(),
+            format: config.format.dxgi_format(),
+            scanline_ordering: 0,
+            scaling: 0,
+        },
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        buffer_count: 2,
+        output_window,
+        // Exclusive uses direct fullscreen creation; Windowed keeps its original descriptor.
+        windowed: i32::from(config.mode == Mode::Windowed),
+        swap_effect: config.swap_effect.dxgi_swap_effect(),
+        flags: if config.mode == Mode::Exclusive {
+            DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH
+        } else {
+            0
+        },
+    }
+}
+
+fn get_fullscreen_state(swap_chain: *mut c_void) -> Result<bool, String> {
+    let mut fullscreen = 0;
+    // SAFETY: swap_chain is live; slot eleven is GetFullscreenState. The output
+    // pointer is valid and a null target requests no IDXGIOutput reference.
+    let hr = unsafe {
+        let get_fullscreen: unsafe extern "system" fn(
+            *mut c_void,
+            *mut i32,
+            *mut *mut c_void,
+        ) -> HRESULT = vtable_fn(swap_chain, 11);
+        get_fullscreen(swap_chain, &mut fullscreen, null_mut())
+    };
+    check_hr(hr, "IDXGISwapChain::GetFullscreenState")?;
+    Ok(fullscreen != 0)
+}
+
 impl Renderer {
     fn new(window: Window, config: &Config) -> Result<Self, String> {
-        let desc = DxgiSwapChainDesc {
-            buffer_desc: DxgiModeDesc {
-                width: config.width,
-                height: config.height,
-                refresh_rate: DxgiRational {
-                    numerator: 60,
-                    denominator: 1,
-                },
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                scanline_ordering: 0,
-                scaling: 0,
-            },
-            sample_desc: DxgiSampleDesc {
-                count: 1,
-                quality: 0,
-            },
-            buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            buffer_count: 2,
-            output_window: window.hwnd,
-            windowed: i32::from(config.mode == Mode::Windowed),
-            swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            flags: 0,
-        };
+        let desc = swap_chain_desc(config, window.hwnd);
         let mut swap_chain = null_mut();
         let mut device = null_mut();
         let mut context = null_mut();
@@ -673,18 +817,12 @@ impl Renderer {
         } else {
             None
         };
-        if config.mode == Mode::Exclusive {
-            // SAFETY: swap_chain is live; null output lets DXGI choose the
-            // window's output. This runs only after an explicit CLI request.
-            let hr = unsafe {
-                let set_fullscreen: unsafe extern "system" fn(
-                    *mut c_void,
-                    i32,
-                    *mut c_void,
-                ) -> HRESULT = vtable_fn(swap_chain.as_ptr(), 10);
-                set_fullscreen(swap_chain.as_ptr(), 1, null_mut())
-            };
-            check_hr(hr, "IDXGISwapChain::SetFullscreenState")?;
+        let fullscreen = get_fullscreen_state(swap_chain.as_ptr())?;
+        let expected_fullscreen = config.mode == Mode::Exclusive;
+        if fullscreen != expected_fullscreen {
+            return Err(format!(
+                "IDXGISwapChain::GetFullscreenState reported {fullscreen} after direct creation; expected {expected_fullscreen}; HRESULT 0x00000000"
+            ));
         }
         let mut renderer = Self {
             back_buffer: ComPtr::null(),
@@ -695,6 +833,8 @@ impl Renderer {
             device,
             window,
             exclusive: config.mode == Mode::Exclusive,
+            fullscreen,
+            format: config.format,
             width: config.width,
             height: config.height,
         };
@@ -729,7 +869,7 @@ impl Renderer {
             height: self.height,
             mip_levels: 1,
             array_size: 1,
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            format: self.format.dxgi_format(),
             sample_desc: DxgiSampleDesc {
                 count: 1,
                 quality: 0,
@@ -770,7 +910,7 @@ impl Renderer {
                 0,
                 width,
                 height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
+                self.format.dxgi_format(),
                 0,
             )
         };
@@ -781,7 +921,7 @@ impl Renderer {
     }
 
     fn render_and_verify(&self, sequence: u64) -> Result<FrameCheck, String> {
-        let expected = expected_frame(sequence, self.width, self.height);
+        let expected = expected_frame(sequence, self.width, self.height, self.format);
         let row_bytes = self.width as usize * 4;
         // SAFETY: UpdateSubresource is context slot forty-eight. The source
         // contains height rows of row_bytes and remains alive for the call.
@@ -928,7 +1068,7 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        if self.exclusive && !self.swap_chain.as_ptr().is_null() {
+        if self.exclusive && self.fullscreen && !self.swap_chain.as_ptr().is_null() {
             // SAFETY: leave exclusive mode before the owned swapchain releases
             // its final reference; null output restores the desktop mode.
             unsafe {
@@ -954,10 +1094,12 @@ struct Report {
     resize_applied: bool,
     final_width: u32,
     final_height: u32,
+    fullscreen: bool,
 }
 
 impl Report {
     fn to_json(&self) -> String {
+        let refresh_rate = self.config.mode.refresh_rate();
         let mut json = String::new();
         write!(
             json,
@@ -967,23 +1109,35 @@ impl Report {
                 "  \"status\": \"ok\",\n",
                 "  \"mode\": \"{}\",\n",
                 "  \"present_api\": \"{}\",\n",
+                "  \"swap_effect\": \"{}\",\n",
                 "  \"pid\": {},\n",
                 "  \"hwnd\": \"0x{:X}\",\n",
                 "  \"swapchain_created_before_external_attach\": true,\n",
+                "  \"requested_display_mode\": {{\"width\": {}, \"height\": {}, \"refresh_numerator\": {}, \"refresh_denominator\": {}, \"windowed_at_creation\": {}, \"allow_mode_switch\": {}}},\n",
+                "  \"fullscreen\": {},\n",
+                "  \"get_fullscreen_state_hresult\": \"0x00000000\",\n",
                 "  \"initial_size\": [{}, {}],\n",
                 "  \"final_size\": [{}, {}],\n",
                 "  \"frames_checked\": {},\n",
                 "  \"present_calls\": {},\n",
                 "  \"last_present_hresult\": \"0x{:08X}\",\n",
                 "  \"resize_applied\": {},\n",
-                "  \"pixel_contract\": {{\"format\": \"BGRA8\", \"sequence\": \"first 8 bytes as little-endian u64\", \"base_bgra\": \"[(sequence*37)%256,(sequence*67)%256,(sequence*97)%256,255]\"}},\n",
-                "  \"self_check\": {{\"exact_bgra_match\": true, \"expected_sequence\": {}, \"actual_sequence\": {}, \"compared_bytes_last_frame\": {}, \"expected_prefix_hex\": \"{}\", \"actual_prefix_hex\": \"{}\"}}\n",
+                "  \"pixel_contract\": {{\"format\": \"{}\", \"sequence\": \"{}\", \"base_bgra\": \"{}\"}},\n",
+                "  \"self_check\": {{\"exact_bgra_match\": {}, \"exact_format_match\": true, \"expected_sequence\": {}, \"actual_sequence\": {}, \"compared_bytes_last_frame\": {}, \"expected_prefix_hex\": \"{}\", \"actual_prefix_hex\": \"{}\"}}\n",
                 "}}"
             ),
             self.config.mode.as_str(),
             self.config.present_api.as_str(),
+            self.config.swap_effect.as_str(),
             self.pid,
             self.hwnd,
+            self.config.width,
+            self.config.height,
+            refresh_rate.numerator,
+            refresh_rate.denominator,
+            self.config.mode == Mode::Windowed,
+            self.config.mode == Mode::Exclusive,
+            self.fullscreen,
             self.config.width,
             self.config.height,
             self.final_width,
@@ -992,6 +1146,10 @@ impl Report {
             self.presents,
             self.last_hresult.0 as u32,
             self.resize_applied,
+            self.config.format.as_str(),
+            self.config.format.sequence_contract(),
+            self.config.format.color_contract(),
+            self.config.format == FixtureFormat::Bgra8,
             self.last_check.expected_sequence,
             self.last_check.actual_sequence,
             self.last_check.compared_bytes,
@@ -1015,12 +1173,22 @@ fn run(config: Config) -> Result<Report, String> {
     let window = Window::new(config.width, config.height)?;
     let hwnd = window.hwnd as usize;
     let mut renderer = Renderer::new(window, &config)?;
+    let refresh_rate = config.mode.refresh_rate();
     println!(
-        "FIXTURE_READY {{\"pid\":{},\"hwnd\":\"0x{:X}\",\"mode\":\"{}\",\"present_api\":\"{}\",\"swapchain_preexisting\":true}}",
+        "FIXTURE_READY {{\"pid\":{},\"hwnd\":\"0x{:X}\",\"mode\":\"{}\",\"present_api\":\"{}\",\"format\":\"{}\",\"swap_effect\":\"{}\",\"width\":{},\"height\":{},\"refresh_numerator\":{},\"refresh_denominator\":{},\"windowed_at_creation\":{},\"allow_mode_switch\":{},\"fullscreen\":{},\"get_fullscreen_state_hresult\":\"0x00000000\",\"swapchain_preexisting\":true}}",
         std::process::id(),
         hwnd,
         config.mode.as_str(),
-        config.present_api.as_str()
+        config.present_api.as_str(),
+        config.format.as_str(),
+        config.swap_effect.as_str(),
+        config.width,
+        config.height,
+        refresh_rate.numerator,
+        refresh_rate.denominator,
+        config.mode == Mode::Windowed,
+        config.mode == Mode::Exclusive,
+        renderer.fullscreen
     );
     std::io::stdout()
         .flush()
@@ -1073,15 +1241,25 @@ fn run(config: Config) -> Result<Report, String> {
         resize_applied,
         final_width,
         final_height,
+        fullscreen: renderer.fullscreen,
         config,
     })
 }
 
 fn failure_json(config: &Config, error: &str) -> String {
+    let refresh_rate = config.mode.refresh_rate();
     format!(
-        "{{\n  \"report_version\": 1,\n  \"status\": \"error\",\n  \"mode\": \"{}\",\n  \"present_api\": \"{}\",\n  \"device_error_simulation_requested\": {},\n  \"error\": \"{}\"\n}}",
+        "{{\n  \"report_version\": 1,\n  \"status\": \"error\",\n  \"mode\": \"{}\",\n  \"present_api\": \"{}\",\n  \"swap_effect\": \"{}\",\n  \"format\": \"{}\",\n  \"requested_display_mode\": {{\"width\": {}, \"height\": {}, \"refresh_numerator\": {}, \"refresh_denominator\": {}, \"windowed_at_creation\": {}, \"allow_mode_switch\": {}}},\n  \"device_error_simulation_requested\": {},\n  \"error\": \"{}\"\n}}",
         config.mode.as_str(),
         config.present_api.as_str(),
+        config.swap_effect.as_str(),
+        config.format.as_str(),
+        config.width,
+        config.height,
+        refresh_rate.numerator,
+        refresh_rate.denominator,
+        config.mode == Mode::Windowed,
+        config.mode == Mode::Exclusive,
         config.device_error_at.is_some(),
         json_escape(error)
     )
@@ -1114,6 +1292,8 @@ fn write_report(path: &Path, json: &str) -> Result<(), String> {
 fn usage() {
     println!(
         "d3d11_fixture [--mode windowed|exclusive] [--present present|present1]\n\
+         [--format bgra8|r10g10b10a2]\n\
+         [--swap-effect flip-discard|discard|sequential (exclusive only for non-default)]\n\
          [--frames N] [--width N] [--height N] [--report PATH]\n\
          [--resize-at N [--resize-width N] [--resize-height N]]\n\
          [--device-error-at N]\n\
@@ -1163,13 +1343,96 @@ mod tests {
     #[test]
     fn frame_bytes_encode_little_endian_sequence_and_bgra_color() {
         assert_eq!(
-            expected_frame(1, 2, 2),
+            expected_frame(1, 2, 2, FixtureFormat::Bgra8),
             [1, 0, 0, 0, 0, 0, 0, 0, 37, 67, 97, 255, 37, 67, 97, 255,]
         );
         assert_eq!(
-            &expected_frame(0x0102_0304_0506_0708, 2, 1)[..8],
+            &expected_frame(0x0102_0304_0506_0708, 2, 1, FixtureFormat::Bgra8)[..8],
             &[8, 7, 6, 5, 4, 3, 2, 1]
         );
+    }
+
+    #[test]
+    fn exclusive_uses_direct_fullscreen_creation_with_mode_switch() {
+        let config = Config::parse(
+            ["--mode", "exclusive", "--width", "1920", "--height", "1080"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )
+        .unwrap();
+        let desc = swap_chain_desc(&config, null_mut());
+        assert_eq!(0, desc.windowed);
+        assert_eq!(0x2, desc.flags);
+        assert_eq!(
+            (1920, 1080),
+            (desc.buffer_desc.width, desc.buffer_desc.height)
+        );
+        assert_eq!(0, desc.buffer_desc.refresh_rate.numerator);
+        assert_eq!(0, desc.buffer_desc.refresh_rate.denominator);
+    }
+
+    #[test]
+    fn windowed_descriptor_and_default_format_stay_unchanged() {
+        let config = Config::parse(Vec::new()).unwrap();
+        let desc = swap_chain_desc(&config, null_mut());
+        assert_eq!(FixtureFormat::Bgra8, config.format);
+        assert_eq!(1, desc.windowed);
+        assert_eq!(0, desc.flags);
+        assert_eq!(DXGI_FORMAT_B8G8R8A8_UNORM, desc.buffer_desc.format);
+        assert_eq!(FixtureSwapEffect::FlipDiscard, config.swap_effect);
+        assert_eq!(60, desc.buffer_desc.refresh_rate.numerator);
+        assert_eq!(1, desc.buffer_desc.refresh_rate.denominator);
+    }
+
+    #[test]
+    fn startup_non_bgra_format_uses_real_packed_10_bit_pixels() {
+        let config = Config::parse(
+            ["--format", "r10g10b10a2"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(FixtureFormat::R10G10B10A2Unorm, config.format);
+        let desc = swap_chain_desc(&config, null_mut());
+        assert_eq!(DXGI_FORMAT_R10G10B10A2_UNORM, desc.buffer_desc.format);
+        assert_eq!(
+            expected_frame(1, 2, 1, config.format),
+            [0x25, 0x0C, 0x11, 0xC6, 0x25, 0x0C, 0x11, 0xC6]
+        );
+    }
+
+    #[test]
+    fn exclusive_discard_and_sequential_descriptors_are_distinct() {
+        for (name, expected, raw) in [
+            ("discard", FixtureSwapEffect::Discard, 0),
+            ("sequential", FixtureSwapEffect::Sequential, 1),
+        ] {
+            let config = Config::parse(
+                ["--mode", "exclusive", "--swap-effect", name]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+            .unwrap();
+            let desc = swap_chain_desc(&config, null_mut());
+            assert_eq!(expected, config.swap_effect);
+            assert_eq!(raw, desc.swap_effect);
+            assert_eq!(0, desc.windowed);
+        }
+    }
+
+    #[test]
+    fn windowed_rejects_exclusive_swap_effect_probes() {
+        let error = Config::parse(
+            ["--swap-effect", "discard"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )
+        .unwrap_err();
+        assert!(error.contains("requires --mode exclusive"));
     }
 
     #[test]

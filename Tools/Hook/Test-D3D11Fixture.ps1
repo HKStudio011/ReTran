@@ -98,6 +98,7 @@ namespace ReTranHookAcceptance
         private readonly StringWriter _coreErrors = new();
         private Fixture? _selected;
         private Fixture? _decoy;
+        private Fixture? _unsupported;
         private HookSessionManager? _manager;
         private PipelineHost? _host;
         private FakeOcr? _ocr;
@@ -132,12 +133,28 @@ namespace ReTranHookAcceptance
             try
             {
                 string decoyMode = _mode == "exclusive" ? "windowed" : _mode;
+                int selectedWidth = _mode == "exclusive" ? _displayBefore.Width : 64;
+                int selectedHeight = _mode == "exclusive" ? _displayBefore.Height : 48;
+                int expectedRefreshNumerator = _mode == "exclusive" ? 0 : 60;
+                int expectedRefreshDenominator = _mode == "exclusive" ? 0 : 1;
                 _decoy = await StartFixtureAsync("decoy", decoyMode).ConfigureAwait(false);
-                _selected = await StartFixtureAsync("selected", _mode).ConfigureAwait(false);
+                _selected = await StartFixtureAsync("selected", _mode, "bgra8", selectedWidth, selectedHeight).ConfigureAwait(false);
                 Require("fixture.preexisting_swapchain",
-                    _selected.Mode == _mode && _selected.PresentApi == "Present" && _selected.SwapchainPreexisting
+                    _selected.Mode == _mode && _selected.PresentApi == "Present" && _selected.Format == "BGRA8"
+                    && _selected.Width == selectedWidth && _selected.Height == selectedHeight
+                    && _selected.RefreshNumerator == expectedRefreshNumerator
+                    && _selected.RefreshDenominator == expectedRefreshDenominator
+                    && _selected.WindowedAtCreation == (_mode == "windowed")
+                    && _selected.AllowModeSwitch == (_mode == "exclusive")
+                    && _selected.Fullscreen == (_mode == "exclusive")
+                    && _selected.GetFullscreenStateHresult == "0x00000000"
+                    && _decoy.Format == "BGRA8" && _decoy.Width == 64 && _decoy.Height == 48
+                    && _decoy.RefreshNumerator == 60 && _decoy.RefreshDenominator == 1
+                    && _decoy.WindowedAtCreation && !_decoy.AllowModeSwitch && !_decoy.Fullscreen
+                    && _decoy.GetFullscreenStateHresult == "0x00000000" && _selected.SwapchainPreexisting
                     && _selected.ProcessId != _decoy.ProcessId && _selected.Hwnd != _decoy.Hwnd,
-                    new { selected = _selected.Ready, decoy = _decoy.Ready, decoyMode });
+                    new { selected = _selected.Ready, decoy = _decoy.Ready, decoyMode,
+                        desktop = _displayBefore.Evidence });
 
                 _manager = CreateManager(_coreDirectory);
                 JsonNode inspection = (await _manager.InspectAsync(new JsonObject
@@ -209,9 +226,13 @@ namespace ReTranHookAcceptance
                     && _transport.HasTranslation("fake-vi:fixture"), TimeSpan.FromSeconds(25),
                     () => _ocr.Error ?? _transport.StateReason ?? _coreErrors.ToString()).ConfigureAwait(false);
 
+                JsonArray capturedFrames = _ocr.Evidence;
                 Require("capture.exact_bgra_strict_sequences",
-                    _ocr.RealFrameCount >= 3 && _ocr.Error is null && _ocr.AllExactBgra && _ocr.StrictSequences,
-                    new { frames = _ocr.Evidence, error = _ocr.Error });
+                    _ocr.RealFrameCount >= 3 && _ocr.Error is null && _ocr.AllExactBgra && _ocr.StrictSequences
+                    && capturedFrames.All(frame => frame?["width"]?.GetValue<int>() == _selected.Width
+                        && frame["height"]?.GetValue<int>() == _selected.Height),
+                    new { frames = capturedFrames, error = _ocr.Error,
+                        actualBackBuffer = new { width = _selected.Width, height = _selected.Height } });
 
                 bool decoyAlive = !_decoy.Process.HasExited;
                 bool decoyHookLoaded = decoyAlive && _decoy.Process.Modules.Cast<ProcessModule>()
@@ -225,25 +246,18 @@ namespace ReTranHookAcceptance
                 JsonObject? translated = _transport.LatestTranslatedNotification();
                 bool cachePut = _transport.HasCachePut("d3d11_fixture.exe", "fixture", "fake-vi:fixture");
                 Require("translation.frame_translated",
-                    translated?["w"]?.GetValue<int>() == 64 && translated["h"]?.GetValue<int>() == 48
+                    translated?["w"]?.GetValue<int>() == _selected.Width
+                    && translated["h"]?.GetValue<int>() == _selected.Height
                     && _translator.CallCount > 0 && cachePut && _transport.HasTranslation("fake-vi:fixture"),
                     new { notification = translated, fakeTranslatorCalls = _translator.CallCount,
                         fakeTranslatorInputs = _translator.Inputs, cachePut, externalProvider = false });
 
-                // The repository fixture renders only BGRA8. Inject the native terminal enum into its
-                // live control mapping to exercise Core's real typed terminal-to-pipeline.state path.
-                using (MemoryMappedFile mapping = MemoryMappedFile.OpenExisting(
-                    $@"Local\ReTran.Hook.Control.V1.{_selected.ProcessId}", MemoryMappedFileRights.ReadWrite))
-                using (MemoryMappedViewAccessor view = mapping.CreateViewAccessor(0, 256, MemoryMappedFileAccess.ReadWrite))
-                {
-                    view.Write(68, 1u); // TerminalStatus.UnsupportedFormat
-                    view.Write(104, unchecked((int)0x80070057)); // E_INVALIDARG
-                }
-                await WaitUntilAsync(() => _transport.StateReason == "capture-error:unsupported-format",
-                    TimeSpan.FromSeconds(10), () => _coreErrors.ToString()).ConfigureAwait(false);
-                Require("capture.unsupported_format_typed_reason", true,
-                    new { reason = _transport.StateReason, stimulus = "TerminalStatus.UnsupportedFormat written to the live selected fixture control mapping",
-                        actualUnsupportedBackBuffer = false });
+                // End the primary session before a separate windowed non-BGRA fixture proves the
+                // production detector from its real back buffer. No control status is written here.
+                await StopPipelineAsync().ConfigureAwait(false);
+                await _selected.CloseAsync().ConfigureAwait(false);
+                await _decoy.CloseAsync().ConfigureAwait(false);
+                await ProveUnsupportedFormatAsync().ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -258,9 +272,10 @@ namespace ReTranHookAcceptance
             return _summary.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         }
 
-        private async Task<Fixture> StartFixtureAsync(string role, string mode)
+        private async Task<Fixture> StartFixtureAsync(
+            string role, string mode, string format = "bgra8", int width = 64, int height = 48)
         {
-            var fixture = new Fixture(_fixturePath, role, mode, _directory);
+            var fixture = new Fixture(_fixturePath, role, mode, format, width, height, _directory);
             _processes.Add(fixture.Evidence);
             try
             {
@@ -274,27 +289,129 @@ namespace ReTranHookAcceptance
             }
         }
 
-        private async Task CleanupAsync()
+        private async Task ProveUnsupportedFormatAsync()
+        {
+            var errors = new StringWriter();
+            var ocr = new FakeOcr();
+            var translator = new FakeTranslator();
+            var transport = new LoopTransport();
+            HookSessionManager? manager = null;
+            PipelineHost? host = null;
+            CancellationTokenSource? serverCts = null;
+            Task? serverTask = null;
+            string? reason = null;
+            try
+            {
+                _unsupported = await StartFixtureAsync("unsupported", "windowed", "r10g10b10a2").ConfigureAwait(false);
+                manager = CreateManager(_coreDirectory);
+                var registry = new TranslatorRegistry();
+                registry.Register(translator);
+                var server = new JsonRpcServer();
+                serverCts = new CancellationTokenSource();
+                serverTask = server.RunAsync(transport, serverCts.Token);
+                host = new PipelineHost(ocr, registry, server, errors,
+                    sourceFactory: null, annotator: null, annotatorFps: 10,
+                    preparedHookFactory: manager.PrepareSourceAsync);
+                JsonNode authorized = (await manager.AuthorizeAsync(new JsonObject
+                {
+                    ["processId"] = _unsupported.ProcessId,
+                    ["hwnd"] = _unsupported.HwndHex
+                }, CancellationToken.None).ConfigureAwait(false))!;
+                JsonObject start = new()
+                {
+                    ["source"] = new JsonObject
+                    {
+                        ["kind"] = "hook",
+                        ["processId"] = _unsupported.ProcessId,
+                        ["hwnd"] = _unsupported.HwndHex,
+                        ["permit"] = authorized["permit"]!.GetValue<string>()
+                    },
+                    ["translate"] = new JsonObject
+                    {
+                        ["provider"] = "fake-local-only",
+                        ["src"] = "en",
+                        ["dst"] = "vi"
+                    },
+                    ["ocrFps"] = 10,
+                    ["captureFps"] = 10
+                };
+                await host.StartAsync(start, CancellationToken.None).ConfigureAwait(false);
+                await WaitUntilAsync(() => transport.StateReason == "capture-error:unsupported-format",
+                    TimeSpan.FromSeconds(10), () => errors.ToString()).ConfigureAwait(false);
+                reason = transport.StateReason;
+            }
+            finally
+            {
+                if (host is not null)
+                {
+                    try { await host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false); }
+                    catch (Exception ex) { _cleanupErrors.Add("Unsupported PipelineHost: " + ex.Message); }
+                }
+                transport.Close();
+                serverCts?.Cancel();
+                if (serverTask is not null)
+                {
+                    try { await serverTask.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
+                    catch (Exception ex) { _cleanupErrors.Add("Unsupported JsonRpcServer: " + ex.Message); }
+                }
+                if (manager is not null)
+                {
+                    try { manager.Dispose(); }
+                    catch (Exception ex) { _cleanupErrors.Add("Unsupported HookSessionManager: " + ex.Message); }
+                }
+                if (_unsupported is not null) await _unsupported.CloseAsync().ConfigureAwait(false);
+                var indented = new JsonSerializerOptions { WriteIndented = true };
+                File.WriteAllText(Path.Combine(_directory, "unsupported-notifications.json"),
+                    transport.Evidence.ToJsonString(indented));
+                File.WriteAllText(Path.Combine(_directory, "unsupported-frames.json"),
+                    ocr.Evidence.ToJsonString(indented));
+                File.WriteAllText(Path.Combine(_directory, "unsupported-core-stderr.log"), errors.ToString());
+            }
+
+            bool nativeOk = _unsupported.NativeFormatSelfCheckPassed("windowed", "R10G10B10A2_UNORM");
+            Require("capture.unsupported_format_typed_reason",
+                reason == "capture-error:unsupported-format" && nativeOk
+                && _unsupported.Format == "R10G10B10A2_UNORM" && _cleanupErrors.Count == 0,
+                new { reason, stimulus = "separate startup --format r10g10b10a2 fixture; production swapchain descriptor detection",
+                    actualUnsupportedBackBuffer = true, controlStatusWrittenByHarness = false,
+                    format = _unsupported.Format, nativeReport = _unsupported.NativeReportSummary,
+                    ocrFramesDelivered = ocr.RealFrameCount });
+        }
+
+        private async Task StopPipelineAsync()
         {
             if (_host is not null)
             {
                 try { await _host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false); }
                 catch (Exception ex) { _cleanupErrors.Add("PipelineHost: " + ex.Message); }
+                finally { _host = null; }
             }
             if (_transport is not null) _transport.Close();
-            if (_serverCts is not null) _serverCts.Cancel();
+            if (_serverCts is not null)
+            {
+                _serverCts.Cancel();
+                _serverCts = null;
+            }
             if (_serverTask is not null)
             {
                 try { await _serverTask.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
                 catch (Exception ex) { _cleanupErrors.Add("JsonRpcServer: " + ex.Message); }
+                finally { _serverTask = null; }
             }
             if (_manager is not null)
             {
                 try { _manager.Dispose(); }
                 catch (Exception ex) { _cleanupErrors.Add("HookSessionManager: " + ex.Message); }
+                finally { _manager = null; }
             }
+        }
+
+        private async Task CleanupAsync()
+        {
+            await StopPipelineAsync().ConfigureAwait(false);
             if (_selected is not null) await _selected.CloseAsync().ConfigureAwait(false);
             if (_decoy is not null) await _decoy.CloseAsync().ConfigureAwait(false);
+            if (_unsupported is not null) await _unsupported.CloseAsync().ConfigureAwait(false);
 
             bool nativeOk = _selected?.NativeSelfCheckPassed(_mode) == true
                 && _decoy?.NativeSelfCheckPassed(_mode == "exclusive" ? "windowed" : _mode) == true;
@@ -311,8 +428,9 @@ namespace ReTranHookAcceptance
                 displayRestored = _displayBefore.Matches(after);
             }
             bool fixturesStopped = (_selected is null || _selected.Process.HasExited)
-                && (_decoy is null || _decoy.Process.HasExited);
-            foreach (Fixture? fixture in new[] { _selected, _decoy })
+                && (_decoy is null || _decoy.Process.HasExited)
+                && (_unsupported is null || _unsupported.Process.HasExited);
+            foreach (Fixture? fixture in new[] { _selected, _decoy, _unsupported })
             {
                 if (fixture?.CleanupError is string error) _cleanupErrors.Add(fixture.Role + ": " + error);
             }
@@ -336,7 +454,7 @@ namespace ReTranHookAcceptance
             _summary["core_process_started"] = false;
             _summary["ocr_provider"] = "in-memory fake reading the real OCR shared-memory frame";
             _summary["translator_provider"] = "in-memory fake-local-only";
-            _summary["unsupported_format_stimulus"] = "typed native terminal status in the live selected fixture control mapping; no non-BGRA fixture option exists";
+            _summary["unsupported_format_stimulus"] = "real R10G10B10A2_UNORM back buffer from a separate startup-only windowed fixture; no control-status write";
             _summary["assertions"] = _assertions.DeepClone();
             _summary["processes"] = _processes.DeepClone();
             _summary["unrun"] = new JsonArray(_assertions
@@ -417,18 +535,46 @@ namespace ReTranHookAcceptance
         private Task<string>? _stdoutTail;
         private Task<string>? _stderr;
         private bool _started;
+        private bool _closeCompleted;
 
-        public Fixture(string executable, string role, string mode, string directory)
+        public Fixture(
+            string executable, string role, string mode, string format, int width, int height, string directory)
         {
             _executable = executable;
             Role = role;
             Mode = mode;
+            RequestedFormat = format;
+            Format = format;
+            RequestedWidth = width;
+            RequestedHeight = height;
+            Width = width;
+            Height = height;
             _reportPath = Path.Combine(directory, role + "-fixture-report.json");
-            Evidence = new JsonObject { ["role"] = role, ["requested_mode"] = mode, ["pid"] = null };
+            Evidence = new JsonObject
+            {
+                ["role"] = role,
+                ["requested_mode"] = mode,
+                ["requested_format"] = format,
+                ["requested_width"] = width,
+                ["requested_height"] = height,
+                ["pid"] = null
+            };
         }
 
         public string Role { get; }
         public string Mode { get; }
+        public string RequestedFormat { get; }
+        public string Format { get; private set; }
+        public int RequestedWidth { get; }
+        public int RequestedHeight { get; }
+        public int Width { get; private set; }
+        public int Height { get; private set; }
+        public int RefreshNumerator { get; private set; }
+        public int RefreshDenominator { get; private set; }
+        public bool WindowedAtCreation { get; private set; }
+        public bool AllowModeSwitch { get; private set; }
+        public bool Fullscreen { get; private set; }
+        public string GetFullscreenStateHresult { get; private set; } = "";
         public Process Process { get; private set; } = null!;
         public int ProcessId { get; private set; }
         public nint Hwnd { get; private set; }
@@ -450,8 +596,8 @@ namespace ReTranHookAcceptance
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
-            foreach (string argument in new[] { "--mode", Mode, "--present", "present", "--frames", "0",
-                "--width", "64", "--height", "48", "--report", _reportPath })
+            foreach (string argument in new[] { "--mode", Mode, "--present", "present", "--format", RequestedFormat, "--frames", "0",
+                "--width", RequestedWidth.ToString(), "--height", RequestedHeight.ToString(), "--report", _reportPath })
                 start.ArgumentList.Add(argument);
             Process = new Process { StartInfo = start };
             if (!Process.Start()) throw new InvalidOperationException("Could not start repository fixture.");
@@ -470,16 +616,26 @@ namespace ReTranHookAcceptance
             HwndHex = Ready["hwnd"]!.GetValue<string>();
             Hwnd = checked((nint)Convert.ToInt64(HwndHex, 16));
             PresentApi = Ready["present_api"]!.GetValue<string>();
+            Format = Ready["format"]!.GetValue<string>();
+            Width = Ready["width"]!.GetValue<int>();
+            Height = Ready["height"]!.GetValue<int>();
+            RefreshNumerator = Ready["refresh_numerator"]!.GetValue<int>();
+            RefreshDenominator = Ready["refresh_denominator"]!.GetValue<int>();
+            WindowedAtCreation = Ready["windowed_at_creation"]!.GetValue<bool>();
+            AllowModeSwitch = Ready["allow_mode_switch"]!.GetValue<bool>();
+            Fullscreen = Ready["fullscreen"]!.GetValue<bool>();
+            GetFullscreenStateHresult = Ready["get_fullscreen_state_hresult"]!.GetValue<string>();
             SwapchainPreexisting = Ready["swapchain_preexisting"]!.GetValue<bool>();
             Evidence["ready"] = Ready.DeepClone();
-            Evidence["arguments"] = new JsonArray("--mode", Mode, "--present", "present", "--frames", "0",
-                "--width", "64", "--height", "48", "--report", _reportPath);
+            Evidence["arguments"] = new JsonArray("--mode", Mode, "--present", "present", "--format", RequestedFormat, "--frames", "0",
+                "--width", RequestedWidth.ToString(), "--height", RequestedHeight.ToString(), "--report", _reportPath);
             _stdoutTail = Process.StandardOutput.ReadToEndAsync();
             _stderr = Process.StandardError.ReadToEndAsync();
         }
 
         public async Task CloseAsync()
         {
+            if (_closeCompleted) return;
             if (!_started)
             {
                 Evidence["has_exited"] = true;
@@ -510,13 +666,30 @@ namespace ReTranHookAcceptance
                 if (File.Exists(_reportPath))
                 {
                     JsonObject report = JsonNode.Parse(File.ReadAllText(_reportPath))!.AsObject();
+                    JsonObject? displayMode = report["requested_display_mode"]?.AsObject();
                     NativeReportSummary = new JsonObject
                     {
                         ["status"] = report["status"]?.GetValue<string>(),
                         ["mode"] = report["mode"]?.GetValue<string>(),
+                        ["format"] = report["pixel_contract"]?["format"]?.GetValue<string>()
+                            ?? report["format"]?.GetValue<string>(),
+                        ["width"] = displayMode?["width"]?.GetValue<int>(),
+                        ["height"] = displayMode?["height"]?.GetValue<int>(),
+                        ["refresh_numerator"] = displayMode?["refresh_numerator"]?.GetValue<int>(),
+                        ["refresh_denominator"] = displayMode?["refresh_denominator"]?.GetValue<int>(),
+                        ["windowed_at_creation"] = displayMode?["windowed_at_creation"]?.GetValue<bool>(),
+                        ["allow_mode_switch"] = displayMode?["allow_mode_switch"]?.GetValue<bool>(),
+                        ["fullscreen"] = report["fullscreen"]?.GetValue<bool>(),
+                        ["get_fullscreen_state_hresult"] = report["get_fullscreen_state_hresult"]?.GetValue<string>(),
+                        ["initial_width"] = report["initial_size"]?[0]?.GetValue<int>(),
+                        ["initial_height"] = report["initial_size"]?[1]?.GetValue<int>(),
+                        ["final_width"] = report["final_size"]?[0]?.GetValue<int>(),
+                        ["final_height"] = report["final_size"]?[1]?.GetValue<int>(),
                         ["frames_checked"] = report["frames_checked"]?.GetValue<ulong>(),
-                        ["exact_bgra_match"] = report["self_check"]?["exact_bgra_match"]?.GetValue<bool>()
+                        ["exact_bgra_match"] = report["self_check"]?["exact_bgra_match"]?.GetValue<bool>(),
+                        ["exact_format_match"] = report["self_check"]?["exact_format_match"]?.GetValue<bool>()
                     };
+                    Evidence["native_report_summary"] = NativeReportSummary.DeepClone();
                 }
             }
             catch (Exception ex)
@@ -535,15 +708,33 @@ namespace ReTranHookAcceptance
             finally
             {
                 Evidence["has_exited"] = Process.HasExited;
+                _closeCompleted = true;
             }
         }
 
         public bool NativeSelfCheckPassed(string expectedMode)
+            => NativeFormatSelfCheckPassed(expectedMode, "BGRA8")
+            && NativeReportSummary?["exact_bgra_match"]?.GetValue<bool>() == true;
+
+        public bool NativeFormatSelfCheckPassed(string expectedMode, string expectedFormat)
             => Process.HasExited && Process.ExitCode == 0
             && NativeReportSummary?["status"]?.GetValue<string>() == "ok"
             && NativeReportSummary["mode"]?.GetValue<string>() == expectedMode
+            && NativeReportSummary["format"]?.GetValue<string>() == expectedFormat
+            && NativeReportSummary["width"]?.GetValue<int>() == Width
+            && NativeReportSummary["height"]?.GetValue<int>() == Height
+            && NativeReportSummary["refresh_numerator"]?.GetValue<int>() == RefreshNumerator
+            && NativeReportSummary["refresh_denominator"]?.GetValue<int>() == RefreshDenominator
+            && NativeReportSummary["windowed_at_creation"]?.GetValue<bool>() == WindowedAtCreation
+            && NativeReportSummary["allow_mode_switch"]?.GetValue<bool>() == AllowModeSwitch
+            && NativeReportSummary["fullscreen"]?.GetValue<bool>() == Fullscreen
+            && NativeReportSummary["get_fullscreen_state_hresult"]?.GetValue<string>() == GetFullscreenStateHresult
+            && NativeReportSummary["initial_width"]?.GetValue<int>() == Width
+            && NativeReportSummary["initial_height"]?.GetValue<int>() == Height
+            && NativeReportSummary["final_width"]?.GetValue<int>() == Width
+            && NativeReportSummary["final_height"]?.GetValue<int>() == Height
             && NativeReportSummary["frames_checked"]?.GetValue<ulong>() > 0
-            && NativeReportSummary["exact_bgra_match"]?.GetValue<bool>() == true;
+            && NativeReportSummary["exact_format_match"]?.GetValue<bool>() == true;
     }
 
     internal sealed class FakeOcr : ISidecarRpc
@@ -760,6 +951,8 @@ namespace ReTranHookAcceptance
     internal sealed class DisplaySnapshot
     {
         private DEVMODE _mode;
+        public int Width => checked((int)_mode.dmPelsWidth);
+        public int Height => checked((int)_mode.dmPelsHeight);
         public JsonObject Evidence => new()
         {
             ["width"] = _mode.dmPelsWidth,
