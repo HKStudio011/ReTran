@@ -640,6 +640,7 @@ unsafe extern "system" fn present_detour(
                 unsafe { call_original_present(this, sync_interval, flags) }
             })
         },
+        E_FAIL,
     )
 }
 
@@ -667,6 +668,7 @@ unsafe extern "system" fn present1_detour(
                 unsafe { call_original_present1(this, sync_interval, flags, present_parameters) }
             })
         },
+        E_FAIL,
     )
 }
 
@@ -714,6 +716,7 @@ unsafe extern "system" fn resize_buffers_detour(
                 }
             })
         },
+        E_FAIL,
     )
 }
 
@@ -1837,6 +1840,38 @@ mod tests {
             control.snapshot().unwrap().terminal_status,
             crate::control::TerminalStatus::BackendPanic
         );
+    }
+
+    #[test]
+    fn Restart_DoesNotStackHooks() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let control = Arc::new(Control::new_test(0x1234));
+        DETOURS_INSTALLED.store(true, Ordering::Release);
+        ORIGINAL_PRESENT.store(fake_present as *mut c_void, Ordering::Release);
+        ORIGINAL_PRESENT1.store(fake_present1 as *mut c_void, Ordering::Release);
+        ORIGINAL_RESIZE_BUFFERS.store(fake_resize_buffers as *mut c_void, Ordering::Release);
+
+        enable_session(control.clone()).unwrap();
+        disable_session(&control, true);
+        enable_session(control.clone()).unwrap();
+
+        assert_eq!(
+            ORIGINAL_PRESENT.load(Ordering::Acquire),
+            fake_present as *mut c_void
+        );
+        assert_eq!(
+            ORIGINAL_PRESENT1.load(Ordering::Acquire),
+            fake_present1 as *mut c_void
+        );
+        assert_eq!(
+            ORIGINAL_RESIZE_BUFFERS.load(Ordering::Acquire),
+            fake_resize_buffers as *mut c_void
+        );
+        disable_session(&control, true);
+        DETOURS_INSTALLED.store(false, Ordering::Release);
+        ORIGINAL_PRESENT.store(null_mut(), Ordering::Release);
+        ORIGINAL_PRESENT1.store(null_mut(), Ordering::Release);
+        ORIGINAL_RESIZE_BUFFERS.store(null_mut(), Ordering::Release);
     }
 
     #[test]

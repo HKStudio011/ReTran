@@ -18,17 +18,24 @@ use windows::{
 };
 
 use crate::{
-    control::{BackendState, Control, RequestedState, TerminalStatus, qpc},
+    control::{BackendState, Control, RequestedState, TerminalStatus, qpc, qpc_frequency},
     d3d11::{attach_frame_map, disable_after_panic, disable_session, enable_session},
 };
 
 static PROCESS_EXITING: AtomicBool = AtomicBool::new(false);
 const WORKER_WAIT_MS: u32 = 100;
 
-pub(crate) fn ffi_guard<T>(call: impl FnOnce() -> T, fallback: impl FnOnce() -> T) -> T {
+pub(crate) fn ffi_guard<T>(
+    call: impl FnOnce() -> T,
+    fallback: impl FnOnce() -> T,
+    terminal: T,
+) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
         Ok(value) => value,
-        Err(_) => fallback(),
+        Err(_) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(fallback)) {
+            Ok(value) => value,
+            Err(_) => terminal,
+        },
     }
 }
 
@@ -81,6 +88,7 @@ pub unsafe extern "system" fn DllMain(
             }
         },
         || BOOL(0),
+        BOOL(0),
     )
 }
 
@@ -94,6 +102,7 @@ unsafe extern "system" fn session_thread(_parameter: *mut core::ffi::c_void) -> 
             disable_after_panic();
             0
         },
+        0,
     )
 }
 
@@ -112,6 +121,10 @@ fn session_worker() {
         }
     };
 
+    let core_timeout_qpc = match qpc_frequency() {
+        Ok(frequency) if frequency > 0 => frequency.saturating_mul(2),
+        _ => return,
+    };
     let mut active_generation = None;
     while !PROCESS_EXITING.load(Ordering::Acquire) {
         match control.snapshot() {
@@ -127,6 +140,9 @@ fn session_worker() {
                             control.fail(TerminalStatus::ProtocolError, error.hresult());
                         }
                     }
+                } else if control.disable_if_core_stale(qpc().unwrap_or(0), core_timeout_qpc) {
+                    disable_session(&control, true);
+                    active_generation = None;
                 } else if snapshot.frame_map_ready
                     && matches!(
                         snapshot.backend_state,
@@ -177,9 +193,21 @@ mod tests {
                 disabled.store(true, Ordering::Release);
                 0x1234
             },
+            0,
         );
 
         assert_eq!(result, 0x1234);
         assert!(disabled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ffi_fallback_panic_uses_terminal_value_without_unwinding() {
+        let result = ffi_guard(
+            || -> i32 { panic!("injected unit-test call panic") },
+            || -> i32 { panic!("injected unit-test fallback panic") },
+            0x5678,
+        );
+
+        assert_eq!(result, 0x5678);
     }
 }

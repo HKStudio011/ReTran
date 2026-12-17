@@ -50,6 +50,7 @@ internal sealed class HookSharedMemory : IDisposable
     private bool _quiescenceRequired;
     private Task? _cleanupOwner;
     private bool _disposed;
+    private bool _targetExited;
 
     internal HookSharedMemory(HookTarget target, int captureFps = 10, Action? beforeMutexWait = null)
     {
@@ -82,6 +83,7 @@ internal sealed class HookSharedMemory : IDisposable
     }
 
     internal ulong Generation { get; private set; }
+    internal bool RequiresInjection { get; private set; } = true;
 
     internal HookControlSnapshot ReadControl()
     {
@@ -173,6 +175,12 @@ internal sealed class HookSharedMemory : IDisposable
         }
     }
 
+    internal void DisposeAfterProcessExit()
+    {
+        lock (_gate) _targetExited = true;
+        Dispose();
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -207,6 +215,7 @@ internal sealed class HookSharedMemory : IDisposable
             // A zero heartbeat can mean a worker is still initializing. Never replace a live
             // generation until that worker acknowledges Disabled with Dormant/Error/terminal.
             if (previous.Value.BackendState is not (4 or 5)) DisablePreviousBackend();
+            RequiresInjection = false;
         }
 
         ulong generation = previous is null ? 1 : checked(previous.Value.Generation + 1);
@@ -270,6 +279,7 @@ internal sealed class HookSharedMemory : IDisposable
 
     private bool IsNativeQuiescent()
     {
+        if (_targetExited) return true;
         try
         {
             HookControlSnapshot current = ParseControl(ReadControlBytes(), _pid);

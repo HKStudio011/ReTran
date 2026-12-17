@@ -10,7 +10,7 @@ use windows::{
         Foundation::{CloseHandle, HANDLE},
         System::{
             Memory::{FILE_MAP_ALL_ACCESS, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile},
-            Performance::QueryPerformanceCounter,
+            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
             Threading::{EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_ACCESS_RIGHTS, SetEvent},
         },
     },
@@ -558,6 +558,20 @@ impl Control {
             .store(timestamp_qpc, Ordering::Release);
     }
 
+    pub(crate) fn disable_if_core_stale(&self, now_qpc: i64, timeout_qpc: i64) -> bool {
+        let header = self.header();
+        let heartbeat = header.core_heartbeat_qpc.load(Ordering::Acquire);
+        let expired = heartbeat <= 0 || now_qpc.saturating_sub(heartbeat) > timeout_qpc;
+        if !expired || header.core_heartbeat_qpc.load(Ordering::Acquire) != heartbeat {
+            return false;
+        }
+        header
+            .requested_state
+            .store(RequestedState::Disabled as u32, Ordering::Release);
+        self.signal();
+        true
+    }
+
     fn header(&self) -> &ControlHeader {
         // SAFETY: every constructor keeps a live 256-byte mapping in view.
         unsafe { &*self.view }
@@ -610,6 +624,14 @@ pub(crate) fn qpc() -> Result<i64, HRESULT> {
     let mut value = 0;
     // SAFETY: value is writable for the duration of the call.
     unsafe { QueryPerformanceCounter(&mut value) }
+        .map(|_| value)
+        .map_err(|error| error.code())
+}
+
+pub(crate) fn qpc_frequency() -> Result<i64, HRESULT> {
+    let mut value = 0;
+    // SAFETY: value is writable for the duration of the call.
+    unsafe { QueryPerformanceFrequency(&mut value) }
         .map(|_| value)
         .map_err(|error| error.code())
 }
@@ -1089,7 +1111,23 @@ mod tests {
     }
 
     #[test]
-    fn stop_before_ready_frees_claim_without_publication() {
+    #[allow(non_snake_case)]
+    fn CoreHeartbeatTimeout_DisablesWriter() {
+        let (control, mut frame_map) = test_publisher();
+        control
+            .header()
+            .core_heartbeat_qpc
+            .store(100, Ordering::Release);
+
+        assert!(!control.disable_if_core_stale(600, 500));
+        assert!(control.disable_if_core_stale(601, 500));
+        assert_eq!(control.requested_state().unwrap(), RequestedState::Disabled);
+        assert_eq!(frame_map.publish(2, 2, 10, &[37; 16]).unwrap(), None);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn StopDuringReadback_DoesNotPublish() {
         let (control, mut frame_map) = test_publisher();
         let mut before_ready = || control.set_requested_for_test(RequestedState::Stop);
 

@@ -17,7 +17,7 @@ public sealed class HookCaptureSourceTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
-    public void Control_AndFrameMaps_UseCheckedGenerationsAndIgnoreStaleMap()
+    public void ResizeBeyondCapacity_UsesNewGeneration()
     {
         int pid = NextPid();
         var target = new HookTarget(pid, Hwnd);
@@ -572,6 +572,64 @@ public sealed class HookCaptureSourceTests
         prepared.Dispose();
     }
 
+    [Fact]
+    public async Task Restart_DoesNotStackHooks()
+    {
+        int pid = NextPid();
+        var first = new HookSharedMemory(new HookTarget(pid, Hwnd));
+        using var control = NativeControl.Open(pid);
+        control.SetBackendState(4);
+        first.Dispose();
+
+        var h = await Harness.CreateAsync(pid);
+        try
+        {
+            h.Source.Start();
+
+            Assert.Equal(0, h.Fake.CallCount);
+            Assert.Equal(2UL, h.OpenNative().U64(32));
+        }
+        finally
+        {
+            h.Native?.SetBackendState(4);
+            h.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task GameExit_CleansSource()
+    {
+        var h = await Harness.CreateAsync(NextPid(), heartbeatTimeout: TimeSpan.FromSeconds(10));
+        string? reason = null;
+        h.Source.Failed += (_, e) => reason = e.Reason;
+        h.Fake.Callback = () =>
+        {
+            h.OpenNative().SetBackendState(2);
+            h.Native!.SetHookHeartbeat(Stopwatch.GetTimestamp());
+        };
+        try
+        {
+            h.Source.Start();
+            ((FakeLease)h.Binding.ProcessLease!).HasExited = true;
+
+            h.WaitUntil(() => !h.Source.IsRunning);
+            using var probe = new Mutex(false, $@"Local\ReTran.Hook.SessionMutex.V1.{h.Pid}");
+            h.WaitUntil(() =>
+            {
+                bool acquired = probe.WaitOne(0);
+                if (acquired) probe.ReleaseMutex();
+                return acquired;
+            });
+            Assert.Equal("hook-timeout", reason);
+            Assert.Equal(1, h.Fake.CallCount);
+        }
+        finally
+        {
+            h.Native?.SetBackendState(4);
+            h.Dispose();
+        }
+    }
+
     private static int NextPid() => Interlocked.Increment(ref _nextPid);
 
     private static string CreatePackagedDll()
@@ -684,7 +742,12 @@ public sealed class HookCaptureSourceTests
 
     private sealed class FakeLease : IHookProcessLease
     {
-        public bool HasExited => false;
+        private int _hasExited;
+        public bool HasExited
+        {
+            get => Volatile.Read(ref _hasExited) != 0;
+            set => Volatile.Write(ref _hasExited, value ? 1 : 0);
+        }
         public void Dispose() { }
     }
 

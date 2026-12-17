@@ -11,8 +11,8 @@ internal sealed record HookCaptureTiming
 }
 
 /// <summary>
-/// Captures owned BGRA frames from an authorized D3D11 hook session.
-/// Chụp các khung BGRA sở hữu riêng từ một phiên hook D3D11 đã được cấp phép.
+/// Captures owned BGRA frames, reuses a dormant hook without reinjection, and cleans up when the authorized process exits.
+/// Chụp các khung BGRA sở hữu riêng, tái sử dụng hook dormant mà không inject lại và dọn tài nguyên khi process đã cấp phép thoát.
 /// </summary>
 public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
 {
@@ -30,6 +30,7 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
     private int _stopRequested;
     private int _disposed;
     private int _failureRaised;
+    private int _targetExited;
 
     internal HookCaptureSource(HookPermitBinding binding, IHookInjector injector)
         : this(binding, injector, static (target, fps) => new HookSharedMemory(target, fps), new HookCaptureTiming())
@@ -88,15 +89,18 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
             _binding.ValidateAsync(CancellationToken.None).GetAwaiter().GetResult();
             if (_binding.IsReleased || _binding.Permit.Revoked || !_binding.Permit.Bound)
                 throw new HookCaptureException("consent-denied", "the bound permit changed during memory initialization.");
-            try
+            if (_memory.RequiresInjection)
             {
-                _injector.Inject(_binding);
-            }
-            catch (Exception ex)
-            {
-                _memory.RequestDisable();
-                if (ex is HookCaptureException) throw;
-                throw new HookCaptureException("injection-failed", "hook injection failed.", ex);
+                try
+                {
+                    _injector.Inject(_binding);
+                }
+                catch (Exception ex)
+                {
+                    _memory.RequestDisable();
+                    if (ex is HookCaptureException) throw;
+                    throw new HookCaptureException("injection-failed", "hook injection failed.", ex);
+                }
             }
 
             lock (_gate)
@@ -190,6 +194,12 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
             while (Volatile.Read(ref _stopRequested) == 0)
             {
                 if (_memory is not { } memory) break;
+                if (_binding.ProcessLease?.HasExited == true)
+                {
+                    Volatile.Write(ref _targetExited, 1);
+                    ReportFailure("hook-timeout", "authorized process exited.");
+                    break;
+                }
                 memory.PulseCoreHeartbeat();
                 HookControlSnapshot snapshot = memory.ReadControl();
                 if (snapshot.TerminalStatus != 0)
@@ -268,7 +278,10 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
         }
         try
         {
-            memory?.Dispose();
+            if (Volatile.Read(ref _targetExited) != 0 || _binding.ProcessLease?.HasExited == true)
+                memory?.DisposeAfterProcessExit();
+            else
+                memory?.Dispose();
         }
         catch (HookCaptureException ex) when (ex.Reason == "hook-timeout")
         {

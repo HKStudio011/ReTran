@@ -140,6 +140,22 @@ public sealed class D3D11FixtureTests
         Assert.True(report.RootElement.GetProperty("self_check").GetProperty("exact_bgra_match").GetBoolean());
     }
 
+    [Fact]
+    public void DisposeTwice_IsSafe()
+    {
+        const int pid = 1_800_000_001;
+        var memory = new HookSharedMemory(new HookTarget(pid, 0x10A3C));
+        using var mapping = MemoryMappedFile.OpenExisting(
+            $@"Local\ReTran.Hook.Control.V1.{pid}", MemoryMappedFileRights.ReadWrite);
+        using var view = mapping.CreateViewAccessor(0, 256, MemoryMappedFileAccess.ReadWrite);
+        view.Write(64, 4u);
+
+        memory.Dispose();
+        memory.Dispose();
+
+        Assert.Equal(2u, view.ReadUInt32(20));
+    }
+
     private static string ControlDiagnostics(int pid)
     {
         try
