@@ -1,0 +1,106 @@
+@using ReTran_App.Services
+@inject I18nService L
+@inject JsInteropService Js
+@implements IAsyncDisposable
+
+<div class="rt-whats-new-backdrop" @onclick="CancelAsync">
+    <section class="rt-whats-new" role="dialog" aria-modal="true"
+             aria-labelledby="hook-consent-title"
+             aria-describedby="hook-consent-warning hook-consent-scope"
+             tabindex="-1" @ref="_dialogRef" @onkeydown="OnDialogKeyDown"
+             @onclick:stopPropagation="true">
+        <h2 id="hook-consent-title">@(L["hook.consent.title"])</h2>
+        <h3 class="rt-whats-new-subtitle">@Identity.DisplayName</h3>
+        <div class="rt-srow" style="margin-top: 16px;">
+            <span>@(L["hook.consent.path"])</span>
+            <code class="rt-mono" data-hook-consent-path
+                  style="display: block; overflow-wrap:anywhere; word-break: break-word; user-select:text; white-space: normal;">@Identity.ExecutablePath</code>
+        </div>
+        <p id="hook-consent-warning" class="rt-alert" style="white-space: normal;">@(L["hook.consent.warning"])</p>
+        <p id="hook-consent-scope" class="rt-hint" style="margin-top: 10px; line-height: 1.5;">@(L["hook.consent.scope"])</p>
+        <div class="rt-srow" style="margin-top: 12px;">
+            <span>SHA-256</span>
+            <code class="rt-mono rt-hint"
+                  style="display: block; overflow-wrap: anywhere; user-select: text;">@Identity.Sha256</code>
+        </div>
+        <div class="rt-whats-new-actions">
+            <button type="button" class="rt-btn" data-hook-consent-action="cancel"
+                    autofocus="autofocus" @ref="_cancelRef" disabled="@(Busy || _actionPending)"
+                    @onclick="CancelAsync">
+                @(L["hook.consent.cancel"])
+            </button>
+            <button type="button" class="rt-btn rt-btn-primary" data-hook-consent-action="allow"
+                    disabled="@(Busy || _actionPending)" @onclick="AllowAsync">
+                @(L["hook.consent.allow"])
+            </button>
+        </div>
+    </section>
+</div>
+
+@code {
+    private readonly string _focusOwnerId = $"hook-consent-{Guid.NewGuid():N}";
+    private ElementReference _dialogRef;
+    private ElementReference _cancelRef;
+    private bool _actionPending;
+    private bool _disposed;
+
+    /// <summary>Gets or sets the inspected identity requiring an explicit decision. Lấy hoặc đặt danh tính đã inspect cần quyết định tường minh.</summary>
+    [Parameter, EditorRequired] public HookIdentityInfo Identity { get; set; } = null!;
+
+    /// <summary>Gets or sets whether an allow/start operation is in progress. Lấy hoặc đặt trạng thái thao tác allow/start đang chạy.</summary>
+    [Parameter] public bool Busy { get; set; }
+
+    /// <summary>Gets or sets the affirmative callback; no other action invokes it. Lấy hoặc đặt callback khẳng định; không hành động nào khác gọi callback này.</summary>
+    [Parameter] public EventCallback Allowed { get; set; }
+
+    /// <summary>Gets or sets the side-effect-free cancellation callback. Lấy hoặc đặt callback hủy không tạo side effect.</summary>
+    [Parameter] public EventCallback Cancelled { get; set; }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || _disposed) return;
+        try
+        {
+            await Js.TrapFocusAsync(_dialogRef, _focusOwnerId);
+            if (_disposed)
+            {
+                await Js.ReleaseFocusAsync(_focusOwnerId);
+                return;
+            }
+            await _cancelRef.FocusAsync();
+        }
+        catch (Exception)
+        {
+            // JS focus is best-effort while the WebView bridge is starting; autofocus remains the fallback.
+        }
+        await base.OnAfterRenderAsync(firstRender);
+    }
+
+    private async Task AllowAsync()
+    {
+        if (Busy || _actionPending || _disposed) return;
+        _actionPending = true;
+        try { await Allowed.InvokeAsync(); }
+        finally { _actionPending = false; }
+    }
+
+    private async Task CancelAsync()
+    {
+        if (Busy || _actionPending || _disposed) return;
+        await Cancelled.InvokeAsync();
+    }
+
+    private async Task OnDialogKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape") await CancelAsync();
+    }
+
+    /// <summary>Releases the dialog focus trap without granting consent. Giải phóng focus trap của dialog mà không grant consent.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { await Js.ReleaseFocusAsync(_focusOwnerId); }
+        catch (Exception) { /* The JS module may already be unavailable during teardown. */ }
+    }
+}

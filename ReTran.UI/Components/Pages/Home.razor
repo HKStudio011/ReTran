@@ -9,6 +9,7 @@
 @inject I18nService L
 @inject IAppSettingsStore SettingsStore
 @inject IPipelineUi Pipeline
+@inject IHookConsentService HookConsent
 @inject IRunStats Stats
 @inject ReTran_App.Services.FloatingMenu.IFloatingMenuControl MenuSvc
 @inject ReTran_App.Services.Setup.ISetupUi Setup
@@ -85,6 +86,7 @@
                         <div class="rt-seg" role="group" aria-label="@(L["deck.source.label"])">
                             <button type="button" aria-pressed="@Pressed(_sourceKind == "screen")" @onclick='() => SetSourceKind("screen")'>@(L["deck.source.screen"])</button>
                             <button type="button" aria-pressed="@Pressed(_sourceKind == "window")" @onclick='() => SetSourceKind("window")'>@(L["deck.source.window"])</button>
+                            <button type="button" data-source-kind="game" aria-pressed="@Pressed(_sourceKind == "game")" @onclick='() => SetSourceKind("game")'>@(L["deck.source.game"])</button>
                         </div>
 
                         @if (_sourceKind == "screen")
@@ -174,7 +176,7 @@
                             <div class="rt-step-row"><span class="rt-name">@(L["deck.chain.capture"])</span><span class="rt-step-lamp"></span></div>
                             <div class="rt-read">
                                 <span>@SourceDisplay</span><span class="rt-dot">·</span><span>@FpsText</span>
-                                <span class="rt-dot">·</span><span>@(_sourceKind == "window" ? L["deck.capture.printwindow"] : L["deck.capture.dxgi"])</span>
+                                <span class="rt-dot">·</span><span>@(_sourceKind == "game" ? L["deck.capture.hook"] : _sourceKind == "window" ? L["deck.capture.printwindow"] : L["deck.capture.dxgi"])</span>
                             </div>
                         </div>
                     </li>
@@ -246,6 +248,14 @@
     </div>
 </div>
 
+@if (_pendingHookConsent is { } pendingHookConsent)
+{
+    <HookConsentDialog Identity="pendingHookConsent.Identity"
+                       Busy="_busy"
+                       Allowed="AllowHookConsentAsync"
+                       Cancelled="CancelHookConsent" />
+}
+
 @code {
     private static readonly string[] DefaultDstOptions = ["vi", "en", "ja", "ko", "zh", "ru", "fr", "de", "es"];
     private static readonly CultureInfo ViCulture = CultureInfo.GetCultureInfo("vi");
@@ -253,7 +263,7 @@
 
     private IReadOnlyList<MonitorInfo> _monitors = Array.Empty<MonitorInfo>();
     private IReadOnlyList<WindowInfo> _windows = Array.Empty<WindowInfo>();
-    private string _sourceKind = "screen";      // "screen" | "window"
+    private string _sourceKind = "screen";      // "screen" | "window" | "game"
     private string _monitorId = "0";
     private string _windowHwnd = string.Empty;
     private string _quickDst = "vi";
@@ -266,6 +276,7 @@
     private bool _overlayOn;
     private bool _overlayFeedFailed;          // feed OBS không bind được cổng nào — card báo lỗi, không hiện URL chết
     private bool _busy;
+    private HookConsentInfo? _pendingHookConsent;
 
     private string? _previewSrc;
     private long _lastPreviewRender;
@@ -282,7 +293,7 @@
     {
         get
         {
-            if (_sourceKind == "window")
+            if (_sourceKind is "window" or "game")
             {
                 WindowInfo? match = _windows.FirstOrDefault(w => string.Equals(w.Hwnd, _windowHwnd, StringComparison.OrdinalIgnoreCase));
                 return match is null || match.Title.Length == 0 ? L["home.opt.pickWindow"] : match.Title;
@@ -478,19 +489,23 @@
     private void SetSourceKind(string kind)
     {
         _sourceKind = kind;
-        if (kind == "window" && string.IsNullOrEmpty(_windowHwnd) && _windows.Count > 0)
+        if ((kind is "window" or "game") && string.IsNullOrEmpty(_windowHwnd) && _windows.Count > 0)
         {
             _windowHwnd = _windows[0].Hwnd;
         }
         StateHasChanged();
     }
 
-    private SourceSelection BuildSelection() => _sourceKind == "window"
-        ? new SourceSelection(UseWindow: true, Monitor: 0, HwndHex: _windowHwnd)
-        : new SourceSelection(
+    private SourceSelection BuildSelection() => _sourceKind == "screen"
+        ? new SourceSelection(
             UseWindow: false,
             Monitor: int.TryParse(_monitorId, out int monitor) ? monitor : 0,
-            HwndHex: null);
+            HwndHex: null)
+        : new SourceSelection(
+            UseWindow: true, Monitor: 0, HwndHex: _windowHwnd, UseHook: _sourceKind == "game");
+
+    private static SourceSelection HookSelection(HookIdentityInfo identity) =>
+        new(UseWindow: true, Monitor: 0, HwndHex: identity.HwndHex, UseHook: true, ProcessId: identity.ProcessId);
 
     private async Task TogglePipelineAsync()
     {
@@ -506,19 +521,62 @@
         // PipelineGate) — trừ khi user đã "bỏ qua thiết lập" cho phiên này (spec 2026-11-13): khi đó
         // wizard ẩn và gate mở cho phiên hiện tại.
         if (!ReTran_App.Services.Setup.PipelineGate.CanStartPipeline(Setup.IsComplete, Setup.IsRunning, Setup.SkippedForSession)) return;
+        if (_pendingHookConsent is not null) return;
 
-        if (_sourceKind == "window" && string.IsNullOrEmpty(_windowHwnd))
+        if ((_sourceKind is "window" or "game") && string.IsNullOrEmpty(_windowHwnd))
         {
             _pipelineError = L["deck.error.pickWindow"];
             return;
         }
 
+        await RunStartAsync(async () =>
+        {
+            SourceSelection selection = BuildSelection();
+            if (_sourceKind == "game")
+            {
+                HookConsentInfo consent = await HookConsent.InspectAsync(selection, CancellationToken.None);
+                if (!consent.IsAllowed)
+                {
+                    _pendingHookConsent = consent;
+                    return;
+                }
+                selection = HookSelection(consent.Identity);
+            }
+            await StartSelectionAsync(selection);
+        });
+    }
+
+    private async Task AllowHookConsentAsync()
+    {
+        if (_pendingHookConsent is not { } consent) return;
+        await RunStartAsync(async () =>
+        {
+            // Chỉ callback khẳng định của dialog mới được ghi consent; inspected identity là nguồn start duy nhất.
+            await HookConsent.GrantAsync(consent.Identity, CancellationToken.None);
+            _pendingHookConsent = null;
+            await StartSelectionAsync(HookSelection(consent.Identity));
+        });
+    }
+
+    private void CancelHookConsent()
+    {
+        if (!_busy) _pendingHookConsent = null;
+    }
+
+    private async Task StartSelectionAsync(SourceSelection selection)
+    {
+        await Pipeline.StartAsync(selection, CancellationToken.None);
+        _pipelineState = "running";
+    }
+
+    private async Task RunStartAsync(Func<Task> start)
+    {
+        if (_busy) return;
         _busy = true;
         _pipelineError = null;
         try
         {
-            await Pipeline.StartAsync(BuildSelection(), CancellationToken.None);
-            _pipelineState = "running";
+            await start();
         }
         catch (OperationCanceledException)
         {

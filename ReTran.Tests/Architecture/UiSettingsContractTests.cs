@@ -30,6 +30,10 @@ public class UiSettingsContractTests
 {
     private const string FakeCurrentVersion = "0.4.0.0";
     private const string WhatsNewComponentName = "ReTran_App.Components.Shared.WhatsNewModal";
+    private const string HookGamePath = @"C:\Games\ReTran Fixture\game.exe";
+
+    private static HookAllowlistInfo HookEntry() => new(
+        HookGamePath, new string('a', 64), "game.exe", new DateTime(2026, 6, 15, 12, 0, 0, DateTimeKind.Utc));
 
     private static readonly string[] SettingsPipelineMethods =
     [
@@ -97,7 +101,8 @@ public class UiSettingsContractTests
             new[]
             {
                 typeof(I18nService), typeof(IAppSettingsStore), typeof(IPipelineUi),
-                typeof(ISetupWizardUi), typeof(IUpdateUi), typeof(JsInteropService), typeof(ToastService),
+                typeof(IHookConsentService), typeof(ISetupWizardUi), typeof(IUpdateUi),
+                typeof(JsInteropService), typeof(ToastService),
                 typeof(IWallpaperStore),
             }.Select(type => type.FullName).Order().ToArray(),
             injected.Select(property => property.PropertyType.FullName).Order().ToArray());
@@ -1104,6 +1109,91 @@ public class UiSettingsContractTests
     }
 
     [Fact]
+    public async Task SettingsPanel_HookAllowlist_ListsWithoutCoreSchemaThenRevokes()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.HookConsent.Entries.Add(HookEntry());
+        fx.Pipeline.OcrSchemaError = new InvalidOperationException("schema unavailable");
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.SetPanelSectionAsync(panel, SettingsSection.Ocr);
+        await fx.WaitUntilAsync(() => fx.HookConsent.ListCalls > 0 && fx.Pipeline.OcrSchemaCalls > 0);
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(panel);
+        SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("id"), "settings-capture-hook-allowlist"));
+        string text = string.Join('\n', frames
+            .Where(frame => frame.FrameType == RenderTreeFrameType.Text)
+            .Select(frame => frame.TextContent));
+        Assert.Contains(HookGamePath, text, StringComparison.Ordinal);
+        Assert.Contains("2026", text, StringComparison.Ordinal);
+        SettingsElementFrame revoke = SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-hook-revoke"), HookGamePath));
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() => SettingsModalContract.InvokeHandlerAsync(
+            revoke.Attributes["onclick"], new MouseEventArgs()));
+
+        Assert.Equal(HookGamePath, Assert.Single(fx.HookConsent.RevokedPaths));
+        Assert.Empty(fx.HookConsent.Entries);
+        Assert.Equal(0, fx.HookConsent.GrantCalls);
+        Assert.True(fx.HookConsent.ListCalls >= 2, "Revoke must refresh the durable enabled list.");
+    }
+
+    [Fact]
+    public async Task SettingsPanel_ActiveHookRevoke_SurfacesCleanupErrorWithoutReenablingConsent()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.HookConsent.Entries.Add(HookEntry());
+        fx.HookConsent.Pipeline = fx.Pipeline;
+        fx.HookConsent.StopActiveOnRevoke = true;
+        fx.HookConsent.RevokeError = new InvalidOperationException("core unavailable");
+        await fx.Pipeline.StartAsync(
+            new SourceSelection(true, 0, "0x10", UseHook: true, ProcessId: 42),
+            TestContext.Current.CancellationToken);
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.SetPanelSectionAsync(panel, SettingsSection.Ocr);
+        await fx.WaitUntilAsync(() => fx.HookConsent.ListCalls > 0);
+        SettingsElementFrame revoke = SettingsModalContract.FindElement(
+            SettingsModalContract.RenderFrames(panel),
+            attributes => Equals(attributes.GetValueOrDefault("data-hook-revoke"), HookGamePath));
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() => SettingsModalContract.InvokeHandlerAsync(
+            revoke.Attributes["onclick"], new MouseEventArgs()));
+
+        Assert.False(fx.Pipeline.IsRunning);
+        Assert.Empty(fx.HookConsent.Entries);
+        Assert.Equal(HookGamePath, Assert.Single(fx.HookConsent.RevokedPaths));
+        Assert.Equal(0, fx.HookConsent.GrantCalls);
+        Assert.Contains(fx.Toasts, toast => toast.Severity == ToastSeverity.Error &&
+            toast.Message.Contains("core unavailable", StringComparison.Ordinal));
+        string text = string.Join('\n', SettingsModalContract.RenderFrames(panel)
+            .Where(frame => frame.FrameType == RenderTreeFrameType.Text)
+            .Select(frame => frame.TextContent));
+        Assert.Contains("core unavailable", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SettingsHookConsentLocalization_HasViAndEnListRevokeAndCleanupText()
+    {
+        string[] keys =
+        [
+            "settings.hook.title", "settings.hook.loading", "settings.hook.empty",
+            "settings.hook.loadFailed", "settings.hook.consentedAt", "settings.hook.revoke",
+            "settings.hook.revokeFor", "settings.hook.revoked", "settings.hook.revokeFailed",
+        ];
+        foreach (string key in keys)
+        {
+            Assert.True(I18nStrings.Vi.TryGetValue(key, out string? vi) && !string.IsNullOrWhiteSpace(vi),
+                $"Missing vi key {key}");
+            Assert.True(I18nStrings.En.TryGetValue(key, out string? en) && !string.IsNullOrWhiteSpace(en),
+                $"Missing en key {key}");
+        }
+        Assert.Equal("Revoke", I18nStrings.En["settings.hook.revoke"]);
+        Assert.Equal("Thu hồi", I18nStrings.Vi["settings.hook.revoke"]);
+        Assert.Contains("{0}", I18nStrings.En["settings.hook.consentedAt"], StringComparison.Ordinal);
+        Assert.Contains("{0}", I18nStrings.En["settings.hook.revokeFailed"], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task SettingsPanel_RuntimeSmoke_LlmModelsRuntimeUpdateAndWizardRerun()
     {
         await using var fx = new SettingsTestHarness();
@@ -1939,6 +2029,7 @@ public class UiSettingsContractTests
             services.AddSingleton<IAppSettingsStore>(Settings);
             services.AddSingleton<IWallpaperStore>(Wallpaper);
             services.AddSingleton<IPipelineUi>(Pipeline);
+            services.AddSingleton<IHookConsentService>(HookConsent);
             services.AddSingleton<ISetupWizardUi>(Setup);
             services.AddSingleton<IUpdateUi>(Updates);
             services.AddSingleton<IWhatsNewUi>(WhatsNew);
@@ -1961,6 +2052,7 @@ public class UiSettingsContractTests
         public ToastService Toast { get; }
         public List<ToastItem> Toasts { get; }
         public FakePipeline Pipeline { get; } = new();
+        public FakeHookConsent HookConsent { get; } = new();
         public FakeSetupWizard Setup { get; } = new();
         public FakeUpdateUi Updates { get; } = new();
         public FakeWhatsNewUi WhatsNew { get; } = new();
@@ -2178,6 +2270,41 @@ public class UiSettingsContractTests
             new MemoryStream(_bytes, writable: false);
     }
 
+    private sealed class FakeHookConsent : IHookConsentService
+    {
+        public List<HookAllowlistInfo> Entries { get; } = [];
+        public List<string> RevokedPaths { get; } = [];
+        public int ListCalls { get; private set; }
+        public int GrantCalls { get; private set; }
+        public FakePipeline? Pipeline { get; set; }
+        public bool StopActiveOnRevoke { get; set; }
+        public Exception? RevokeError { get; set; }
+
+        public Task<HookConsentInfo> InspectAsync(SourceSelection source, CancellationToken ct) =>
+            throw new NotSupportedException();
+
+        public Task GrantAsync(HookIdentityInfo identity, CancellationToken ct)
+        {
+            GrantCalls++;
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<HookAllowlistInfo>> ListEnabledAsync(CancellationToken ct)
+        {
+            ListCalls++;
+            return Task.FromResult<IReadOnlyList<HookAllowlistInfo>>(Entries.ToArray());
+        }
+
+        public async Task RevokeAsync(string executablePath, CancellationToken ct)
+        {
+            RevokedPaths.Add(executablePath);
+            Entries.RemoveAll(entry => entry.ExecutablePath == executablePath);
+            if (StopActiveOnRevoke && Pipeline?.IsRunning == true && Pipeline.ActiveSource?.UseHook == true)
+                await Pipeline.StopAsync(ct);
+            if (RevokeError is not null) throw RevokeError;
+        }
+    }
+
     private sealed class FakePipeline : IPipelineUi
     {
         public bool IsRunning { get; private set; }
@@ -2187,6 +2314,7 @@ public class UiSettingsContractTests
         public int OcrCatalogCalls { get; private set; }
         public int LlmCatalogCalls { get; private set; }
         public int OcrSchemaCalls { get; private set; }
+        public Exception? OcrSchemaError { get; set; }
         public int RuntimeCheckCalls { get; private set; }
         public string? ActiveLlmModel { get; private set; }
         public string? LastRuntimeCheckFlavor { get; private set; }
@@ -2274,6 +2402,7 @@ public class UiSettingsContractTests
         public Task<IReadOnlyList<OcrParamSpec>> GetOcrConfigSchemaAsync(CancellationToken ct)
         {
             OcrSchemaCalls++;
+            if (OcrSchemaError is not null) throw OcrSchemaError;
             return Task.FromResult<IReadOnlyList<OcrParamSpec>>(
             [
                 new("text_det_limit_side_len", "det", "int", JsonValue.Create(32), true, [], 1, 4096, 1, null),
