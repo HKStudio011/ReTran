@@ -519,6 +519,45 @@ public sealed class HookCaptureSourceTests
     }
 
     [Fact]
+    public async Task DisposeTimeout_ProcessExit_ReleasesCleanupOwnerWithoutReinjection()
+    {
+        var h = await Harness.CreateAsync(NextPid(), heartbeatTimeout: TimeSpan.FromSeconds(10));
+        h.AutoAcknowledgeStop = false;
+        h.Fake.Callback = () =>
+        {
+            h.OpenNative().SetBackendState(2);
+            h.Native!.SetHookHeartbeat(Stopwatch.GetTimestamp());
+        };
+        try
+        {
+            h.Source.Start();
+            var lease = (FakeLease)h.Binding.ProcessLease!;
+            h.Source.Stop();
+            using var probe = new Mutex(false, $@"Local\ReTran.Hook.SessionMutex.V1.{h.Pid}");
+            bool acquiredBeforeExit = probe.WaitOne(0);
+            if (acquiredBeforeExit) probe.ReleaseMutex();
+            Assert.False(acquiredBeforeExit, "Ordinary timeout released the cleanup owner early.");
+
+            lease.HasExited = true;
+
+            WaitUntil(() =>
+            {
+                bool acquired = probe.WaitOne(0);
+                if (acquired) probe.ReleaseMutex();
+                return acquired;
+            }, "Process exit did not release the retained cleanup owner.");
+            Assert.True(h.Binding.IsReleased);
+            Assert.Equal(1, lease.DisposeCount);
+            Assert.Equal(1, h.Fake.CallCount);
+        }
+        finally
+        {
+            h.Native?.SetBackendState(4);
+            h.Dispose();
+        }
+    }
+
+    [Fact]
     public void Dispose_OwnerDelayedBeforeWait_TransfersEventLifetimeUntilCompletion()
     {
         int pid = NextPid();
@@ -743,12 +782,14 @@ public sealed class HookCaptureSourceTests
     private sealed class FakeLease : IHookProcessLease
     {
         private int _hasExited;
+        private int _disposeCount;
         public bool HasExited
         {
             get => Volatile.Read(ref _hasExited) != 0;
             set => Volatile.Write(ref _hasExited, value ? 1 : 0);
         }
-        public void Dispose() { }
+        public int DisposeCount => Volatile.Read(ref _disposeCount);
+        public void Dispose() => Interlocked.Increment(ref _disposeCount);
     }
 
     private sealed class FakeInjector : IHookInjector

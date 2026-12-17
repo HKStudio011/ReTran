@@ -51,6 +51,8 @@ internal sealed class HookSharedMemory : IDisposable
     private Task? _cleanupOwner;
     private bool _disposed;
     private bool _targetExited;
+    private IHookProcessLease? _processLease;
+    private HookPermitBinding? _binding;
 
     internal HookSharedMemory(HookTarget target, int captureFps = 10, Action? beforeMutexWait = null)
     {
@@ -84,6 +86,17 @@ internal sealed class HookSharedMemory : IDisposable
 
     internal ulong Generation { get; private set; }
     internal bool RequiresInjection { get; private set; } = true;
+
+    internal bool TryOwnBinding(HookPermitBinding binding)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _cleanupOwner is not null) return false;
+            _binding = binding;
+            _processLease = binding.ProcessLease;
+            return true;
+        }
+    }
 
     internal HookControlSnapshot ReadControl()
     {
@@ -279,7 +292,7 @@ internal sealed class HookSharedMemory : IDisposable
 
     private bool IsNativeQuiescent()
     {
-        if (_targetExited) return true;
+        if (_targetExited || (_binding?.IsReleased == false && _processLease?.HasExited == true)) return true;
         try
         {
             HookControlSnapshot current = ParseControl(ReadControlBytes(), _pid);
@@ -432,6 +445,9 @@ internal sealed class HookSharedMemory : IDisposable
         _controlEvent = null;
         _mutexOwner?.Dispose();
         _mutexOwner = null;
+        _processLease = null;
+        _binding?.Dispose();
+        _binding = null;
     }
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);

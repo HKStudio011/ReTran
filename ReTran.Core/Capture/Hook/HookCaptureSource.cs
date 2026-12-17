@@ -31,6 +31,7 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
     private int _disposed;
     private int _failureRaised;
     private int _targetExited;
+    private int _bindingOwnedByMemory;
 
     internal HookCaptureSource(HookPermitBinding binding, IHookInjector injector)
         : this(binding, injector, static (target, fps) => new HookSharedMemory(target, fps), new HookCaptureTiming())
@@ -106,6 +107,8 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed != 0, this);
+                ObjectDisposedException.ThrowIf(!_memory.TryOwnBinding(_binding), this);
+                Volatile.Write(ref _bindingOwnedByMemory, 1);
                 Volatile.Write(ref _stopRequested, 0);
                 _reader = new Thread(ReadLoop)
                 {
@@ -182,7 +185,7 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
         }
         finally
         {
-            _binding.Dispose();
+            if (Volatile.Read(ref _bindingOwnedByMemory) == 0) _binding.Dispose();
         }
     }
 

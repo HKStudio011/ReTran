@@ -140,7 +140,12 @@ fn session_worker() {
                             control.fail(TerminalStatus::ProtocolError, error.hresult());
                         }
                     }
-                } else if control.disable_if_core_stale(qpc().unwrap_or(0), core_timeout_qpc) {
+                } else if control.disable_if_core_stale(
+                    snapshot.session_generation,
+                    snapshot.session_nonce,
+                    qpc().unwrap_or(0),
+                    core_timeout_qpc,
+                ) {
                     disable_session(&control, true);
                     active_generation = None;
                 } else if snapshot.frame_map_ready

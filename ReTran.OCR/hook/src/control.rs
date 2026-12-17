@@ -558,11 +558,46 @@ impl Control {
             .store(timestamp_qpc, Ordering::Release);
     }
 
-    pub(crate) fn disable_if_core_stale(&self, now_qpc: i64, timeout_qpc: i64) -> bool {
+    pub(crate) fn disable_if_core_stale(
+        &self,
+        expected_generation: u64,
+        expected_nonce: [u8; 16],
+        now_qpc: i64,
+        timeout_qpc: i64,
+    ) -> bool {
+        self.disable_if_core_stale_inner(
+            expected_generation,
+            expected_nonce,
+            now_qpc,
+            timeout_qpc,
+            #[cfg(test)]
+            &mut |_| {},
+        )
+    }
+
+    fn disable_if_core_stale_inner(
+        &self,
+        expected_generation: u64,
+        expected_nonce: [u8; 16],
+        now_qpc: i64,
+        timeout_qpc: i64,
+        #[cfg(test)] before_final_check: &mut dyn FnMut(&Control),
+    ) -> bool {
         let header = self.header();
         let heartbeat = header.core_heartbeat_qpc.load(Ordering::Acquire);
         let expired = heartbeat <= 0 || now_qpc.saturating_sub(heartbeat) > timeout_qpc;
-        if !expired || header.core_heartbeat_qpc.load(Ordering::Acquire) != heartbeat {
+        if !expired {
+            return false;
+        }
+        #[cfg(test)]
+        before_final_check(self);
+        // SAFETY: Core publishes these fields only during bootstrap replacement;
+        // volatile reads ensure the expected session is rechecked after the heartbeat.
+        let same_session = unsafe {
+            ptr::read_volatile(ptr::addr_of!(header.session_generation)) == expected_generation
+                && ptr::read_volatile(ptr::addr_of!(header.session_nonce)) == expected_nonce
+        };
+        if header.core_heartbeat_qpc.load(Ordering::Acquire) != heartbeat || !same_session {
             return false;
         }
         header
@@ -1114,15 +1149,95 @@ mod tests {
     #[allow(non_snake_case)]
     fn CoreHeartbeatTimeout_DisablesWriter() {
         let (control, mut frame_map) = test_publisher();
+        let snapshot = control.snapshot().unwrap();
         control
             .header()
             .core_heartbeat_qpc
             .store(100, Ordering::Release);
 
-        assert!(!control.disable_if_core_stale(600, 500));
-        assert!(control.disable_if_core_stale(601, 500));
+        assert!(!control.disable_if_core_stale(
+            snapshot.session_generation,
+            snapshot.session_nonce,
+            600,
+            500
+        ));
+        assert!(control.disable_if_core_stale(
+            snapshot.session_generation,
+            snapshot.session_nonce,
+            601,
+            500
+        ));
         assert_eq!(control.requested_state().unwrap(), RequestedState::Disabled);
         assert_eq!(frame_map.publish(2, 2, 10, &[37; 16]).unwrap(), None);
+    }
+
+    #[test]
+    fn core_heartbeat_fresh_recheck_suppresses_disable() {
+        let control = Control::new_test(0x1234);
+        let snapshot = control.snapshot().unwrap();
+        control
+            .header()
+            .core_heartbeat_qpc
+            .store(100, Ordering::Release);
+        let mut refresh = |control: &Control| {
+            control
+                .header()
+                .core_heartbeat_qpc
+                .store(601, Ordering::Release);
+        };
+
+        assert!(!control.disable_if_core_stale_inner(
+            snapshot.session_generation,
+            snapshot.session_nonce,
+            601,
+            500,
+            &mut refresh,
+        ));
+        assert_eq!(control.requested_state().unwrap(), RequestedState::Enabled);
+    }
+
+    #[test]
+    fn old_timeout_does_not_disable_replacement_generation_or_nonce() {
+        for replace_generation in [true, false] {
+            let control = Control::new_test(0x1234);
+            let snapshot = control.snapshot().unwrap();
+            control
+                .header()
+                .core_heartbeat_qpc
+                .store(100, Ordering::Release);
+            let mut replace = |control: &Control| {
+                // SAFETY: this owned test header is live; the write simulates Core's
+                // complete bootstrap replacement immediately before the final check.
+                unsafe {
+                    if replace_generation {
+                        ptr::write_volatile(
+                            ptr::addr_of_mut!((*control.view).session_generation),
+                            8,
+                        );
+                    } else {
+                        ptr::write_volatile(
+                            ptr::addr_of_mut!((*control.view).session_nonce),
+                            [9; 16],
+                        );
+                    }
+                }
+            };
+
+            assert!(!control.disable_if_core_stale_inner(
+                snapshot.session_generation,
+                snapshot.session_nonce,
+                601,
+                500,
+                &mut replace,
+            ));
+            assert_eq!(control.requested_state().unwrap(), RequestedState::Enabled);
+            let replacement = control.snapshot().unwrap();
+            if replace_generation {
+                assert_eq!(replacement.session_generation, 8);
+            } else {
+                assert_eq!(replacement.session_nonce, [9; 16]);
+            }
+        }
     }
 
     #[test]
