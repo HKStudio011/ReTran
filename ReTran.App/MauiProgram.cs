@@ -308,6 +308,8 @@ namespace ReTran_App
             // closed form would build a second controller (run state and active source would split in two).
             services.AddSingleton<IPipelineControl>(sp => sp.GetRequiredService<PipelineController>());
             services.AddSingleton<IPipelineUi>(sp => sp.GetRequiredService<PipelineController>());
+            services.AddSingleton<HookConsentService>();
+            services.AddSingleton<IHookConsentService>(sp => sp.GetRequiredService<HookConsentService>());
         }
 
         /// <summary>

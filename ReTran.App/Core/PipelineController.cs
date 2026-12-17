@@ -316,6 +316,24 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     }
 
     /// <summary>
+    /// Inspects a game identity without granting consent, issuing a permit, starting capture, or creating hook state.
+    /// Inspect danh tính game mà không grant consent, cấp permit, start capture hoặc tạo state hook.
+    /// </summary>
+    /// <param name="source">Selected hook source with a target HWND. Nguồn hook đã chọn có HWND đích.</param>
+    /// <param name="ct">Token used to cancel inspection. Token hủy inspect.</param>
+    /// <returns>The validated current process and executable identity. Danh tính process và executable hiện tại đã validate.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="source"/> is null. Ném khi <paramref name="source"/> là null.</exception>
+    /// <exception cref="RpcException">Thrown when inspection fails or returns an invalid identity. Ném khi inspect lỗi hoặc trả danh tính không hợp lệ.</exception>
+    public async Task<HookIdentityInfo> InspectHookAsync(SourceSelection source, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        HookInspection inspected = await InspectHookIdentityAsync(source, ct).ConfigureAwait(false);
+        return new HookIdentityInfo(
+            inspected.ProcessId, inspected.HwndHex, inspected.ExecutablePath,
+            inspected.Sha256, inspected.DisplayName);
+    }
+
+    /// <summary>
     /// Revokes the permit and cancels or stops only the hook session matching the normalized executable path.
     /// Thu hồi permit và hủy hoặc dừng chỉ session hook khớp path executable đã chuẩn hóa.
     /// </summary>
@@ -745,6 +763,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         string hwnd = ReadString(identity, "hwnd");
         string path = ReadString(identity, "path");
         string sha256 = ReadString(identity, "sha256");
+        string displayName = ReadString(identity, "displayName");
         if (processId <= 0 || string.IsNullOrWhiteSpace(hwnd))
             throw HookConsentDenied("hook.inspect returned an invalid PID/HWND.");
         nint inspectedHwnd = ParseHookHwnd(hwnd);
@@ -767,7 +786,9 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         {
             throw HookConsentDenied($"hook.inspect returned an invalid executable path: {ex.Message}");
         }
-        return new HookInspection(processId, hwnd, fullPath, sha256);
+        if (string.IsNullOrWhiteSpace(displayName))
+            throw HookConsentDenied("hook.inspect returned an empty display name.");
+        return new HookInspection(processId, hwnd, fullPath, sha256, displayName);
     }
 
     private async Task RequireHookAllowedAsync(
@@ -816,7 +837,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         new(-32603, $"capture-error:consent-denied: {message}");
 
     private sealed record HookInspection(
-        int ProcessId, string HwndHex, string ExecutablePath, string Sha256);
+        int ProcessId, string HwndHex, string ExecutablePath, string Sha256, string DisplayName);
 
     private sealed class HookStartState(string executablePath, string sha256, long generation)
     {
