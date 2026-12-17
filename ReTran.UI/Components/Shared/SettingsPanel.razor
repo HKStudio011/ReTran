@@ -872,8 +872,10 @@
         }
         finally
         {
-            _hookRevokeBusy = false;
+            // Chỉ mở lại actions sau khi snapshot mới đã render, tránh Revoke re-entry khi reload pending.
             await LoadHookAllowlistAsync();
+            _hookRevokeBusy = false;
+            await RequestRenderAsync();
         }
     }
 

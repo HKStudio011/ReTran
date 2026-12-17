@@ -1139,6 +1139,53 @@ public class UiSettingsContractTests
     }
 
     [Fact]
+    public async Task SettingsPanel_HookRevoke_KeepsSecondAttemptBlockedUntilReloadRenders()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.HookConsent.Entries.Add(HookEntry());
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.SetPanelSectionAsync(panel, SettingsSection.Ocr);
+        await fx.WaitUntilAsync(() => fx.HookConsent.ListCalls == 1);
+        SettingsElementFrame revoke = SettingsModalContract.FindElement(
+            SettingsModalContract.RenderFrames(panel),
+            attributes => Equals(attributes.GetValueOrDefault("data-hook-revoke"), HookGamePath));
+        fx.HookConsent.HoldListCall = 2;
+
+        Task firstRevoke = fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokeHandlerAsync(revoke.Attributes["onclick"], new MouseEventArgs()));
+        try
+        {
+            await fx.HookConsent.ReloadStarted.Task.WaitAsync(
+                TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+            Assert.False(firstRevoke.IsCompleted);
+            await fx.Renderer.Dispatcher.InvokeAsync(() =>
+                SettingsModalContract.InvokePrivate(panel, "StateHasChanged"));
+            SettingsElementFrame staleAction = SettingsModalContract.FindElement(
+                SettingsModalContract.RenderFrames(panel),
+                attributes => Equals(attributes.GetValueOrDefault("data-hook-revoke"), HookGamePath));
+            await fx.Renderer.Dispatcher.InvokeAsync(() => SettingsModalContract.InvokeHandlerAsync(
+                staleAction.Attributes["onclick"], new MouseEventArgs()));
+
+            Assert.Equal(HookGamePath, Assert.Single(fx.HookConsent.RevokedPaths));
+            Assert.Equal(2, fx.HookConsent.ListCalls);
+            Assert.Single(fx.Toasts);
+            Assert.False(firstRevoke.IsCompleted);
+            Assert.Equal(true, staleAction.Attributes.GetValueOrDefault("disabled"));
+        }
+        finally
+        {
+            fx.HookConsent.ReloadRelease.TrySetResult();
+        }
+
+        await firstRevoke.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        Assert.False(await fx.GetFieldAsync<bool>(panel, "_hookRevokeBusy"));
+        Assert.Empty(await fx.GetFieldAsync<IReadOnlyList<HookAllowlistInfo>>(panel, "_hookAllowlist"));
+        Assert.Empty(SettingsModalContract.FindElements(SettingsModalContract.RenderFrames(panel),
+            attributes => Equals(attributes.GetValueOrDefault("data-hook-revoke"), HookGamePath)));
+        Assert.Single(fx.Toasts);
+    }
+
+    [Fact]
     public async Task SettingsPanel_ActiveHookRevoke_SurfacesCleanupErrorWithoutReenablingConsent()
     {
         await using var fx = new SettingsTestHarness();
@@ -2279,6 +2326,12 @@ public class UiSettingsContractTests
         public FakePipeline? Pipeline { get; set; }
         public bool StopActiveOnRevoke { get; set; }
         public Exception? RevokeError { get; set; }
+        public int? HoldListCall { get; set; }
+        public TaskCompletionSource ReloadStarted { get; } = NewCompletionSource();
+        public TaskCompletionSource ReloadRelease { get; } = NewCompletionSource();
+
+        private static TaskCompletionSource NewCompletionSource() =>
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task<HookConsentInfo> InspectAsync(SourceSelection source, CancellationToken ct) =>
             throw new NotSupportedException();
@@ -2289,10 +2342,15 @@ public class UiSettingsContractTests
             return Task.CompletedTask;
         }
 
-        public Task<IReadOnlyList<HookAllowlistInfo>> ListEnabledAsync(CancellationToken ct)
+        public async Task<IReadOnlyList<HookAllowlistInfo>> ListEnabledAsync(CancellationToken ct)
         {
-            ListCalls++;
-            return Task.FromResult<IReadOnlyList<HookAllowlistInfo>>(Entries.ToArray());
+            int call = ++ListCalls;
+            if (HoldListCall == call)
+            {
+                ReloadStarted.TrySetResult();
+                await ReloadRelease.Task.WaitAsync(ct);
+            }
+            return Entries.ToArray();
         }
 
         public async Task RevokeAsync(string executablePath, CancellationToken ct)
