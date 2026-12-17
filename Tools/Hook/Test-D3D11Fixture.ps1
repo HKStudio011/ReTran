@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Windowed', 'Exclusive')]
+    [ValidateSet('Windowed', 'Exclusive', 'Consent')]
     [string]$Mode
 )
 
@@ -13,17 +13,36 @@ $evidenceRoot = Join-Path $env:LOCALAPPDATA 'Temp\opencode\retran-hook'
 $runDirectory = Join-Path $evidenceRoot ("acceptance-{0}-{1:yyyyMMdd-HHmmss}-{2}" -f $Mode.ToLowerInvariant(), [DateTimeOffset]::UtcNow, [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $runDirectory | Out-Null
 $summaryPath = Join-Path $runDirectory 'summary.json'
-$assertionNames = @(
-    'fixture.preexisting_swapchain',
-    'identity.consented_hwnd',
-    'consent.other_hwnd_denied',
-    'capture.exact_bgra_strict_sequences',
-    'capture.selected_hwnd_isolation',
-    'translation.frame_translated',
-    'capture.unsupported_format_typed_reason',
-    'fixture.native_self_check',
-    'cleanup.processes_display'
-)
+$assertionNames = if ($Mode -eq 'Consent') {
+    @(
+        'consent.cancel_no_grant_start_or_injection',
+        'consent.allow_one_grant_then_inspected_start',
+        'consent.changed_hash_requires_new_grant',
+        'permit.wrong_pid_denied_zero_injection',
+        'permit.wrong_hwnd_denied_zero_injection',
+        'permit.malformed_denied_zero_injection',
+        'permit.missing_denied_zero_injection',
+        'permit.expired_denied_zero_injection',
+        'permit.already_used_denied_zero_injection',
+        'revoke.active_disables_stops_and_denies_next_start',
+        'revoke.pending_cancels_and_denies_next_start',
+        'revoke.cleanup_failure_never_reenables',
+        'source.screen_start_unchanged_zero_injection',
+        'source.window_start_unchanged_zero_injection'
+    )
+} else {
+    @(
+        'fixture.preexisting_swapchain',
+        'identity.consented_hwnd',
+        'consent.other_hwnd_denied',
+        'capture.exact_bgra_strict_sequences',
+        'capture.selected_hwnd_isolation',
+        'translation.frame_translated',
+        'capture.unsupported_format_typed_reason',
+        'fixture.native_self_check',
+        'cleanup.processes_display'
+    )
+}
 $source = @'
 #nullable enable
 using System;
@@ -1026,6 +1045,23 @@ namespace ReTranHookAcceptance
 '@
 
 try {
+    if ($Mode -eq 'Consent') {
+        $consentProject = Join-Path $PSScriptRoot 'HookConsentSmoke.csproj'
+        & dotnet run --project $consentProject --configuration Debug -p:WindowsAppSdkBootstrapInitialize=false -- --evidence-directory $runDirectory
+        $smokeExitCode = $LASTEXITCODE
+        if (-not [IO.File]::Exists($summaryPath)) {
+            throw "Consent smoke did not write $summaryPath (dotnet exit $smokeExitCode)."
+        }
+        $summary = [IO.File]::ReadAllText($summaryPath) | ConvertFrom-Json
+        Write-Host "Hook consent smoke ($Mode; fake injection only): $($summary.status)"
+        Write-Host "Evidence: $runDirectory"
+        if ($smokeExitCode -ne 0 -or $summary.status -ne 'PASS') {
+            if ($summary.harness_error) { Write-Error $summary.harness_error -ErrorAction Continue }
+            exit 1
+        }
+        exit 0
+    }
+
     if (-not $IsWindows) {
         throw 'This explicit live D3D11 fixture harness runs only on Windows.'
     }
@@ -1064,6 +1100,10 @@ catch {
         status = 'FAIL'
         mode = $Mode.ToLowerInvariant()
         exclusive_proof = $false
+        exclusive_acceptance = $false
+        native_hook_acceptance = $false
+        fake_injection_only = ($Mode -eq 'Consent')
+        evidence_scope = $(if ($Mode -eq 'Consent') { 'FAKE-INJECTION consent smoke only; not native or exclusive acceptance.' } else { 'D3D11 fixture harness failure; no acceptance claim.' })
         harness_error = $_.Exception.ToString()
         assertions = @($assertionNames | ForEach-Object {
             [ordered]@{ name = $_; mode = $Mode.ToLowerInvariant(); status = 'unrun'; details = $null }

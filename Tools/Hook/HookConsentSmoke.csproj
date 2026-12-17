@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <!-- Existing InternalsVisibleTo lets the smoke supply fake Core inspector/injector seams. -->
+    <AssemblyName>ReTran.Tests</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <UseMaui>false</UseMaui>
+    <EnableMauiImageProcessing>false</EnableMauiImageProcessing>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\ReTran.Core\ReTran.Core.csproj" />
+    <ProjectReference Include="..\..\ReTran.App\ReTran.App.csproj" />
+    <ProjectReference Include="..\..\ReTran.UI\ReTran.UI.csproj" />
+  </ItemGroup>
+</Project>
