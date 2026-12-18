@@ -1639,6 +1639,8 @@ Hai driver iterations trước run hợp lệ bị loại, không dùng làm s�
 
 ## T029 fix round 1 — coherent completed-call timing (2026-12-18)
 
+> **SUPERSEDED BY FIX ROUND 2:** run `092710` trong section này không còn là accepted timing evidence. Oracle của nó vẫn chấp nhận snapshot có `Calls > Completed` hoặc `Latest > CompletedReadbacks`, nên có thể ghép timing N+1 vào completion N trong paused-writer window. Chỉ giữ section làm audit; methodology và số accepted mới nằm ở **T029 fix round 2**.
+
 ### Protocol và oracle thay thế
 
 - `LastPresentCompletedSequence` ở **offset 168** là sequence của detour call đã hoàn tất. Native tăng `detour_calls` khi vào detour, nhưng chỉ store duration ở 144 trước rồi **release-store** sequence 168 sau capture. Sampler acquire-read sequence trước/sau duration, yêu cầu duration/calls/session ổn định qua hai lần đọc; thay đổi bị discard/retry và sequence gap thành `missed`.
@@ -1646,7 +1648,7 @@ Hai driver iterations trước run hợp lệ bị loại, không dùng làm s�
 - Initial timing counters cũng được acquire bằng stable readers, không còn snapshot 256-byte không đồng nhất ở boundary. Final drain chỉ chấp nhận stable counters. Không còn ngưỡng coverage 99% che drops: **detour `samples + misses + in_flight = final_call_delta`**, **readback `samples + misses = final_completion_delta`**; nearest-rank chỉ chạy trên samples đã chứng minh thuộc một completed call. Bytes **184–255** vẫn reserved-zero.
 - Deterministic regressions cover pre/during/post capture, payload/counter/sequence/timestamp/session changes, duplicate completion, sequence gaps và tail in-flight/final accounting. Rust layout và managed reattach tests xác nhận metrics extension được chấp nhận còn reserved tail nonzero bị reject.
 
-### Run được chấp nhận — `092710`
+### Run lịch sử `092710` — superseded, chỉ giữ audit
 
 - Command: `pwsh -NoLogo -NoProfile -File Tools/Perf/Hook/Measure-Hook.ps1 -Mode Windowed -Seconds 60`; kết quả **`MEASURED`**, exit 0, **11/11 assertions pass**, window **60,0812172 s**.
 - Cùng máy i5-13400F 16 logical / RTX 5060 Ti như phần T029 gốc. Fixture Release windowed 640×360 BGRA8, capture 10 fps; Core harness Debug. Hook SHA-256 mới **`90758BE5D257051B5A10CEF7288D861B2A0E8680AD7726B54318ED110C33FE6F`**, khớp Cargo/staged/Core output.
@@ -1681,9 +1683,47 @@ Mapping giữ nguyên: control **256 B**, frame header **128 B**, slot header **
 
 ### Raw evidence và rejected audit
 
-Accepted raw directory: `%LOCALAPPDATA%\Temp\opencode\retran-hook\perf-windowed-20261218-092710-fc5f041ca6a54faf94f981c012d19f67\`.
+Superseded raw directory (audit only): `%LOCALAPPDATA%\Temp\opencode\retran-hook\perf-windowed-20261218-092710-fc5f041ca6a54faf94f981c012d19f67\`.
 
 - `summary.json`, `sampler-result.json`, `detour-timings.json`, `readback-timings.json`, `control-snapshots.json` chứa coherent samples và final accounting.
 - `machine.json`, `baseline.json`, hai fixture reports, `process-samples.json`, `resource-samples.json` và harness logs giữ nguyên machine/process evidence.
 
 Các thư mục trước **chỉ là rejected audit, không phải accepted evidence**: `060812` (sampler timeout/46 misses), `062828` (4 misses/oracle cũ), `063826` (race trong timing oracle), `091947` (initial control boundary chưa dùng stable reader). Không xoá raw runs và không dùng lại timing của chúng.
+
+---
+
+## T029 fix round 2 — reject in-flight timing snapshots (2026-12-18)
+
+### Paused-writer oracle
+
+- Detour chỉ được sample khi **`DetourCalls == LastPresentCompletedSequence`**. Nếu completion N chưa được account và call N+1 đã store duration nhưng chưa release sequence, snapshot `Calls=N+1 / Completed=N / Duration=N+1` bị reject. Nó không bao giờ được gán cho N; sau release, N+1 được sample đúng một lần và N trở thành explicit miss nếu sampler đã bỏ lỡ nó.
+- Readback yêu cầu **`LatestPublishedSequence == CompletedReadbacks == LastReadbackSequence == slot.Sequence`**. Native `SharedFrameMap.publish` release Latest trước khi `complete_readback` store completion QPC; debug assertion kiểm tra precondition này. Snapshot `Latest=N+1 / Counter=Sequence=N / CompletionQPC=N+1` bị reject ngay cả khi mọi field đứng yên qua cả hai lần đọc.
+- Cả `ReadStable*` lẫn `Observe` đều có in-flight guards. Regression đúng paused-writer state không mutate field nào giữa reads, sau đó release N+1 và chứng minh sample đúng một lần. Final reconciliation giữ detour `samples + misses + in_flight = call_delta`, readback `samples + misses = completion_delta` và `samples + misses + in_flight = latest_delta`.
+- Run `092710` bị **supersede** vì oracle vẫn chấp nhận in-flight snapshots; timing `0,0005 / 0,6251 ms` và `16,1793 / 25,1699 ms` của nó không còn được dùng cho acceptance.
+
+### Accepted run — `111702`
+
+- Command: `pwsh -NoLogo -NoProfile -File Tools/Perf/Hook/Measure-Hook.ps1 -Mode Windowed -Seconds 60`; **`MEASURED`**, exit 0, **11/11 assertions**, window **60,0241398 s**.
+- Fixture/window và máy giữ nguyên các run trước. Hook SHA-256 **`977BC67A1FF2185C49E19445CE93D2957DC4C56E4F6E601DC98AD72FB272EAA1`** khớp Cargo/staged/Core output. Không game thật, exclusive, App, real sidecar, external provider, OBS, streaming hoặc screenshots.
+
+| Process / subset | CPU-s | % 1 logical | % 16 logical |
+| --- | ---: | ---: | ---: |
+| Fixture + native detour | 11,109375 | 18,508179% | **1,156761%** |
+| Core capture harness | 1,281250 | 2,134558% | **0,133410%** |
+| **Fixture + Core subset** | 12,390625 | 20,642736% | **1,290171%** |
+
+| Metric | Accepted result | Accounting |
+| --- | ---: | --- |
+| Detour p50 / p95 | **0,0004 / 0,3900 ms** | 3.828 coherent completed samples, nearest-rank |
+| Detour misses / in-flight / discarded reads | **33 / 0 / 0** | **3.828 + 33 + 0 = 3.861 call delta** |
+| Readback p50 / p95 | **15,9188 / 18,2637 ms** | 552 coherent completed samples, nearest-rank |
+| Readback misses / in-flight / protocol errors / discarded | **0 / 0 / 0 / 0** | **552 + 0 = 552 completion delta; 552 + 0 + 0 = 552 latest delta** |
+| Dropped capture ticks | **0** | control delta 0 → 0 |
+| FPS baseline → hooked | **64,244362 → 64,324120** | delta **+0,124149%**, hai process riêng; không suy ra hook tăng FPS |
+| Core frames nhận/dispose | **557** | 0 validation errors |
+
+Resource sampler có **27 samples**. Fixture WorkingSet mean/max **49.617.481,1 / 50.540.544 B**, PeakWorkingSet max **51.261.440 B**. Core WorkingSet mean/max **40.073.947,4 / 41.791.488 B**, peak **42.946.560 B**. Fixture GPU Local/Dedicated mean=max **13.455.360 B**, Shared max **3.633.152 B**; Core VRAM **unavailable** vì không có PID instance.
+
+Mapping giữ nguyên: control **256 B**, frame mapping **2.765.120 B**, slot stride **921.664 B**, stride **2.560 B**, frame header **128 B**, slot header **64 B**. Core-harness capture proxy **0,133410% < 2%** và measured subset **1,290171% < 8%** không gây `BREACH`; capture/full App+Core+sidecar/total RAM vẫn **OPEN**. Game + streaming, real sidecar, OBS GPU raster và exclusive T019/T027 vẫn **OPEN**.
+
+Accepted raw directory: `%LOCALAPPDATA%\Temp\opencode\retran-hook\perf-windowed-20261218-111702-dc59c85acb8647d3a603b98bc65ea151\`. `summary.json`, `sampler-result.json`, `detour-timings.json`, `readback-timings.json`, `control-snapshots.json`, process/resource samples và harness logs là accepted evidence duy nhất cho timing hiện tại. Mọi raw run trước, gồm `092710`, chỉ còn là rejected/superseded audit và không được trộn với bảng này.

@@ -558,6 +558,11 @@ impl Control {
         #[cfg(test)] after_metadata: &mut dyn FnMut(),
     ) {
         let header = self.header();
+        debug_assert_eq!(
+            header.latest_published_sequence.load(Ordering::Acquire),
+            sequence,
+            "Latest must be published before readback completion timing"
+        );
         header
             .last_completed_readback_qpc
             .store(timestamp_qpc, Ordering::Relaxed);
@@ -1122,6 +1127,7 @@ mod tests {
     #[test]
     fn readback_releases_sequence_and_counter_after_timestamp() {
         let control = Control::new_test(0x1234);
+        control.record_publication(7);
         control.record_readback_inner(7, 456, &mut || {
             assert_eq!(
                 control

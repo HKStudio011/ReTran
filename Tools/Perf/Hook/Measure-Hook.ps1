@@ -257,6 +257,7 @@ public static class ControlSampler
         initial.Detours = initialDetour.Calls;
         initial.LastPresentCompletedSequence = initialDetour.Completed;
         initial.LastDuration = initialDetour.Duration;
+        initial.Latest = initialReadback.Counter;
         initial.Readbacks = initialReadback.Counter;
         initial.LastReadbackSequence = initialReadback.Sequence;
         initial.LastReadback = initialReadback.CompletedQpc;
@@ -317,7 +318,7 @@ public static class ControlSampler
             }
             if (final is null) throw new InvalidDataException("Could not drain stable final timing counters.");
             detours.Finish(final.Detours, final.LastPresentCompletedSequence);
-            readbacks.Finish(final.Readbacks, final.LastReadbackSequence);
+            readbacks.Finish(final.Readbacks, final.LastReadbackSequence, final.Latest);
             processSamples.Add(ProcessJson(watch.Elapsed.TotalSeconds, fixture, core));
             snapshots.Add(ControlJson(watch.Elapsed.TotalSeconds, final));
 
@@ -333,6 +334,7 @@ public static class ControlSampler
                 ["detour_discarded_read_count"] = detourDiscarded,
                 ["readback_sample_count"] = readbacks.Samples,
                 ["readback_missed_count"] = readbacks.Misses,
+                ["readback_in_flight_count"] = readbacks.InFlight,
                 ["readback_protocol_error_count"] = readbacks.ProtocolErrors,
                 ["readback_discarded_read_count"] = readbackDiscarded,
                 ["frame_mapping"] = frameEvidence
@@ -354,7 +356,7 @@ public static class ControlSampler
 
     private sealed class StableReadback
     {
-        public ulong Counter, Sequence;
+        public ulong Latest, Counter, Sequence;
         public long CompletedQpc, SubmittedQpc;
     }
 
@@ -372,6 +374,7 @@ public static class ControlSampler
         public void Observe(StableDetour value, JsonArray samples, long frequency)
         {
             if (value.Calls < value.Completed) throw new InvalidDataException("Completed detour exceeds detour calls.");
+            if (value.Calls > value.Completed) return;
             if (value.Completed <= _initialCalls || value.Completed == AccountedCompleted) return;
             if (value.Completed < AccountedCompleted) throw new InvalidDataException("Detour completion regressed.");
             ulong delta = value.Completed - AccountedCompleted;
@@ -403,7 +406,7 @@ public static class ControlSampler
     private sealed class ReadbackAccounting
     {
         private readonly ulong _initialCounter;
-        public ulong Samples, Misses, ProtocolErrors, LastCounter, LastSequence;
+        public ulong Samples, Misses, ProtocolErrors, LastCounter, LastSequence, InFlight;
 
         public ReadbackAccounting(ulong initialCounter, ulong initialSequence)
         {
@@ -414,6 +417,9 @@ public static class ControlSampler
 
         public void Observe(StableReadback value, JsonArray samples, long frequency)
         {
+            if (value.Latest != 0 && value.Latest > value.Counter) return;
+            if (value.Latest != 0 && value.Latest < value.Counter)
+                throw new InvalidDataException("Readback completion exceeds latest publication.");
             if (value.Counter < LastCounter || value.Sequence < LastSequence)
                 throw new InvalidDataException("Readback counters regressed.");
             if (value.Counter == LastCounter)
@@ -452,12 +458,18 @@ public static class ControlSampler
             LastSequence = value.Sequence;
         }
 
-        public void Finish(ulong finalCounter, ulong finalSequence)
+        public void Finish(ulong finalCounter, ulong finalSequence) =>
+            Finish(finalCounter, finalSequence, finalCounter);
+
+        public void Finish(ulong finalCounter, ulong finalSequence, ulong finalLatest)
         {
-            if (finalCounter != LastCounter || finalSequence != LastSequence)
+            if (finalCounter != LastCounter || finalSequence != LastSequence || finalLatest < finalCounter)
                 throw new InvalidDataException("Final readback counters were not drained.");
             if (Samples + Misses != finalCounter - _initialCounter)
                 throw new InvalidDataException("Readback samples + misses do not reconcile with final completions.");
+            InFlight = finalLatest - finalCounter;
+            if (Samples + Misses + InFlight != finalLatest - _initialCounter)
+                throw new InvalidDataException("Readback samples + misses + in-flight do not reconcile with latest publications.");
         }
     }
 
@@ -479,10 +491,12 @@ public static class ControlSampler
         long durationBefore = view.ReadInt64(144);
         afterPayload?.Invoke();
         ulong callsBefore = view.ReadUInt64(128);
+        if (callsBefore != sequenceBefore) return null;
         long durationAfter = view.ReadInt64(144);
         ulong sequenceAfter = AcquireU64(view, 168);
         ulong callsAfter = view.ReadUInt64(128);
-        if (sequenceBefore != sequenceAfter || durationBefore != durationAfter || callsBefore != callsAfter
+        if (callsAfter != sequenceAfter || sequenceBefore != sequenceAfter
+            || durationBefore != durationAfter || callsBefore != callsAfter
             || !SessionMatches(view, generation, frameGeneration)) return null;
         return new StableDetour { Calls = callsAfter, Completed = sequenceAfter, Duration = durationAfter };
     }
@@ -491,23 +505,26 @@ public static class ControlSampler
         MemoryMappedViewAccessor control, MemoryMappedViewAccessor frame,
         ulong generation, ulong frameGeneration, Action afterPayload = null)
     {
+        ulong latestBefore = AcquireU64(control, 112);
         ulong counterBefore = AcquireU64(control, 136);
         ulong sequenceBefore = AcquireU64(control, 176);
-        if (counterBefore == 0 || counterBefore != sequenceBefore
+        if (counterBefore == 0 || latestBefore != counterBefore || counterBefore != sequenceBefore
             || !SessionMatches(control, generation, frameGeneration)) return null;
         long completedBefore = control.ReadInt64(152);
         if (!TryReadSubmitted(frame, sequenceBefore, out long submitted)) return null;
         afterPayload?.Invoke();
         long completedAfter = control.ReadInt64(152);
+        ulong latestAfter = AcquireU64(control, 112);
         ulong sequenceAfter = AcquireU64(control, 176);
         ulong counterAfter = AcquireU64(control, 136);
         if (!TryReadSubmitted(frame, sequenceBefore, out long submittedAfter)
             || submitted != submittedAfter || completedBefore != completedAfter
+            || latestBefore != latestAfter || latestAfter != counterAfter
             || sequenceBefore != sequenceAfter || counterBefore != counterAfter
             || counterAfter != sequenceAfter || !SessionMatches(control, generation, frameGeneration)) return null;
         return new StableReadback
         {
-            Counter = counterAfter, Sequence = sequenceAfter,
+            Latest = latestAfter, Counter = counterAfter, Sequence = sequenceAfter,
             CompletedQpc = completedAfter, SubmittedQpc = submittedAfter
         };
     }
@@ -528,9 +545,10 @@ public static class ControlSampler
 
     public static void RunSelfTests()
     {
-        static void Require(bool condition, string message)
+        var failures = new List<string>();
+        void Require(bool condition, string message)
         {
-            if (!condition) throw new InvalidDataException(message);
+            if (!condition) failures.Add(message);
         }
 
         var detour = new DetourAccounting(0);
@@ -557,6 +575,31 @@ public static class ControlSampler
             view.Write(144, 42L); view.Write(168, 1UL);
             StableDetour changed = ReadStableDetour(view, 7, 1, () => view.Write(168, 2UL));
             Require(changed is null, "Detour sequence change during payload read was accepted.");
+
+            view.Write(128, 2UL); view.Write(144, 200L); view.Write(168, 1UL);
+            StableDetour pausedNext = ReadStableDetour(view, 7, 1);
+            Require(pausedNext is null, "Paused next detour reached Observe with duration N+1 and completed sequence N.");
+
+            view.Write(168, 2UL);
+            StableDetour released = ReadStableDetour(view, 7, 1);
+            var releasedAccount = new DetourAccounting(1);
+            var releasedJson = new JsonArray();
+            if (released is not null)
+            {
+                releasedAccount.Observe(released, releasedJson, 10_000_000);
+                releasedAccount.Observe(released, releasedJson, 10_000_000);
+                releasedAccount.Finish(2, 2);
+            }
+            Require(released is not null && releasedAccount.Samples == 1 && releasedAccount.Misses == 0
+                && releasedAccount.InFlight == 0 && releasedJson.Count == 1,
+                "Released detour N+1 was not sampled exactly once.");
+            var pendingDetour = new DetourAccounting(1);
+            pendingDetour.Finish(2, 1);
+            Require(pendingDetour.Samples == 0 && pendingDetour.Misses == 0 && pendingDetour.InFlight == 1,
+                "Final in-flight detour was assigned to the previous completion.");
+            var directPendingDetour = new DetourAccounting(0);
+            directPendingDetour.Observe(new StableDetour { Calls = 2, Completed = 1, Duration = 200 }, new JsonArray(), 10_000_000);
+            Require(directPendingDetour.Samples == 0, "Observe accepted an in-flight detour snapshot directly.");
         }
 
         var duplicate = new ReadbackAccounting(0, 0);
@@ -581,7 +624,7 @@ public static class ControlSampler
             frame.Write(64, 128UL); frame.Write(128, 1UL); frame.Write(128 + 32, 100L);
             void Reset()
             {
-                control.Write(32, 7UL); control.Write(80, 1UL);
+                control.Write(32, 7UL); control.Write(80, 1UL); control.Write(112, 1UL);
                 control.Write(136, 1UL); control.Write(152, 150L); control.Write(176, 1UL);
             }
             Reset();
@@ -599,7 +642,47 @@ public static class ControlSampler
             Reset();
             Require(ReadStableReadback(control, frame, 7, 1, () => control.Write(32, 8UL)) is null,
                 "Readback generation change was accepted.");
+
+            Reset();
+            frame.Write(256, 2UL); frame.Write(256 + 32, 200L);
+            control.Write(112, 2UL); control.Write(152, 250L);
+            StableReadback pausedNext = ReadStableReadback(control, frame, 7, 1);
+            Require(pausedNext is null, "Paused next readback reached Observe with completion QPC N+1 and sequence N.");
+
+            control.Write(136, 2UL); control.Write(176, 2UL);
+            StableReadback released = ReadStableReadback(control, frame, 7, 1);
+            var releasedAccount = new ReadbackAccounting(1, 1);
+            var releasedJson = new JsonArray();
+            if (released is not null)
+            {
+                releasedAccount.Observe(released, releasedJson, 10_000_000);
+                releasedAccount.Observe(released, releasedJson, 10_000_000);
+                releasedAccount.Finish(2, 2);
+            }
+            Require(released is not null && releasedAccount.Samples == 1 && releasedAccount.Misses == 0
+                && releasedAccount.ProtocolErrors == 0 && releasedJson.Count == 1,
+                "Released readback N+1 was not sampled exactly once.");
+
+            var finishWithLatest = typeof(ReadbackAccounting).GetMethod("Finish", new[] { typeof(ulong), typeof(ulong), typeof(ulong) });
+            var inFlightField = typeof(ReadbackAccounting).GetField("InFlight");
+            Require(finishWithLatest is not null && inFlightField is not null,
+                "Readback final accounting lacks the latest in-flight distinction.");
+            if (finishWithLatest is not null && inFlightField is not null)
+            {
+                var pendingReadback = new ReadbackAccounting(1, 1);
+                finishWithLatest.Invoke(pendingReadback, new object[] { 1UL, 1UL, 2UL });
+                Require(pendingReadback.Samples == 0 && pendingReadback.Misses == 0
+                    && (ulong)inFlightField.GetValue(pendingReadback) == 1,
+                    "Final in-flight readback was assigned to the previous completion.");
+            }
+            var directPendingReadback = new ReadbackAccounting(0, 0);
+            directPendingReadback.Observe(new StableReadback
+            {
+                Latest = 2, Counter = 1, Sequence = 1, SubmittedQpc = 100, CompletedQpc = 250
+            }, new JsonArray(), 10_000_000);
+            Require(directPendingReadback.Samples == 0, "Observe accepted an in-flight readback snapshot directly.");
         }
+        if (failures.Count > 0) throw new InvalidDataException(string.Join(" | ", failures));
     }
 
     private static Control ReadControl(MemoryMappedViewAccessor view, int pid)
@@ -885,11 +968,12 @@ try {
     $final = $sampler.final_control
     $detourDelta = $final.detour_calls - $initial.detour_calls
     $readbackDelta = $final.completed_readbacks - $initial.completed_readbacks
+    $latestDelta = $final.latest_published_sequence - $initial.latest_published_sequence
     $dropDelta = $final.dropped_capture_ticks - $initial.dropped_capture_ticks
     Assert-Measurement 'window.exact_60_seconds' ($sampler.elapsed_seconds -ge 60 -and $sampler.elapsed_seconds -lt 61) $sampler.elapsed_seconds
     Assert-Measurement 'hook.actual_detours_and_readbacks' ($detourDelta -gt 0 -and $readbackDelta -gt 0 -and $final.terminal_status -eq 0) @{ detours = $detourDelta; readbacks = $readbackDelta; terminal = $final.terminal_status }
     Assert-Measurement 'detour.coherent_final_accounting' ($sampler.detour_sample_count -gt 0 -and $detours.samples.Count -eq $sampler.detour_sample_count -and $sampler.detour_sample_count + $sampler.detour_missed_count + $sampler.detour_in_flight_count -eq $detourDelta) @{ samples = $sampler.detour_sample_count; missed = $sampler.detour_missed_count; in_flight = $sampler.detour_in_flight_count; final_calls = $detourDelta; discarded_reads = $sampler.detour_discarded_read_count }
-    Assert-Measurement 'readback.coherent_final_accounting' ($sampler.readback_protocol_error_count -eq 0 -and $readbacks.samples.Count -eq $sampler.readback_sample_count -and $sampler.readback_sample_count + $sampler.readback_missed_count -eq $readbackDelta) @{ samples = $sampler.readback_sample_count; readbacks = $readbackDelta; missed = $sampler.readback_missed_count; protocol_errors = $sampler.readback_protocol_error_count; discarded_reads = $sampler.readback_discarded_read_count }
+    Assert-Measurement 'readback.coherent_final_accounting' ($sampler.readback_protocol_error_count -eq 0 -and $readbacks.samples.Count -eq $sampler.readback_sample_count -and $sampler.readback_sample_count + $sampler.readback_missed_count -eq $readbackDelta -and $sampler.readback_sample_count + $sampler.readback_missed_count + $sampler.readback_in_flight_count -eq $latestDelta) @{ samples = $sampler.readback_sample_count; readbacks = $readbackDelta; latest = $latestDelta; missed = $sampler.readback_missed_count; in_flight = $sampler.readback_in_flight_count; protocol_errors = $sampler.readback_protocol_error_count; discarded_reads = $sampler.readback_discarded_read_count }
     Assert-Measurement 'process.cpu_boundaries_cover_window' ($processSamples.Count -eq 2 -and $processSamples[-1].elapsed_seconds -ge 60) $processSamples.Count
     Assert-Measurement 'resource.samples_present' ($resourceSamples.Count -ge 2) $resourceSamples.Count
 
@@ -944,8 +1028,8 @@ try {
         'The measured CPU total is fixture + Core harness only, not App + Core + real sidecar and not the gaming + streaming budget total.',
         'No real OCR sidecar, external provider, OBS, streaming, screenshots or exclusive mode was used.',
         'Detour duration is native QPC wall time for capture work before the original Present, not CPU time and not original Present duration.',
-        'Readback latency is submission QPC to native completion after Map/copy/publication. Counter, LastReadbackSequence, completion QPC, session and slot sequence must remain coherent across two reads; changes are discarded/retried.',
-        'Detour samples require a stable LastPresentCompletedSequence before/after duration. Final calls reconcile exactly as samples + misses + in-flight; missed completions are never hidden by a coverage threshold.',
+        'Readback latency is submission QPC to native completion after Map/copy/publication. Latest, counter, LastReadbackSequence, completion QPC, session and slot sequence must remain coherent across two reads; in-flight publications are discarded, never assigned to the previous completion.',
+        'Detour samples require Calls == LastPresentCompletedSequence and stable sequence/duration reads. In-flight snapshots are rejected both by the stable reader and Observe; final calls reconcile as samples + misses + in-flight.',
         'Baseline FPS is a separate fixed-frame unhooked process and includes final report/close; it is not a simultaneous before/after measurement.',
         'GPU values are Windows GPU Process Memory counters summed across PID/LUID instances; missing instances are unavailable, never zero.',
         'Measurement controller, build, baseline and GPU sampler processes are excluded from attributed CPU; background machine load was not controlled.'
@@ -979,7 +1063,7 @@ try {
         latency_ms = [ordered]@{
             percentile_method = 'nearest-rank over observed actual control-data samples'
             detour = [ordered]@{ count = $detourMs.Count; p50 = (Get-Percentile $detourMs 0.50); p95 = (Get-Percentile $detourMs 0.95); missed = $sampler.detour_missed_count; in_flight = $sampler.detour_in_flight_count; discarded_reads = $sampler.detour_discarded_read_count }
-            readback = [ordered]@{ count = $readbackMs.Count; p50 = (Get-Percentile $readbackMs 0.50); p95 = (Get-Percentile $readbackMs 0.95); missed = $sampler.readback_missed_count; protocol_errors = $sampler.readback_protocol_error_count; discarded_reads = $sampler.readback_discarded_read_count }
+            readback = [ordered]@{ count = $readbackMs.Count; p50 = (Get-Percentile $readbackMs 0.50); p95 = (Get-Percentile $readbackMs 0.95); missed = $sampler.readback_missed_count; in_flight = $sampler.readback_in_flight_count; protocol_errors = $sampler.readback_protocol_error_count; discarded_reads = $sampler.readback_discarded_read_count }
         }
         drops = [ordered]@{ dropped_capture_ticks = $dropDelta; initial = $initial.dropped_capture_ticks; final = $final.dropped_capture_ticks }
         fps = [ordered]@{ baseline_unhooked = $baselineFps; hooked_detour_calls = $hookedFps; delta_percent = $fpsDeltaPercent; baseline_method = $baselineResult.note; core_delivered_frames = $harnessFinal.frames; core_elapsed_seconds = $harnessFinal.elapsed_seconds }
