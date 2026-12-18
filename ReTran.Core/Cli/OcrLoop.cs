@@ -319,9 +319,12 @@ public static class OcrLoop
         {
             source.Start();
 
-            // First frame: same 5 s contract as the capture CLI.
+            // Native hook sources extend this wait beyond their own typed bootstrap budget.
+            TimeSpan firstFrameTimeout = source is ICaptureFirstFrameTimeoutSource timedSource
+                ? timedSource.FirstFrameTimeout
+                : TimeSpan.FromSeconds(CaptureCommands.FirstFrameTimeoutSeconds);
             bool gotFirst = false;
-            DateTime deadline = DateTime.UtcNow.AddSeconds(CaptureCommands.FirstFrameTimeoutSeconds);
+            DateTime deadline = DateTime.UtcNow + firstFrameTimeout;
             while (DateTime.UtcNow < deadline)
             {
                 if (ct.IsCancellationRequested)
@@ -337,7 +340,7 @@ public static class OcrLoop
             if (!gotFirst)
             {
                 stderr.WriteLine(
-                    $"timed out after {CaptureCommands.FirstFrameTimeoutSeconds}s waiting for first frame.");
+                    $"timed out after {firstFrameTimeout.TotalSeconds:0.###}s waiting for first frame.");
                 onFatal?.Invoke("capture-error");
                 return 1;
             }

@@ -14,7 +14,7 @@ internal sealed record HookCaptureTiming
 /// Captures owned BGRA frames, reuses a dormant hook without reinjection, and cleans up when the authorized process exits.
 /// Chụp các khung BGRA sở hữu riêng, tái sử dụng hook dormant mà không inject lại và dọn tài nguyên khi process đã cấp phép thoát.
 /// </summary>
-public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
+public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource, ICaptureFirstFrameTimeoutSource
 {
     private readonly object _gate = new();
     private readonly HookPermitBinding _binding;
@@ -22,6 +22,7 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
     private readonly Func<HookTarget, int, HookSharedMemory> _memoryFactory;
     private readonly HookCaptureTiming _timing;
     private readonly HookTarget _target;
+    private readonly int _captureFps;
     private HookSharedMemory? _memory;
     private Thread? _reader;
     private bool _starting;
@@ -42,12 +43,15 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
         HookPermitBinding binding,
         IHookInjector injector,
         Func<HookTarget, int, HookSharedMemory> memoryFactory,
-        HookCaptureTiming timing)
+        HookCaptureTiming timing,
+        int captureFps = 10)
     {
         _binding = binding ?? throw new ArgumentNullException(nameof(binding));
         _injector = injector ?? throw new ArgumentNullException(nameof(injector));
         _memoryFactory = memoryFactory ?? throw new ArgumentNullException(nameof(memoryFactory));
         _timing = timing ?? throw new ArgumentNullException(nameof(timing));
+        if (captureFps is < 1 or > 60) throw new ArgumentOutOfRangeException(nameof(captureFps));
+        _captureFps = captureFps;
         _target = new HookTarget(binding.Permit.ProcessId, binding.Permit.Hwnd);
     }
 
@@ -59,6 +63,9 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
     public event EventHandler<CaptureFailedEventArgs>? Failed;
     /// <inheritdoc/>
     public bool IsRunning => Volatile.Read(ref _running) != 0 && Volatile.Read(ref _stopRequested) == 0;
+
+    /// <inheritdoc/>
+    public TimeSpan FirstFrameTimeout => _timing.BootstrapTimeout + TimeSpan.FromSeconds(2);
 
     /// <inheritdoc/>
     public void Start()
@@ -82,7 +89,7 @@ public sealed class HookCaptureSource : ICaptureSource, ICaptureFailureSource
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed != 0, this);
-                _memory = _memoryFactory(_target, 10);
+                _memory = _memoryFactory(_target, _captureFps);
             }
 
             // Memory initialization can wait for the previous owner/backend. Revalidate after all

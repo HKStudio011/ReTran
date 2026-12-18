@@ -93,19 +93,40 @@ public sealed class HookProtocolTests
             HookProtocol.ValidateFrameMap(bytes, 0, HookTestVector.Nonce));
     }
 
-    [Fact]
-    public void FrameMapArithmeticOverflow_IsRejected()
+    [Theory]
+    [InlineData(3841, 2160)]
+    [InlineData(3840, 2161)]
+    [InlineData(uint.MaxValue, uint.MaxValue)]
+    public void DimensionsAbove4K_AreRejectedBeforeAllocation(uint width, uint height)
     {
-        byte[] strideOverflow = HookTestVector.Load();
-        HookTestVector.WriteU32(strideOverflow, 40, uint.MaxValue);
-        Assert.Throws<OverflowException>(() =>
-            HookProtocol.ValidateFrameMap(strideOverflow, 7, HookTestVector.Nonce));
+        Assert.Throws<InvalidDataException>(() => HookProtocol.CreateLayout(width, height));
 
-        byte[] mappingOverflow = HookTestVector.Load();
-        HookTestVector.WriteU32(mappingOverflow, 40, 1_073_741_823);
-        HookTestVector.WriteU32(mappingOverflow, 44, uint.MaxValue);
-        Assert.Throws<OverflowException>(() =>
-            HookProtocol.ValidateFrameMap(mappingOverflow, 7, HookTestVector.Nonce));
+        byte[] bytes = HookTestVector.Load();
+        HookTestVector.WriteU32(bytes, 40, width);
+        HookTestVector.WriteU32(bytes, 44, height);
+        Assert.Throws<InvalidDataException>(() =>
+            HookProtocol.ValidateFrameMap(bytes, 7, HookTestVector.Nonce));
+    }
+
+    [Fact]
+    public void Exact4KLayout_IsAcceptedWithoutAllocatingMapping()
+    {
+        HookFrameMapLayout layout = HookProtocol.CreateLayout(3840, 2160);
+
+        Assert.Equal(15360u, layout.Stride);
+        Assert.Equal(33_177_664UL, layout.SlotStrideBytes);
+        Assert.Equal(99_533_120UL, layout.MappingBytes);
+        Assert.True(layout.MappingBytes <= 100_000_000UL);
+    }
+
+    [Fact]
+    public void MappingBytesAboveCap_AreRejectedFromHeaderOnly()
+    {
+        byte[] bytes = HookTestVector.Load();
+        HookTestVector.WriteU64(bytes, 72, 100_000_001UL);
+
+        Assert.Throws<InvalidDataException>(() => HookProtocol.ValidateFrameMapHeader(
+            bytes, 100_000_001UL, 7, HookTestVector.Nonce));
     }
 
     private static void AssertInvalid(Action<byte[]> mutate, ulong expectedGeneration = 7, byte[]? nonce = null)

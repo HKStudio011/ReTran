@@ -5,7 +5,7 @@
 - Windows x64 only; all scalar fields are fixed-width little-endian values with natural alignment. No pointers, Rust/C# bool, enums with implicit representation, or variable-length strings are stored in mappings.
 - Named objects are under `Local\` with ACLs limited to the current user. Names contain PID and nonzero session generation; frame names also contain frame-map generation.
 - Session nonce is 128 random bits and must match control/frame headers. Handles are never inherited by child processes.
-- Both sides validate magic/version/size/nonce/dimensions/stride/payload/mapping length with checked arithmetic before accessing a pixel. All reserved bytes are zero.
+- Both sides validate magic/version/size/nonce/dimensions/stride/payload/mapping length with checked arithmetic before accessing a pixel. Capacity is capped at 3840×2160 and total frame mapping bytes at 100,000,000; violations are typed protocol errors before any native staging, Core mapping, or managed pixel allocation. All reserved bytes are zero.
 
 ## Names
 
@@ -101,7 +101,7 @@ Enum values are defined in `data-model.md`. QPC values come from `QueryPerforman
 | 72 | Total mapping bytes | `u64` |
 | 80 | Reserved zero | 48 bytes |
 
-Slots start at offset 128. `SlotStrideBytes = align64(64 + CapacityStride × CapacityHeight)` and `TotalMappingBytes = 128 + 3 × SlotStrideBytes`, all checked.
+Slots start at offset 128. `SlotStrideBytes = align64(64 + CapacityStride × CapacityHeight)` and `TotalMappingBytes = 128 + 3 × SlotStrideBytes`, all checked. `CapacityWidth ≤ 3840`, `CapacityHeight ≤ 2160`, and `TotalMappingBytes ≤ 100,000,000` are mandatory on both sides. Exact 3840×2160 uses 99,533,120 bytes and is accepted; any excess is rejected before allocation.
 
 ## Slot header — 64 bytes
 

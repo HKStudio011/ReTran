@@ -152,6 +152,32 @@ public class PipelineHostTests
             Failed?.Invoke(this, new CaptureFailedEventArgs(reason, message));
     }
 
+    private sealed class NoHeartbeatHookSource : ICaptureSource, ICaptureFailureSource, ICaptureFirstFrameTimeoutSource
+    {
+        public NoHeartbeatHookSource(HookTarget target) => Target = target;
+
+        public CaptureTarget Target { get; }
+        public TimeSpan FirstFrameTimeout => TimeSpan.FromSeconds(30);
+        public event EventHandler<FrameArrivedEventArgs>? FrameArrived { add { } remove { } }
+        public event EventHandler<CaptureFailedEventArgs>? Failed;
+        public bool IsRunning { get; private set; }
+
+        public void Start()
+        {
+            IsRunning = true;
+            var timeout = new Thread(() =>
+            {
+                Thread.Sleep(5500);
+                Failed?.Invoke(this, new CaptureFailedEventArgs(
+                    "hook-timeout", "native hook did not publish a heartbeat during bootstrap."));
+            }) { IsBackground = true };
+            timeout.Start();
+        }
+
+        public void Stop() => IsRunning = false;
+        public void Dispose() => IsRunning = false;
+    }
+
     /// <summary>
     /// Long-lived JSON-RPC transport: blocking read channel, captured writes, and an auto-responder
     /// that answers translate.request_cache with an all-miss result (no real App in tests).
@@ -334,7 +360,7 @@ public class PipelineHostTests
         IFrameAnnotator? annotator = null,
         string? previewMapName = null,
         Func<ReTran.Core.Llm.LlmSettings, ITranslator>? llmFactory = null,
-        Func<HookTarget, Guid, CancellationToken, Task<ICaptureSource>>? preparedHookFactory = null,
+        Func<HookTarget, Guid, int, CancellationToken, Task<ICaptureSource>>? preparedHookFactory = null,
         string? ocrShmName = null)
     {
         Func<OcrLoopOptions, ICaptureSource>? factory = sourceFactory;
@@ -1739,7 +1765,7 @@ public class PipelineHostTests
         Guid boundPermit = Guid.Empty;
         await using var host = CreateHost(
             rpc, RegistryWith(new CountingTranslator()), peer.Server,
-            preparedHookFactory: (actualTarget, actualPermit, _) =>
+            preparedHookFactory: (actualTarget, actualPermit, _, _) =>
             {
                 steps.Enqueue("bind");
                 boundTarget = actualTarget;
@@ -1779,7 +1805,7 @@ public class PipelineHostTests
         await using var host = CreateHost(
             rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
             sourceFactory: _ => { fallbackCalls++; return new FakeCaptureSource(); },
-            preparedHookFactory: (_, _, _) => throw new HookCaptureException(
+            preparedHookFactory: (_, _, _, _) => throw new HookCaptureException(
                 "consent-denied", $"permit is {denial}."));
         JsonObject parameters = HookStartParams();
         parameters["ocr"] = new JsonObject { ["det"] = "detA", ["rec"] = "recA" };
@@ -1823,7 +1849,7 @@ public class PipelineHostTests
         await using var host = CreateHost(
             new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
             sourceFactory: _ => { fallbackCalls++; return new FakeCaptureSource(); },
-            preparedHookFactory: (_, _, _) => Task.FromResult<ICaptureSource>(prepared));
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
 
         JsonNode? started = await host.StartAsync(HookStartParams(target.ProcessId, target.Hwnd, permit), CancellationToken.None);
 
@@ -1836,6 +1862,28 @@ public class PipelineHostTests
     }
 
     [Fact]
+    public async Task HookStart_NonDefaultCaptureFps_ReachesPreparedFactory()
+    {
+        int captureFps = 0;
+        var target = new HookTarget(123, 0x123);
+        var prepared = new PreparedHookSource(target);
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            preparedHookFactory: (_, _, fps, _) =>
+            {
+                captureFps = fps;
+                return Task.FromResult<ICaptureSource>(prepared);
+            });
+        JsonObject parameters = HookStartParams();
+        parameters["captureFps"] = 23;
+
+        await host.StartAsync(parameters, CancellationToken.None);
+
+        Assert.Equal(23, captureFps);
+        await host.StopAsync(null, CancellationToken.None);
+    }
+
+    [Fact]
     public async Task HookStart_LaterOcrFailure_DisposesPreparedSourceAndReleasesPermit()
     {
         var rpc = new FakeSidecarRpc();
@@ -1844,7 +1892,7 @@ public class PipelineHostTests
         var prepared = new PreparedHookSource(target);
         await using var host = CreateHost(
             rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
-            preparedHookFactory: (_, _, _) => Task.FromResult<ICaptureSource>(prepared));
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
         JsonObject parameters = HookStartParams();
         parameters["ocr"] = new JsonObject { ["det"] = "detA", ["rec"] = "recA" };
 
@@ -1872,7 +1920,7 @@ public class PipelineHostTests
                 source.Raise(TinyFrame());
                 return source;
             },
-            preparedHookFactory: async (_, _, _) =>
+            preparedHookFactory: async (_, _, _, _) =>
             {
                 entered.SetResult();
                 await release.Task;
@@ -1941,7 +1989,7 @@ public class PipelineHostTests
         var prepared = new PreparedHookSource(target);
         await using var host = CreateHost(
             new FakeSidecarRpc { NextResult = SpotResult("HELLO") }, RegistryWith(new CountingTranslator()), peer.Server,
-            preparedHookFactory: (_, _, _) => Task.FromResult<ICaptureSource>(prepared));
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
 
         await host.StartAsync(HookStartParams(process.Id, 1), CancellationToken.None);
         await Task.Delay(400, TestContext.Current.CancellationToken);
@@ -1966,6 +2014,22 @@ public class PipelineHostTests
     }
 
     [Fact]
+    public async Task HookStart_NoHeartbeatAfterFiveSeconds_PublishesTypedTimeout()
+    {
+        await using var peer = new Peer();
+        var target = new HookTarget(123, 0x123);
+        var prepared = new NoHeartbeatHookSource(target);
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), peer.Server,
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
+
+        await host.StartAsync(HookStartParams(), CancellationToken.None);
+        JsonNode? state = await WaitForNotificationAsync(peer, "pipeline.state");
+
+        Assert.Equal("capture-error:hook-timeout", state!["reason"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task HookStart_EarlyCaptureFailure_PublishesTypedReason()
     {
         await using var peer = new Peer();
@@ -1976,7 +2040,7 @@ public class PipelineHostTests
         };
         await using var host = CreateHost(
             new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), peer.Server,
-            preparedHookFactory: (_, _, _) => Task.FromResult<ICaptureSource>(prepared));
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
 
         await host.StartAsync(HookStartParams(), CancellationToken.None);
         JsonNode? state = await WaitForNotificationAsync(peer, "pipeline.state");
@@ -1996,7 +2060,7 @@ public class PipelineHostTests
         await using var host = CreateHost(
             new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), peer.Server,
             stderr: stderr, annotator: annotator, previewMapName: UniquePreviewMapName("late-hook"),
-            preparedHookFactory: (_, _, _) => Task.FromResult<ICaptureSource>(prepared));
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
         await host.StartAsync(HookStartParams(), CancellationToken.None);
         await WaitUntilAsync(() => annotator.Calls > 0, "annotation loop active");
 
@@ -2024,7 +2088,7 @@ public class PipelineHostTests
         var prepared = new PreparedHookSource(target);
         await using var host = CreateHost(
             new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), peer.Server,
-            preparedHookFactory: (_, _, _) => Task.FromResult<ICaptureSource>(prepared));
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
         await host.StartAsync(HookStartParams(), CancellationToken.None);
         await host.StopAsync(null, CancellationToken.None);
 
@@ -2043,7 +2107,7 @@ public class PipelineHostTests
         await using var host = CreateHost(
             rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
             sourceFactory: _ => { fallbackCalls++; return new FakeCaptureSource(); },
-            preparedHookFactory: (_, _, _) =>
+            preparedHookFactory: (_, _, _, _) =>
             {
                 preparedCalls++;
                 return Task.FromResult<ICaptureSource>(new PreparedHookSource(new HookTarget(1, 1)));

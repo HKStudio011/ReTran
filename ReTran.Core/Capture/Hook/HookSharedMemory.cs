@@ -330,7 +330,15 @@ internal sealed class HookSharedMemory : IDisposable
 
     private void CreateFrameMap(HookControlSnapshot snapshot)
     {
-        HookFrameMapLayout layout = HookProtocol.CreateLayout(snapshot.RequiredWidth, snapshot.RequiredHeight);
+        HookFrameMapLayout layout;
+        try
+        {
+            layout = HookProtocol.CreateLayout(snapshot.RequiredWidth, snapshot.RequiredHeight);
+        }
+        catch (InvalidDataException ex)
+        {
+            throw Protocol($"invalid required frame geometry: {ex.Message}");
+        }
         if (layout.MappingBytes != snapshot.RequiredMappingBytes)
             throw Protocol($"required mapping bytes do not match dimensions (required={snapshot.RequiredMappingBytes}, computed={layout.MappingBytes}, {snapshot.RequiredWidth}x{snapshot.RequiredHeight}).");
         int mappingBytes = checked((int)layout.MappingBytes);

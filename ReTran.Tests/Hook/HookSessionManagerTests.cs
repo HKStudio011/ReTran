@@ -29,6 +29,8 @@ public sealed class HookSessionManagerTests
         Assert.Equal(ExecutablePath, result["path"]!.GetValue<string>());
         Assert.Equal(Sha256, result["sha256"]!.GetValue<string>());
         Assert.Equal("d3d11_fixture.exe", result["displayName"]!.GetValue<string>());
+        Assert.Equal(1, h.Inspector.ReadOnlyCallCount);
+        Assert.Equal(0, h.Inspector.InjectionCallCount);
         AssertNoSideEffects(h);
     }
 
@@ -40,6 +42,8 @@ public sealed class HookSessionManagerTests
         Guid permit = await AuthorizeAsync(h);
 
         Assert.NotEqual(Guid.Empty, permit);
+        Assert.Equal(1, h.Inspector.InjectionCallCount);
+        Assert.Equal(0, h.Inspector.ReadOnlyCallCount);
         AssertNoSideEffects(h);
     }
 
@@ -484,11 +488,27 @@ public sealed class HookSessionManagerTests
         public Exception? Failure { get; set; }
         public TaskCompletionSource<HookProcessInspection>? PendingInspection { get; set; }
         public int CallCount { get; private set; }
+        public int ReadOnlyCallCount { get; private set; }
+        public int InjectionCallCount { get; private set; }
         public int NestedConsentCallCount { get; private set; }
         public int OcrMutationCount { get; private set; }
         public List<FakeProcessLease> Leases { get; } = [];
 
         public Task<HookProcessInspection> InspectAsync(
+            int processId, nint hwnd, CancellationToken ct)
+        {
+            ReadOnlyCallCount++;
+            return InspectCore(processId, hwnd, ct);
+        }
+
+        public Task<HookProcessInspection> InspectForInjectionAsync(
+            int processId, nint hwnd, CancellationToken ct)
+        {
+            InjectionCallCount++;
+            return InspectCore(processId, hwnd, ct);
+        }
+
+        private Task<HookProcessInspection> InspectCore(
             int processId, nint hwnd, CancellationToken ct)
         {
             lock (_gate)
@@ -523,6 +543,9 @@ public sealed class HookSessionManagerTests
 
     private sealed class FakeProcessLease : IHookProcessLease
     {
+        private static int _nextHandle = 2000;
+        public SafeProcessHandle Handle { get; } =
+            new((nint)Interlocked.Increment(ref _nextHandle), ownsHandle: false);
         public bool HasExited { get; set; }
         public int DisposeCount { get; private set; }
         public void Dispose() => DisposeCount++;

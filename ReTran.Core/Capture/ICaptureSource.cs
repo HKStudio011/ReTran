@@ -41,6 +41,16 @@ public interface ICaptureSource : IDisposable
 }
 
 /// <summary>
+/// Optional capture source surface for extending the first-frame wait during native bootstrap.
+/// Surface tùy chọn của capture source để kéo dài thời gian chờ frame đầu trong bootstrap native.
+/// </summary>
+public interface ICaptureFirstFrameTimeoutSource
+{
+    /// <summary>Maximum first-frame wait, including the source's bootstrap budget. Thời gian chờ frame đầu tối đa, gồm budget bootstrap của source.</summary>
+    TimeSpan FirstFrameTimeout { get; }
+}
+
+/// <summary>
 /// Optional capture source surface for reporting a terminal failure after frames have started.
 /// Surface tùy chọn của capture source để báo lỗi terminal sau khi frame đã bắt đầu.
 /// </summary>

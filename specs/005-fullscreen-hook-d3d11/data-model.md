@@ -69,8 +69,8 @@ The identity is re-read for Start. The prepared source owns a process handle so 
 | `BackendApi` | `u32` | `0=Unknown`, `1=D3D11`; other values unsupported in this feature |
 | `BackendState` | `u32` | `0=Initializing`, `1=AwaitingFrameMap`, `2=Active`, `3=ResizeRequired`, `4=Dormant`, `5=Error` |
 | `TerminalStatus` | `u32` | `0=None`, `1=UnsupportedFormat`, `2=DeviceLost`, `3=ProtocolError`, `4=BackendPanic`, `5=HookTimeout`, `6=AccessDenied`, `7=DuplicateSession` |
-| `RequiredWidth` | `u32` | Nonzero before frame-map creation; checked multiplication/allocation |
-| `RequiredHeight` | `u32` | Nonzero before frame-map creation; checked multiplication/allocation |
+| `RequiredWidth` | `u32` | Nonzero and at most 3840 before frame-map creation; checked multiplication/allocation |
+| `RequiredHeight` | `u32` | Nonzero and at most 2160 before frame-map creation; checked multiplication/allocation |
 | `FrameMapGeneration` | `u64` | Nonzero; incremented whenever a new frame mapping is required |
 | `FrameMapReady` | `u32` | `0=No`, `1=Ready`; Core sets after publishing a complete frame mapping |
 | `CoreHeartbeatQpc` | `i64` | Monotonic QPC sample from Core; reader checks freshness locally |
@@ -94,14 +94,14 @@ The identity is re-read for Start. The prepared source owns a process handle so 
 | `HeaderBytes` | `u32` | Exactly `128` |
 | `Generation` | `u64` | Matches the control `FrameMapGeneration` |
 | `Nonce` | 128 bits | Matches hook session nonce |
-| `Width` | `u32` | Current mapping capacity, nonzero |
-| `Height` | `u32` | Current mapping capacity, nonzero |
+| `Width` | `u32` | Current mapping capacity, nonzero and at most 3840 |
+| `Height` | `u32` | Current mapping capacity, nonzero and at most 2160 |
 | `Stride` | `u32` | Exactly `Width * 4` with checked arithmetic |
 | `Format` | `u32` | Exactly `1=Bgra8` |
 | `SlotCount` | `u32` | Exactly `3` |
 | `SlotHeaderBytes` | `u32` | Exactly `64` |
 | `SlotStrideBytes` | `u64` | `64 + Stride * Height`, checked and 64-byte aligned |
-| `MappingBytes` | `u64` | Exact header + three slot strides; must equal actual mapping length |
+| `MappingBytes` | `u64` | Exact header + three slot strides; must equal actual mapping length and be at most 100,000,000 bytes |
 
 All integer fields are little-endian fixed-width values. Pointer-sized values and Rust/C# bools are forbidden in the ABI. Reserved bytes must be zero.
 

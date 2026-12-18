@@ -459,6 +459,22 @@ impl Control {
             .store(state as u32, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_session_identity_for_test(&mut self, generation: u64, nonce: [u8; 16]) {
+        self.header_mut().session_generation = generation;
+        self.header_mut().session_nonce = nonce;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_capture_fps_for_test(&mut self, capture_fps: u32) {
+        self.header_mut().capture_fps = capture_fps;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_error_for_test(&self) -> HRESULT {
+        HRESULT(self.header().last_error_hresult.load(Ordering::Acquire))
+    }
+
     pub(crate) fn set_required(
         &self,
         layout: FrameMapLayout,

@@ -1,13 +1,13 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace ReTran.Core.Capture.Hook;
 
 internal interface IHookInjectionApi
 {
     int LastError { get; }
-    nint OpenProcess(uint access, bool inherit, uint processId);
     nint VirtualAllocEx(nint process, nint address, nuint size, uint type, uint protect);
     bool WriteProcessMemory(nint process, nint address, byte[] buffer, out nuint written);
     nint CreateRemoteThread(nint process, nint startAddress, nint parameter, out uint threadId);
@@ -21,12 +21,6 @@ internal interface IHookInjectionApi
 
 internal sealed class ProcessInjector : IHookInjector
 {
-    private const uint ProcessCreateThread = 0x0002;
-    private const uint ProcessVmOperation = 0x0008;
-    private const uint ProcessVmWrite = 0x0020;
-    private const uint ProcessVmRead = 0x0010;
-    private const uint ProcessQueryLimitedInformation = 0x1000;
-    private const uint Synchronize = 0x0010_0000;
     private const uint MemCommitReserve = 0x3000;
     private const uint PageReadWrite = 0x04;
     private const uint WaitObject0 = 0;
@@ -55,33 +49,40 @@ internal sealed class ProcessInjector : IHookInjector
         ArgumentNullException.ThrowIfNull(binding);
         if (!File.Exists(_dllPath)) throw Failed($"packaged hook DLL is missing: {_dllPath}");
 
+        SafeProcessHandle processHandle = binding.ProcessLease?.Handle
+            ?? throw ConsentDenied("the authorized process handle is unavailable.");
+        bool handleAdded = false;
+        try
+        {
+            processHandle.DangerousAddRef(ref handleAdded);
+        }
+        catch (ObjectDisposedException ex)
+        {
+            throw ConsentDenied("the authorized process handle is closed.", ex);
+        }
+
         byte[] pathBytes = Encoding.Unicode.GetBytes(_dllPath + "\0");
-        nint process = 0;
+        nint process = processHandle.DangerousGetHandle();
         nint remotePath = 0;
         nint thread = 0;
         bool preserveRemotePath = false;
         try
         {
-            uint access = ProcessCreateThread | ProcessVmOperation | ProcessVmWrite | ProcessVmRead
-                | ProcessQueryLimitedInformation | Synchronize;
-            process = _api.OpenProcess(access, false, (uint)binding.Permit.ProcessId);
-            if (process == 0) throw FailedLast("OpenProcess");
-
+            ValidateRemoteSideEffect(binding);
             nint kernel = _api.GetModuleHandleW("kernel32.dll");
             nint loadLibrary = kernel == 0 ? 0 : _api.GetProcAddress(kernel, "LoadLibraryW");
             if (loadLibrary == 0) throw FailedLast("LoadLibraryW address resolution");
 
             remotePath = _api.VirtualAllocEx(process, 0, (nuint)pathBytes.Length, MemCommitReserve, PageReadWrite);
             if (remotePath == 0) throw FailedLast("VirtualAllocEx");
+            ValidateRemoteSideEffect(binding);
             if (!_api.WriteProcessMemory(process, remotePath, pathBytes, out nuint written)
                 || written != (nuint)pathBytes.Length)
                 throw FailedLast("WriteProcessMemory");
 
-            // OpenProcess/allocation/write can also block. No remote thread is created until the
-            // same bound permit and current identity pass one final check at this exact boundary.
-            binding.ValidateAsync(CancellationToken.None).GetAwaiter().GetResult();
-            if (binding.IsReleased || binding.Permit.Revoked || !binding.Permit.Bound)
-                throw new HookCaptureException("consent-denied", "the bound permit changed before remote thread creation.");
+            // No remote thread is created until the same bound permit and retained identity pass
+            // one final check at this exact boundary.
+            ValidateRemoteSideEffect(binding);
             thread = _api.CreateRemoteThread(process, loadLibrary, remotePath, out _);
             if (thread == 0) throw FailedLast("CreateRemoteThread");
 
@@ -92,20 +93,50 @@ internal sealed class ProcessInjector : IHookInjector
                 // The remote thread may still read its argument. Keep that page alive until target
                 // process exit, but disable bootstrap before closing handles so a late load is dormant.
                 preserveRemotePath = true;
+                ValidateRemoteSideEffect(binding);
                 HookSharedMemory.Disable(binding.Permit.ProcessId);
                 string detail = wait == WaitTimeout ? "timed out" : $"wait failed ({wait})";
                 throw Failed($"remote LoadLibraryW {detail}.");
             }
             if (!_api.GetExitCodeThread(thread, out uint exitCode)) throw FailedLast("GetExitCodeThread");
             if (exitCode == 0) throw Failed("remote LoadLibraryW returned failure.");
+
+            ValidateRemoteSideEffect(binding);
+            if (!_api.VirtualFreeEx(process, remotePath)) throw FailedLast("VirtualFreeEx");
+            remotePath = 0;
         }
         finally
         {
             if (thread != 0) _api.CloseHandle(thread);
-            if (remotePath != 0 && !preserveRemotePath) _api.VirtualFreeEx(process, remotePath);
-            if (process != 0) _api.CloseHandle(process);
+            if (remotePath != 0 && !preserveRemotePath)
+            {
+                try
+                {
+                    ValidateRemoteSideEffect(binding);
+                    _api.VirtualFreeEx(process, remotePath);
+                }
+                catch
+                {
+                    // A denied/exited identity must not trigger another remote side effect. The
+                    // original process owns the abandoned page until its exit.
+                }
+            }
+            if (handleAdded) processHandle.DangerousRelease();
         }
     }
+
+    private static void ValidateRemoteSideEffect(HookPermitBinding binding)
+    {
+        binding.ValidateAsync(CancellationToken.None).GetAwaiter().GetResult();
+        if (binding.IsReleased || binding.Permit.Revoked || !binding.Permit.Bound
+            || binding.ProcessLease is not { } lease || lease.HasExited)
+        {
+            throw ConsentDenied("the bound permit or authorized process changed before a remote side effect.");
+        }
+    }
+
+    private static HookCaptureException ConsentDenied(string message, Exception? inner = null) =>
+        new("consent-denied", message, inner);
 
     private static HookCaptureException Failed(string message) => new("injection-failed", message);
 
@@ -116,8 +147,6 @@ internal sealed class ProcessInjector : IHookInjector
 internal sealed class Win32HookInjectionApi : IHookInjectionApi
 {
     public int LastError => Marshal.GetLastWin32Error();
-
-    public nint OpenProcess(uint access, bool inherit, uint processId) => OpenProcessNative(access, inherit, processId);
 
     public nint VirtualAllocEx(nint process, nint address, nuint size, uint type, uint protect) =>
         VirtualAllocExNative(process, address, size, type, protect);
@@ -139,10 +168,6 @@ internal sealed class Win32HookInjectionApi : IHookInjectionApi
     public nint GetModuleHandleW(string moduleName) => GetModuleHandleWNative(moduleName);
 
     public nint GetProcAddress(nint module, string procName) => GetProcAddressNative(module, procName);
-
-    [DllImport("kernel32.dll", EntryPoint = "OpenProcess", SetLastError = true)]
-    private static extern nint OpenProcessNative(
-        uint desiredAccess, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, uint processId);
 
     [DllImport("kernel32.dll", EntryPoint = "VirtualAllocEx", SetLastError = true)]
     private static extern nint VirtualAllocExNative(

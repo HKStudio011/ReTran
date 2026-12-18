@@ -18,7 +18,9 @@ use windows::{
 };
 
 use crate::{
-    control::{BackendState, Control, RequestedState, TerminalStatus, qpc, qpc_frequency},
+    control::{
+        BackendState, Control, ControlSnapshot, RequestedState, TerminalStatus, qpc, qpc_frequency,
+    },
     d3d11::{attach_frame_map, disable_after_panic, disable_session, enable_session},
 };
 
@@ -161,9 +163,7 @@ fn session_worker() {
                 control.heartbeat(qpc().unwrap_or(0));
             }
             Ok(snapshot) => {
-                if active_generation.take().is_some() {
-                    disable_session(&control, snapshot.terminal_status == TerminalStatus::None);
-                }
+                handle_inactive_snapshot(&control, &mut active_generation, &snapshot);
             }
             Err(_) => {
                 if active_generation.take().is_some() {
@@ -178,6 +178,19 @@ fn session_worker() {
         unsafe { WaitForSingleObject(control.event(), WORKER_WAIT_MS) };
     }
     disable_capture_locally(&control);
+}
+
+fn handle_inactive_snapshot(
+    control: &Arc<Control>,
+    active_generation: &mut Option<u64>,
+    snapshot: &ControlSnapshot,
+) {
+    if active_generation.take().is_some() {
+        disable_session(control, snapshot.terminal_status == TerminalStatus::None);
+    } else if snapshot.terminal_status == TerminalStatus::None {
+        // A late LoadLibrary worker can first observe an already-disabled bootstrap.
+        control.set_state(BackendState::Dormant);
+    }
 }
 
 fn disable_capture_locally(control: &Arc<Control>) {
@@ -203,6 +216,22 @@ mod tests {
 
         assert_eq!(result, 0x1234);
         assert!(disabled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn late_worker_disabled_before_first_enable_becomes_dormant() {
+        let control = Arc::new(Control::new_test(0x1234));
+        control.set_requested_for_test(RequestedState::Disabled);
+        let snapshot = control.snapshot().unwrap();
+        let mut active_generation = None;
+
+        handle_inactive_snapshot(&control, &mut active_generation, &snapshot);
+
+        assert_eq!(
+            control.snapshot().unwrap().backend_state,
+            BackendState::Dormant
+        );
+        assert_eq!(active_generation, None);
     }
 
     #[test]

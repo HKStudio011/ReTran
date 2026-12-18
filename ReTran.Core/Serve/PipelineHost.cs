@@ -43,7 +43,7 @@ public sealed class PipelineHost : IAsyncDisposable
     private readonly JsonRpcServer _server;
     private readonly TextWriter _stderr;
     private readonly Func<OcrLoopOptions, ICaptureSource>? _sourceFactory;
-    private readonly Func<HookTarget, Guid, CancellationToken, Task<ICaptureSource>>? _preparedHookFactory;
+    private readonly Func<HookTarget, Guid, int, CancellationToken, Task<ICaptureSource>>? _preparedHookFactory;
     private readonly IFrameAnnotator? _annotator;
 
     /// <summary>Annotation loop rate in fps (≤ capture fps). Tốc độ vòng ghi chú theo fps (≤ capture fps).</summary>
@@ -112,7 +112,7 @@ public sealed class PipelineHost : IAsyncDisposable
         int annotatorFps = 10,
         string? previewMapName = null,
         Func<LlmSettings, ITranslator>? llmFactory = null,
-        Func<HookTarget, Guid, CancellationToken, Task<ICaptureSource>>? preparedHookFactory = null,
+        Func<HookTarget, Guid, int, CancellationToken, Task<ICaptureSource>>? preparedHookFactory = null,
         string? ocrShmName = null)
     {
         ArgumentNullException.ThrowIfNull(registry);
@@ -204,7 +204,7 @@ public sealed class PipelineHost : IAsyncDisposable
 
                 try
                 {
-                    preparedHook = await _preparedHookFactory(hook, spec.HookPermit!.Value, ct);
+                    preparedHook = await _preparedHookFactory(hook, spec.HookPermit!.Value, spec.CaptureFps, ct);
                 }
                 catch (HookCaptureException ex)
                 {

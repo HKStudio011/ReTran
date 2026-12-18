@@ -86,7 +86,7 @@ public sealed class HookSessionManager : IDisposable
         HookProcessInspection? inspection = null;
         try
         {
-            inspection = await _inspector.InspectAsync(target.ProcessId, target.Hwnd, ct).ConfigureAwait(false);
+            inspection = await _inspector.InspectForInjectionAsync(target.ProcessId, target.Hwnd, ct).ConfigureAwait(false);
             HookProcessIdentity identity = ValidateIdentity(inspection.Identity, target);
             lock (_gate)
             {
@@ -266,16 +266,19 @@ public sealed class HookSessionManager : IDisposable
     /// </summary>
     /// <param name="target">Authorized process and window. Process và cửa sổ đã được cấp phép.</param>
     /// <param name="permitId">Nonzero permit returned by <c>hook.authorize</c>. Permit khác zero do <c>hook.authorize</c> trả về.</param>
+    /// <param name="captureFps">Native capture cadence in frames per second (1–60). Nhịp capture native theo khung hình/giây (1–60).</param>
     /// <param name="ct">Token used to cancel binding. Token để hủy binding.</param>
     /// <returns>The unstarted source owning the bound permit. Source chưa start và sở hữu permit đã bind.</returns>
     /// <exception cref="HookCaptureException">The permit or current identity is denied. Permit hoặc identity hiện tại bị từ chối.</exception>
-    public async Task<ICaptureSource> PrepareSourceAsync(HookTarget target, Guid permitId, CancellationToken ct)
+    public async Task<ICaptureSource> PrepareSourceAsync(
+        HookTarget target, Guid permitId, int captureFps, CancellationToken ct)
     {
         HookPermitBinding binding = await BindAsync(target, permitId, ct).ConfigureAwait(false);
         try
         {
             IHookInjector injector = Injector ?? throw Denied("hook injection is unavailable.");
-            return new HookCaptureSource(binding, injector);
+            return new HookCaptureSource(binding, injector,
+                static (hookTarget, fps) => new HookSharedMemory(hookTarget, fps), new HookCaptureTiming(), captureFps);
         }
         catch
         {

@@ -24,6 +24,10 @@ public readonly record struct HookFrameMapLayout(
 /// </summary>
 public static class HookProtocol
 {
+    internal const uint MaxWidth = 3840;
+    internal const uint MaxHeight = 2160;
+    internal const ulong MaxMappingBytes = 100_000_000;
+
     /// <summary>
     /// Validates a complete frame mapping header and returns its checked layout.
     /// Kiểm tra toàn bộ frame mapping header và trả về layout đã được kiểm tra.
@@ -70,12 +74,14 @@ public static class HookProtocol
 
     internal static HookFrameMapLayout CreateLayout(uint width, uint height)
     {
-        if (width == 0 || height == 0) throw Invalid("dimensions");
+        if (width == 0 || height == 0 || width > MaxWidth || height > MaxHeight)
+            throw Invalid("dimensions");
         uint stride = checked(width * 4);
         ulong payloadBytes = checked((ulong)stride * height);
         ulong slotStride = checked(64UL + payloadBytes);
         slotStride = checked(slotStride + 63) & ~63UL;
         ulong mappingBytes = checked(128UL + checked(3UL * slotStride));
+        if (mappingBytes > MaxMappingBytes) throw Invalid("mapping bytes");
         return new(width, height, stride, slotStride, mappingBytes);
     }
 

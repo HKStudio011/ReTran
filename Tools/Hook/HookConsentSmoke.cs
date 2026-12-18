@@ -557,6 +557,8 @@ internal static class Program
 
     private sealed class FakeProcessLease : IHookProcessLease
     {
+        public Microsoft.Win32.SafeHandles.SafeProcessHandle Handle { get; } =
+            new(4000, ownsHandle: false);
         public bool HasExited => false;
         public void Dispose() { }
     }

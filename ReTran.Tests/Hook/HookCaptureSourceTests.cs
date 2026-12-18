@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.MemoryMappedFiles;
 using System.Text;
 using System.Text.Json.Nodes;
+using Microsoft.Win32.SafeHandles;
 using ReTran.Core.Capture;
 using ReTran.Core.Capture.Hook;
 using Xunit;
@@ -95,6 +96,30 @@ public sealed class HookCaptureSourceTests
             using Frame resized = memory.ReadLatest()!;
             Assert.Equal(resizedPixels, resized.Pixels);
             Assert.Equal(new byte[] { 255, 0, 0, 255, 0, 255, 0, 255 }, first.Pixels[..8]);
+            control.SetBackendState(4);
+        }
+    }
+
+    [Theory]
+    [InlineData(3841, 2160)]
+    [InlineData(3840, 2161)]
+    public void Control_OversizeGeometry_ReturnsTypedProtocolErrorBeforeMapping(uint width, uint height)
+    {
+        int pid = NextPid();
+        using var memory = new HookSharedMemory(new HookTarget(pid, Hwnd));
+        using var control = NativeControl.Open(pid);
+        control.SetAwaitingFrameMap(width, height, requiredBytes: 100_000_001);
+
+        try
+        {
+            HookCaptureException ex = Assert.Throws<HookCaptureException>(() => memory.ReadLatest());
+
+            Assert.Equal("protocol-error", ex.Reason);
+            Assert.Equal(0UL, control.U64(80));
+            Assert.Equal(0u, control.U32(108));
+        }
+        finally
+        {
             control.SetBackendState(4);
         }
     }
@@ -230,6 +255,18 @@ public sealed class HookCaptureSourceTests
     }
 
     [Fact]
+    public async Task Start_NonDefaultCaptureFps_ReachesControlOffset56()
+    {
+        var h = await Harness.CreateAsync(NextPid(), expectedCaptureFps: 23);
+        h.Fake.Callback = () => h.OpenNative().SetBackendState(4);
+
+        h.Source.Start();
+
+        Assert.Equal(23u, h.OpenNative().U32(56));
+        h.Dispose();
+    }
+
+    [Fact]
     public async Task StopAndDispose_AreBoundedAndReleasePermit()
     {
         var h = await Harness.CreateAsync(NextPid());
@@ -324,9 +361,24 @@ public sealed class HookCaptureSourceTests
         Assert.Equal(0UL, control.U64(112));
         Assert.Empty(frames);
         Assert.Equal(0, api.VirtualFreeCount);
-        Assert.True(api.CloseCount >= 2);
+        Assert.True(api.CloseCount >= 1);
         Assert.Equal(0, api.FreeLibraryCalls);
+
+        // The late worker observes Disabled before its first enable and acknowledges Dormant.
+        control.SetBackendState(4);
         h.Dispose();
+        using (var probe = new Mutex(false, $@"Local\ReTran.Hook.SessionMutex.V1.{pid}"))
+        {
+            WaitUntil(() =>
+            {
+                bool free = probe.WaitOne(0);
+                if (free) probe.ReleaseMutex();
+                return free;
+            }, "late-worker cleanup retained the session mutex", timeoutSeconds: 10);
+        }
+        using var reattached = new HookSharedMemory(new HookTarget(pid, Hwnd));
+        Assert.Equal(2UL, control.U64(32));
+        control.SetBackendState(4);
     }
 
     [Fact]
@@ -360,7 +412,7 @@ public sealed class HookCaptureSourceTests
         string expected = Path.Combine(coreRoot, "native", "retran_hook.dll");
         Assert.True(Path.IsPathFullyQualified(expected));
         Assert.Equal(expected + "\0", Encoding.Unicode.GetString(api.WrittenBytes!));
-        Assert.True(api.CloseCount >= 1);
+        Assert.Equal(0, api.CloseCount);
         Assert.Equal(1, api.VirtualFreeCount);
         Assert.Equal(0, api.CreateThreadCalls);
         Assert.Equal(0, api.FreeLibraryCalls);
@@ -519,8 +571,47 @@ public sealed class HookCaptureSourceTests
 
         Assert.Equal("consent-denied", ex.Reason);
         Assert.Equal(0, api.CreateThreadCalls);
-        Assert.Equal(1, api.VirtualFreeCount);
-        Assert.True(api.CloseCount >= 1);
+        Assert.Equal(0, api.VirtualFreeCount);
+        Assert.Equal(0, api.CloseCount);
+    }
+
+    [Fact]
+    public void ProcessInjector_ExitBeforeInjection_NeverAllocatesWritesOrThreadsIntoReplacement()
+    {
+        var api = new FakeInjectionApi();
+        string coreRoot = CreatePackagedDll();
+        var injector = new ProcessInjector(api, coreRoot, TimeSpan.FromMilliseconds(10));
+        int pid = NextPid();
+        var inspector = new FakeInspector(pid);
+        using var manager = new HookSessionManager(inspector, new FakeInjector(), TimeProvider.System);
+        Guid permit = AuthorizeAsync(manager, pid).GetAwaiter().GetResult();
+        using HookPermitBinding binding = manager.BindAsync(new HookTarget(pid, Hwnd), permit, Ct).GetAwaiter().GetResult();
+        inspector.Leases[0].HasExited = true;
+
+        Assert.Throws<HookCaptureException>(() => injector.Inject(binding));
+
+        Assert.Equal(0, api.VirtualAllocCalls);
+        Assert.Equal(0, api.WriteCalls);
+        Assert.Equal(0, api.CreateThreadCalls);
+    }
+
+    [Fact]
+    public void ProcessInjector_ExitAfterAllocation_NeverWritesOrThreadsIntoReplacement()
+    {
+        var api = new FakeInjectionApi();
+        string coreRoot = CreatePackagedDll();
+        var injector = new ProcessInjector(api, coreRoot, TimeSpan.FromMilliseconds(10));
+        int pid = NextPid();
+        var inspector = new FakeInspector(pid);
+        using var manager = new HookSessionManager(inspector, new FakeInjector(), TimeProvider.System);
+        Guid permit = AuthorizeAsync(manager, pid).GetAwaiter().GetResult();
+        using HookPermitBinding binding = manager.BindAsync(new HookTarget(pid, Hwnd), permit, Ct).GetAwaiter().GetResult();
+        api.AfterAllocate = () => inspector.Leases[0].HasExited = true;
+
+        Assert.Throws<HookCaptureException>(() => injector.Inject(binding));
+
+        Assert.Equal(0, api.WriteCalls);
+        Assert.Equal(0, api.CreateThreadCalls);
     }
 
     [Fact]
@@ -640,7 +731,7 @@ public sealed class HookCaptureSourceTests
         using var manager = new HookSessionManager(inspector, injector, TimeProvider.System);
         Guid permit = await AuthorizeAsync(manager, pid);
 
-        ICaptureSource prepared = await manager.PrepareSourceAsync(new HookTarget(pid, Hwnd), permit, Ct);
+        ICaptureSource prepared = await manager.PrepareSourceAsync(new HookTarget(pid, Hwnd), permit, 10, Ct);
 
         Assert.IsType<HookCaptureSource>(prepared);
         Assert.Equal(0, injector.CallCount);
@@ -770,7 +861,8 @@ public sealed class HookCaptureSourceTests
         public int MemoryFactoryCalls { get; private set; }
 
         public static async Task<Harness> CreateAsync(
-            int pid, IHookInjector? injector = null, TimeSpan? heartbeatTimeout = null)
+            int pid, IHookInjector? injector = null, TimeSpan? heartbeatTimeout = null,
+            int expectedCaptureFps = 10)
         {
             var h = new Harness(pid, injector ?? new FakeInjector(), heartbeatTimeout);
             h.Fake = h.Injector as FakeInjector ?? new FakeInjector();
@@ -779,12 +871,13 @@ public sealed class HookCaptureSourceTests
             h.Source = new HookCaptureSource(h.Binding, h.Injector, (target, fps) =>
             {
                 h.MemoryFactoryCalls++;
+                Assert.Equal(expectedCaptureFps, fps);
                 var memory = new HookSharedMemory(target, fps);
                 h.OpenNative(); // Keep an independent view alive for post-disable assertions.
                 h.MemoryEntered?.TrySetResult();
                 h.ReleaseMemory?.Task.GetAwaiter().GetResult();
                 return memory;
-            }, h.Timing);
+            }, h.Timing, expectedCaptureFps);
             return h;
         }
 
@@ -805,6 +898,7 @@ public sealed class HookCaptureSourceTests
     {
         public int Pid { get; } = pid;
         public int CallCount { get; private set; }
+        public List<FakeLease> Leases { get; } = [];
         public HookProcessIdentity Identity { get; set; } = new(
             pid, Hwnd, @"C:\Games\Fixture\d3d11_fixture.exe",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "d3d11_fixture.exe");
@@ -812,14 +906,19 @@ public sealed class HookCaptureSourceTests
         public Task<HookProcessInspection> InspectAsync(int processId, nint hwnd, CancellationToken ct)
         {
             CallCount++;
-            return Task.FromResult(new HookProcessInspection(Identity, new FakeLease()));
+            var lease = new FakeLease();
+            Leases.Add(lease);
+            return Task.FromResult(new HookProcessInspection(Identity, lease));
         }
     }
 
     private sealed class FakeLease : IHookProcessLease
     {
+        private static int _nextHandle = 3000;
         private int _hasExited;
         private int _disposeCount;
+        public SafeProcessHandle Handle { get; } =
+            new((nint)Interlocked.Increment(ref _nextHandle), ownsHandle: false);
         public bool HasExited
         {
             get => Volatile.Read(ref _hasExited) != 0;
@@ -852,15 +951,24 @@ public sealed class HookCaptureSourceTests
         public int CloseCount { get; private set; }
         public int VirtualFreeCount { get; private set; }
         public int CreateThreadCalls { get; private set; }
+        public int VirtualAllocCalls { get; private set; }
+        public int WriteCalls { get; private set; }
         public int FreeLibraryCalls { get; }
         public byte[]? WrittenBytes { get; private set; }
+        public Action? AfterAllocate { get; set; }
         public Action? AfterWrite { get; set; }
 
-        public nint OpenProcess(uint access, bool inherit, uint processId) => ++_nextHandle;
-        public nint VirtualAllocEx(nint process, nint address, nuint size, uint type, uint protect) => ++_nextHandle;
+        public nint VirtualAllocEx(nint process, nint address, nuint size, uint type, uint protect)
+        {
+            VirtualAllocCalls++;
+            nint allocation = ++_nextHandle;
+            AfterAllocate?.Invoke();
+            return allocation;
+        }
 
         public bool WriteProcessMemory(nint process, nint address, byte[] buffer, out nuint written)
         {
+            WriteCalls++;
             WrittenBytes = buffer;
             written = WriteSucceeds ? (nuint)buffer.Length : 0;
             AfterWrite?.Invoke();

@@ -9,10 +9,14 @@ namespace ReTran.Core.Capture.Hook;
 internal interface IHookProcessInspector
 {
     Task<HookProcessInspection> InspectAsync(int processId, nint hwnd, CancellationToken ct);
+
+    Task<HookProcessInspection> InspectForInjectionAsync(int processId, nint hwnd, CancellationToken ct) =>
+        InspectAsync(processId, hwnd, ct);
 }
 
 internal interface IHookProcessLease : IDisposable
 {
+    SafeProcessHandle Handle { get; }
     bool HasExited { get; }
 }
 
@@ -41,6 +45,10 @@ internal sealed class HookProcessInspection(
 /// </summary>
 public sealed class HookProcessInspector : IHookProcessInspector
 {
+    private const uint ProcessCreateThread = 0x0002;
+    private const uint ProcessVmOperation = 0x0008;
+    private const uint ProcessVmWrite = 0x0020;
+    private const uint ProcessVmRead = 0x0010;
     private const uint ProcessQueryLimitedInformation = 0x1000;
     private const uint Synchronize = 0x00100000;
     private const uint WaitObject0 = 0;
@@ -60,15 +68,20 @@ public sealed class HookProcessInspector : IHookProcessInspector
     public async Task<HookProcessIdentity> InspectAsync(
         int processId, nint hwnd, CancellationToken ct)
     {
-        using HookProcessInspection inspection = await InspectOwnedAsync(processId, hwnd, ct).ConfigureAwait(false);
+        using HookProcessInspection inspection = await InspectOwnedAsync(processId, hwnd, ct, forInjection: false).ConfigureAwait(false);
         return inspection.Identity;
     }
 
     Task<HookProcessInspection> IHookProcessInspector.InspectAsync(
-        int processId, nint hwnd, CancellationToken ct) => InspectOwnedAsync(processId, hwnd, ct);
+        int processId, nint hwnd, CancellationToken ct) =>
+        InspectOwnedAsync(processId, hwnd, ct, forInjection: false);
+
+    Task<HookProcessInspection> IHookProcessInspector.InspectForInjectionAsync(
+        int processId, nint hwnd, CancellationToken ct) =>
+        InspectOwnedAsync(processId, hwnd, ct, forInjection: true);
 
     private static async Task<HookProcessInspection> InspectOwnedAsync(
-        int processId, nint hwnd, CancellationToken ct)
+        int processId, nint hwnd, CancellationToken ct, bool forInjection)
     {
         if (processId < 0 || hwnd == 0)
             throw Denied("PID must be nonnegative and HWND must be nonzero.");
@@ -79,7 +92,12 @@ public sealed class HookProcessInspector : IHookProcessInspector
         if (windowPid == 0 || windowPid > int.MaxValue || (processId != 0 && processId != (int)windowPid))
             throw Denied("window is dead or does not belong to the requested process.");
 
-        nint rawHandle = OpenProcess(ProcessQueryLimitedInformation | Synchronize, false, windowPid);
+        uint access = ProcessQueryLimitedInformation | Synchronize;
+        if (forInjection)
+        {
+            access |= ProcessCreateThread | ProcessVmOperation | ProcessVmWrite | ProcessVmRead;
+        }
+        nint rawHandle = OpenProcess(access, false, windowPid);
         if (rawHandle == 0)
             throw Denied($"cannot open process: {new Win32Exception(Marshal.GetLastWin32Error()).Message}");
 

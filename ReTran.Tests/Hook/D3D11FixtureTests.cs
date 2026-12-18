@@ -66,7 +66,7 @@ public sealed class D3D11FixtureTests
                 ["hwnd"] = ready.RootElement.GetProperty("hwnd").GetString(),
             }, Ct))!;
             Guid permit = Guid.Parse(authorized["permit"]!.GetValue<string>());
-            source = await manager.PrepareSourceAsync(new HookTarget(pid, hwnd), permit, Ct);
+            source = await manager.PrepareSourceAsync(new HookTarget(pid, hwnd), permit, 10, Ct);
 
             var samples = new ConcurrentQueue<Sample>();
             var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

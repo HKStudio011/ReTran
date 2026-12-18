@@ -4,6 +4,12 @@ use std::{error::Error, fmt, sync::atomic::AtomicU32};
 
 /// Shared frame ABI version.
 pub const ABI_VERSION: u32 = 1;
+/// Largest accepted frame capacity width.
+pub const MAX_FRAME_WIDTH: u32 = 3840;
+/// Largest accepted frame capacity height.
+pub const MAX_FRAME_HEIGHT: u32 = 2160;
+/// Largest accepted complete frame mapping allocation.
+pub const MAX_MAPPING_BYTES: u64 = 100_000_000;
 /// Byte size of `FrameMapHeader`.
 pub const FRAME_MAP_HEADER_BYTES: usize = 128;
 /// Byte size of `FrameSlotHeader`.
@@ -67,10 +73,10 @@ impl FrameMapLayout {
     ///
     /// # Errors
     ///
-    /// Returns an error for zero dimensions or any overflow in stride, aligned
-    /// slot stride, or total mapping-size arithmetic.
+    /// Returns an error for zero or over-cap dimensions, a mapping larger than
+    /// the allocation cap, or any overflow in layout arithmetic.
     pub fn new(width: u32, height: u32) -> Result<Self, ProtocolError> {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || width > MAX_FRAME_WIDTH || height > MAX_FRAME_HEIGHT {
             return Err(ProtocolError::InvalidMetadata("dimensions"));
         }
 
@@ -91,6 +97,9 @@ impl FrameMapLayout {
             .checked_mul(slot_stride_bytes)
             .and_then(|slots| slots.checked_add(FRAME_MAP_HEADER_BYTES as u64))
             .ok_or(ProtocolError::ArithmeticOverflow)?;
+        if mapping_bytes > MAX_MAPPING_BYTES {
+            return Err(ProtocolError::InvalidMetadata("mapping bytes"));
+        }
 
         Ok(Self {
             width,
@@ -338,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_arithmetic_is_checked() {
+    fn resize_arithmetic_and_allocation_caps_are_checked() {
         let layout = FrameMapLayout::new(2, 2).unwrap();
         assert_eq!(layout.stride, 8);
         assert_eq!(layout.slot_stride_bytes, 128);
@@ -348,14 +357,24 @@ mod tests {
             FrameMapLayout::new(0, 2),
             Err(ProtocolError::InvalidMetadata("dimensions"))
         );
-        assert_eq!(
-            FrameMapLayout::new(u32::MAX, 1),
-            Err(ProtocolError::ArithmeticOverflow)
-        );
-        assert_eq!(
-            FrameMapLayout::new(1_073_741_823, u32::MAX),
-            Err(ProtocolError::ArithmeticOverflow)
-        );
+        for (width, height) in [(3841, 2160), (3840, 2161), (u32::MAX, u32::MAX)] {
+            assert_eq!(
+                FrameMapLayout::new(width, height),
+                Err(ProtocolError::InvalidMetadata("dimensions"))
+            );
+        }
+
+        let exact_4k = FrameMapLayout::new(3840, 2160).unwrap();
+        assert_eq!(exact_4k.stride, 15_360);
+        assert_eq!(exact_4k.slot_stride_bytes, 33_177_664);
+        assert_eq!(exact_4k.mapping_bytes, 99_533_120);
+    }
+
+    #[test]
+    fn over_total_mapping_bytes_is_rejected_from_header_only() {
+        let mut bytes = golden_vector();
+        bytes[72..80].copy_from_slice(&100_000_001_u64.to_le_bytes());
+        assert!(validate_frame_map(&bytes, GENERATION, &NONCE).is_err());
     }
 
     #[test]
