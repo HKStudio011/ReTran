@@ -68,6 +68,12 @@ jobs:
       - name: Install MAUI workload
         run: dotnet workload install maui
 
+      - name: Test native hook (Rust)
+        shell: pwsh
+        run: |
+          cargo test --manifest-path "ReTran.OCR/hook/Cargo.toml" --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build and stage native hook
         working-directory: ReTran.OCR/hook
         shell: pwsh
