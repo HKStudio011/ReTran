@@ -435,7 +435,7 @@ public sealed class HookCaptureSourceTests
     [Fact]
     public async Task StopDuringReadback_WaitsForNativeQuiescenceAndBlocksLatePublication()
     {
-        var h = await Harness.CreateAsync(NextPid());
+        var h = await Harness.CreateAsync(NextPid(), heartbeatTimeout: TimeSpan.FromSeconds(10));
         h.Fake.Callback = () => h.OpenNative().SetAwaitingFrameMap(2, 2, 512);
         int frameCount = 0;
         h.Source.FrameArrived += (_, e) => { e.Frame.Dispose(); Interlocked.Increment(ref frameCount); };
@@ -475,12 +475,13 @@ public sealed class HookCaptureSourceTests
         if (acquired) probe.ReleaseMutex();
         Assert.False(acquired, "Mutex was released before native quiescence.");
         control.SetBackendState(4);
+        // Cover the production 2-second timeout plus full-suite scheduling headroom.
         WaitUntil(() =>
         {
             bool free = probe.WaitOne(0);
             if (free) probe.ReleaseMutex();
             return free;
-        }, "Cleanup owner did not release after Dormant acknowledgement.");
+        }, "Cleanup owner did not release after Dormant acknowledgement.", timeoutSeconds: 10);
     }
 
     [Fact]
@@ -725,13 +726,13 @@ public sealed class HookCaptureSourceTests
         return Guid.Parse(result["permit"]!.GetValue<string>());
     }
 
-    private static void WaitUntil(Func<bool> condition, string? message = null)
+    private static void WaitUntil(Func<bool> condition, string? message = null, int timeoutSeconds = 3)
     {
-        long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3;
+        long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * timeoutSeconds;
         while (!condition())
         {
             if (Stopwatch.GetTimestamp() >= deadline)
-                throw new TimeoutException(message ?? "Condition was not reached within three seconds.");
+                throw new TimeoutException(message ?? $"Condition was not reached within {timeoutSeconds} seconds.");
             Thread.Sleep(5);
         }
     }

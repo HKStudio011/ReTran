@@ -55,6 +55,7 @@ public sealed class PipelineHost : IAsyncDisposable
     /// <see langword="null"/> nghĩa là <see cref="PreviewProtocol.MapName"/>.
     /// </summary>
     private readonly string? _previewMapName;
+    private readonly string? _ocrShmName;
 
     private Session? _session;
 
@@ -95,6 +96,10 @@ public sealed class PipelineHost : IAsyncDisposable
     /// Factory tùy chọn bind permit và trả prepared hook source, không injection hoặc RPC lồng về App;
     /// <see langword="null"/> giữ hook Start fail-closed cho tới khi có production wiring.
     /// </param>
+    /// <param name="ocrShmName">
+    /// Optional OCR frame shared-memory name; <see langword="null"/> uses <see cref="OcrShm.Name"/>.
+    /// Tên shared memory khung OCR tùy chọn; <see langword="null"/> dùng <see cref="OcrShm.Name"/>.
+    /// </param>
     /// <exception cref="ArgumentNullException">Thrown when a non-nullable reference parameter is null. Ném khi tham số tham chiếu bắt buộc nào đó là null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="annotatorFps"/> is outside 1..60. Khi <paramref name="annotatorFps"/> ngoài khoảng 1..60.</exception>
     public PipelineHost(
@@ -107,7 +112,8 @@ public sealed class PipelineHost : IAsyncDisposable
         int annotatorFps = 10,
         string? previewMapName = null,
         Func<LlmSettings, ITranslator>? llmFactory = null,
-        Func<HookTarget, Guid, CancellationToken, Task<ICaptureSource>>? preparedHookFactory = null)
+        Func<HookTarget, Guid, CancellationToken, Task<ICaptureSource>>? preparedHookFactory = null,
+        string? ocrShmName = null)
     {
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(server);
@@ -124,6 +130,7 @@ public sealed class PipelineHost : IAsyncDisposable
         _annotator = annotator;
         _annotatorFps = annotatorFps;
         _previewMapName = previewMapName;
+        _ocrShmName = ocrShmName;
     }
 
     /// <summary>
@@ -1073,7 +1080,7 @@ public sealed class PipelineHost : IAsyncDisposable
         try
         {
             await OcrLoop.RunAsync(options, session.Source, pipeline, sink, _stderr, session.Cts.Token,
-                reason => NotifyStateOnce(session, reason));
+                reason => NotifyStateOnce(session, reason), shmName: _ocrShmName ?? OcrShm.Name);
             if (!session.StopRequested)
                 NotifyStateOnce(session, "capture-error"); // no onFatal: first call wins (a fatal reason was already sent, if any)
         }

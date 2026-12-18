@@ -334,7 +334,8 @@ public class PipelineHostTests
         IFrameAnnotator? annotator = null,
         string? previewMapName = null,
         Func<ReTran.Core.Llm.LlmSettings, ITranslator>? llmFactory = null,
-        Func<HookTarget, Guid, CancellationToken, Task<ICaptureSource>>? preparedHookFactory = null)
+        Func<HookTarget, Guid, CancellationToken, Task<ICaptureSource>>? preparedHookFactory = null,
+        string? ocrShmName = null)
     {
         Func<OcrLoopOptions, ICaptureSource>? factory = sourceFactory;
         if (factory is null && sources is not null)
@@ -348,7 +349,8 @@ public class PipelineHostTests
             };
         }
         return new PipelineHost(rpc, registry, server, stderr ?? new StringWriter(), factory, annotator,
-            previewMapName: previewMapName, llmFactory: llmFactory, preparedHookFactory: preparedHookFactory);
+            previewMapName: previewMapName, llmFactory: llmFactory, preparedHookFactory: preparedHookFactory,
+            ocrShmName: ocrShmName ?? $@"Local\ReTran.Ocr.Test.{Guid.NewGuid():N}");
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition, string what, int timeoutMs = 10_000)
