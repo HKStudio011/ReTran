@@ -424,11 +424,15 @@ impl RealSession {
         // including malformed pointer/pitch and allocation-failure paths.
         unsafe { context.Unmap(&slot.staging, 0) };
         let pixels = copy_result?;
-        self.frame_map
+        let published = self
+            .frame_map
             .as_mut()
             .ok_or(ProtocolError::InvalidMetadata("frame map"))?
             .publish(self.width, self.height, timestamp_qpc, &pixels)?;
-        self.control.record_readback(qpc().unwrap_or(timestamp_qpc));
+        if let Some(sequence) = published {
+            self.control
+                .record_readback(sequence, qpc().unwrap_or(timestamp_qpc));
+        }
         Ok(())
     }
 
@@ -473,6 +477,7 @@ struct TestBackend {
     published: Vec<Vec<u8>>,
     scheduled_hwnds: Vec<i64>,
     observed_markers: Vec<u32>,
+    present_completed_sequences: Vec<(u64, u64)>,
     schedule_count: usize,
     panic_on_present: bool,
     resize_invalidations: usize,
@@ -497,26 +502,37 @@ impl TestBackend {
             published: Vec::new(),
             scheduled_hwnds: Vec::new(),
             observed_markers: Vec::new(),
+            present_completed_sequences: Vec::new(),
             schedule_count: 0,
             panic_on_present: false,
             resize_invalidations: 0,
         }
     }
 
-    fn present(&mut self, desc_hwnd: i64, marker: u32, timestamp_qpc: i64) {
+    fn present(
+        &mut self,
+        control: &Control,
+        completed_sequence: u64,
+        desc_hwnd: i64,
+        marker: u32,
+        timestamp_qpc: i64,
+    ) {
         if self.panic_on_present {
             panic!("injected unit-test capture panic");
         }
         if !self.active || desc_hwnd != self.target_hwnd {
             return;
         }
+        self.present_completed_sequences.push((
+            completed_sequence,
+            control.present_completed_sequence_for_test(),
+        ));
         for slot in 0..READBACK_SLOTS {
             if let Ok(Some(timestamp)) = self.readback.poll_one(slot, self.query_results[slot]) {
-                if matches!(
-                    self.ring.publish(2, 2, timestamp, &self.pixels),
-                    Ok(Some(_))
-                ) {
+                if let Ok(Some(sequence)) = self.ring.publish(2, 2, timestamp, &self.pixels) {
                     self.published.push(self.pixels.clone());
+                    control.record_publication(sequence);
+                    control.record_readback(sequence, qpc().unwrap_or(timestamp));
                 }
             }
         }
@@ -727,7 +743,7 @@ fn before_present(this: *mut c_void) {
     };
     match session {
         Session::Real(session) => {
-            session.control.record_detour_call();
+            let completed_sequence = session.control.record_detour_call();
             if !session.enabled
                 || !matches!(
                     session.control.requested_state(),
@@ -753,12 +769,12 @@ fn before_present(this: *mut c_void) {
             session.present(this, &desc, started);
             session
                 .control
-                .record_present_duration(qpc().unwrap_or(started) - started);
+                .record_present_duration(completed_sequence, qpc().unwrap_or(started) - started);
             session.control.heartbeat(started);
         }
         #[cfg(test)]
         Session::Test(session) => {
-            session.control.record_detour_call();
+            let completed_sequence = session.control.record_detour_call();
             if !session.backend.active
                 || !matches!(
                     session.control.requested_state(),
@@ -779,11 +795,17 @@ fn before_present(this: *mut c_void) {
                 session.backend.active = false;
                 return;
             }
+            let started = qpc().unwrap_or(0);
             session.backend.present(
+                &session.control,
+                completed_sequence,
                 desc.OutputWindow.0 as i64,
                 desc.BufferDesc.RefreshRate.Numerator,
-                qpc().unwrap_or(0),
+                started,
             );
+            session
+                .control
+                .record_present_duration(completed_sequence, qpc().unwrap_or(started) - started);
         }
     }
 }
@@ -1613,6 +1635,33 @@ mod tests {
         let _ = swapchain.present(0, 0);
 
         with_test_session(|session| assert_eq!(session.backend.observed_markers, [41, 41]));
+    }
+
+    #[test]
+    fn PresentMetrics_PreDuringPostCapture_BindDurationToCompletedCall() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut vtable = FakeVtable::new();
+        let vtable = vtable.as_ptr();
+        let mut swapchain = FakeSwapChain::new(vtable, 0x1234, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let _detours = DetourGuard::install(vtable);
+        let control = Arc::new(Control::new_test(0x1234));
+        install_session(&control, 0x1234);
+
+        assert_eq!(control.present_completed_sequence_for_test(), 0);
+        let _ = swapchain.present(0, 0);
+        with_test_session(|session| {
+            assert_eq!(session.backend.present_completed_sequences, [(1, 0)]);
+        });
+        assert_eq!(control.present_completed_sequence_for_test(), 1);
+
+        let _ = swapchain.present(0, 0);
+        with_test_session(|session| {
+            assert_eq!(
+                session.backend.present_completed_sequences,
+                [(1, 0), (2, 1)]
+            );
+        });
+        assert_eq!(control.present_completed_sequence_for_test(), 2);
     }
 
     #[test]

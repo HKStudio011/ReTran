@@ -41,7 +41,9 @@ public sealed class HookCaptureSourceTests
         Assert.True(control.I64(88) > 0);
         Assert.Equal(0, control.I64(96));
         Assert.Equal(0, control.I32(104));
-        Assert.All(control.ReadBytes(168, 88), b => Assert.Equal(0, b));
+        Assert.Equal(0UL, control.U64(168));
+        Assert.Equal(0UL, control.U64(176));
+        Assert.All(control.ReadBytes(184, 72), b => Assert.Equal(0, b));
 
         control.SetAwaitingFrameMap(2, 2, requiredBytes: 512);
         Assert.Null(memory.ReadLatest());
@@ -117,6 +119,40 @@ public sealed class HookCaptureSourceTests
         Assert.Equal(0u, control.U32(64));
         Assert.Equal(0UL, control.U64(80));
         control.SetBackendState(4);
+    }
+
+    [Fact]
+    public void Control_MetricsExtension_ReattachAccepted()
+    {
+        int pid = NextPid();
+        var target = new HookTarget(pid, Hwnd);
+        var first = new HookSharedMemory(target);
+        using var control = NativeControl.Open(pid);
+        control.SetBackendState(4);
+        first.Dispose();
+        control.WriteU64(168, 3);
+        control.WriteU64(176, 5);
+
+        using var second = new HookSharedMemory(target);
+
+        Assert.Equal(2UL, control.U64(32));
+        Assert.Equal(0UL, control.U64(168));
+        Assert.Equal(0UL, control.U64(176));
+        control.SetBackendState(4);
+    }
+
+    [Fact]
+    public void Control_NonzeroMetricsReservedTail_IsRejected()
+    {
+        int pid = NextPid();
+        var target = new HookTarget(pid, Hwnd);
+        var first = new HookSharedMemory(target);
+        using var control = NativeControl.Open(pid);
+        control.SetBackendState(4);
+        first.Dispose();
+        control.WriteU64(184, 1);
+
+        Assert.Throws<HookCaptureException>(() => new HookSharedMemory(target));
     }
 
     [Fact]
@@ -926,6 +962,7 @@ public sealed class HookCaptureSourceTests
         public ulong U64(int offset) => _view.ReadUInt64(offset);
         public long I64(int offset) => _view.ReadInt64(offset);
         public void WriteBytes(int offset, byte[] bytes) => _view.WriteArray(offset, bytes, 0, bytes.Length);
+        public void WriteU64(int offset, ulong value) => _view.Write(offset, value);
 
         public void SetBackendState(uint state)
         {

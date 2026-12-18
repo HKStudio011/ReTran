@@ -76,6 +76,14 @@ The identity is re-read for Start. The prepared source owns a process handle so 
 | `CoreHeartbeatQpc` | `i64` | Monotonic QPC sample from Core; reader checks freshness locally |
 | `HookHeartbeatQpc` | `i64` | Monotonic QPC sample from Rust; stale heartbeat disables collection |
 | `LastErrorHResult` | `i32` | Last native failure for diagnostics; never a pointer or formatted remote string |
+| `DetourCalls` | atomic `u64` | Offset 128; incremented at detour entry, including a call that later returns before capture |
+| `CompletedReadbacks` | atomic `u64` | Offset 136; release-incremented after readback timestamp and sequence, once per successfully published frame |
+| `LastPresentDurationQpc` | atomic `i64` | Offset 144; duration payload stored before the matching completed sequence |
+| `LastCompletedReadbackQpc` | atomic `i64` | Offset 152; completion payload stored before sequence and counter publication |
+| `LastPresentCompletedSequence` | atomic `u64` | Offset 168; equals the detour call whose duration is fully stored; release-published only after duration |
+| `LastReadbackSequence` | atomic `u64` | Offset 176; equals the published frame sequence; release-published before `CompletedReadbacks` |
+
+**Timing metrics order:** store Present duration (144) → release `LastPresentCompletedSequence` (168). After complete frame publication, store readback timestamp (152) → release `LastReadbackSequence` (176) → release-increment `CompletedReadbacks` (136). Offsets 184–255 are reserved-zero. Readers acquire-check the sequence/counter on both sides of payload, require stable session/frame generations and slot metadata, discard changes, and turn sequence gaps into misses. Final detours reconcile `samples + misses + in_flight` with the final call delta; final readbacks reconcile `samples + misses` with the final completion delta.
 
 ## FrameMapHeader
 

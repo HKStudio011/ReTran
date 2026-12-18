@@ -29,19 +29,6 @@ function Test-BudgetBreach([double]$CapturePercent, [double]$TotalPercent) {
     return $CapturePercent -ge 2.0 -or $TotalPercent -ge 8.0
 }
 
-if ($SelfTest) {
-    Assert-True ((Get-Percentile @(4, 1, 3, 2) 0.50) -eq 2) 'Nearest-rank p50 self-check failed.'
-    Assert-True ((Get-Percentile @(4, 1, 3, 2) 0.95) -eq 4) 'Nearest-rank p95 self-check failed.'
-    Assert-True (Test-BudgetBreach 2.0 0.0) 'Capture threshold must be inclusive.'
-    Assert-True (Test-BudgetBreach 0.0 8.0) 'Total threshold must be inclusive.'
-    Assert-True (-not (Test-BudgetBreach 1.99 7.99)) 'Below-threshold self-check failed.'
-    $emptyFailed = $false
-    try { Get-Percentile @() 0.50 | Out-Null } catch { $emptyFailed = $true }
-    Assert-True $emptyFailed 'Empty percentile input must fail.'
-    Write-Host 'PASS: Measure-Hook deterministic self-checks'
-    exit 0
-}
-
 if (-not $IsWindows) { throw 'Measure-Hook requires Windows and the repository D3D11 fixture.' }
 
 $runDirectory = Join-Path $evidenceRoot ("perf-{0}-{1:yyyyMMdd-HHmmss}-{2}" -f $Mode.ToLowerInvariant(), [DateTimeOffset]::UtcNow, [Guid]::NewGuid().ToString('N'))
@@ -237,6 +224,7 @@ public static class ControlSampler
     private sealed class Control
     {
         public ulong Generation, FrameGeneration, Latest, Drops, Detours, Readbacks, MappingBytes;
+        public ulong LastPresentCompletedSequence, LastReadbackSequence;
         public uint Width, Height, Fps, BackendApi, BackendState, Terminal;
         public long LastDuration, LastReadback;
         public byte[] Nonce = new byte[16];
@@ -256,16 +244,29 @@ public static class ControlSampler
         using var frameMapping = MemoryMappedFile.OpenExisting(frameName, MemoryMappedFileRights.Read);
         using var frame = frameMapping.CreateViewAccessor(0, checked((long)initial.MappingBytes), MemoryMappedFileAccess.Read);
         JsonObject frameEvidence = ValidateFrameMap(frame, initial);
+        StableDetour initialDetour = null;
+        StableReadback initialReadback = null;
+        for (int attempt = 0; attempt < 50 && (initialDetour is null || initialReadback is null); attempt++)
+        {
+            initialDetour ??= ReadStableDetour(control, initial.Generation, initial.FrameGeneration);
+            initialReadback ??= ReadStableReadback(control, frame, initial.Generation, initial.FrameGeneration);
+            if (initialDetour is null || initialReadback is null) Thread.Sleep(1);
+        }
+        if (initialDetour is null || initialReadback is null)
+            throw new InvalidDataException("Could not acquire stable initial timing counters.");
+        initial.Detours = initialDetour.Calls;
+        initial.LastPresentCompletedSequence = initialDetour.Completed;
+        initial.LastDuration = initialDetour.Duration;
+        initial.Readbacks = initialReadback.Counter;
+        initial.LastReadbackSequence = initialReadback.Sequence;
+        initial.LastReadback = initialReadback.CompletedQpc;
         var processSamples = new JsonArray { ProcessJson(0, fixture, core) };
-
         var detourSamples = new JsonArray();
         var readbackSamples = new JsonArray();
         var snapshots = new JsonArray();
-        ulong lastDetour = initial.Detours;
-        ulong lastSampledCompletedDetour = initial.Detours;
-        ulong detourMissed = 0, readbackMissed = 0, readbackPairErrors = 0;
-        ulong pendingReadback = 0, lastReadback = initial.Readbacks;
-        int detourCount = 0, readbackCount = 0;
+        var detours = new DetourAccounting(initialDetour.Calls);
+        var readbacks = new ReadbackAccounting(initialReadback.Counter, initialReadback.Sequence);
+        ulong detourDiscarded = 0, readbackDiscarded = 0;
         double nextSnapshot = 0;
         var watch = Stopwatch.StartNew();
         timeBeginPeriod(1);
@@ -275,46 +276,20 @@ public static class ControlSampler
             {
                 Control current = ReadControl(control, fixturePid);
                 double elapsed = watch.Elapsed.TotalSeconds;
+                StableDetour detour = ReadStableDetour(control, initial.Generation, initial.FrameGeneration);
+                if (detour is null)
+                {
+                    if (current.LastPresentCompletedSequence > detours.AccountedCompleted) detourDiscarded++;
+                }
+                else detours.Observe(detour, detourSamples, qpcFrequency);
 
-                if (current.Detours != lastDetour)
+                StableReadback readback = ReadStableReadback(control, frame, initial.Generation, initial.FrameGeneration);
+                if (readback is null)
                 {
-                    if (current.Detours < lastDetour) throw new InvalidDataException("Detour counter regressed.");
-                    ulong completedThrough = current.Detours - 1;
-                    if (completedThrough > initial.Detours)
-                    {
-                        detourMissed += completedThrough - lastSampledCompletedDetour - 1;
-                        detourSamples.Add(new JsonObject
-                        {
-                            ["call"] = completedThrough,
-                            ["duration_qpc"] = current.LastDuration,
-                            ["duration_ms"] = current.LastDuration * 1000.0 / qpcFrequency
-                        });
-                        detourCount++;
-                        lastSampledCompletedDetour = completedThrough;
-                    }
-                    lastDetour = current.Detours;
+                    if (current.Readbacks != readbacks.LastCounter || current.LastReadbackSequence != readbacks.LastSequence)
+                        readbackDiscarded++;
                 }
-
-                if (pendingReadback != 0)
-                {
-                    if (current.Readbacks == pendingReadback)
-                    {
-                        AddReadback(frame, current, qpcFrequency, readbackSamples, ref readbackPairErrors);
-                        readbackCount++;
-                        lastReadback = pendingReadback;
-                        pendingReadback = 0;
-                    }
-                    else if (current.Readbacks > pendingReadback)
-                    {
-                        readbackMissed += current.Readbacks - pendingReadback;
-                        pendingReadback = current.Readbacks;
-                    }
-                }
-                if (pendingReadback == 0 && current.Readbacks > lastReadback)
-                {
-                    readbackMissed += current.Readbacks - lastReadback - 1;
-                    pendingReadback = current.Readbacks;
-                }
+                else readbacks.Observe(readback, readbackSamples, qpcFrequency);
 
                 if (elapsed >= nextSnapshot)
                 {
@@ -324,32 +299,42 @@ public static class ControlSampler
                 Thread.Sleep(1);
             }
 
-            Control final = ReadControl(control, fixturePid);
-            if (pendingReadback != 0 && final.Readbacks == pendingReadback)
+            Control final = null;
+            for (int attempt = 0; attempt < 50 && final is null; attempt++)
             {
-                AddReadback(frame, final, qpcFrequency, readbackSamples, ref readbackPairErrors);
-                readbackCount++;
-                lastReadback = pendingReadback;
-                pendingReadback = 0;
+                StableDetour detour = ReadStableDetour(control, initial.Generation, initial.FrameGeneration);
+                if (detour is null) { detourDiscarded++; Thread.Sleep(1); continue; }
+                detours.Observe(detour, detourSamples, qpcFrequency);
+                StableReadback readback = ReadStableReadback(control, frame, initial.Generation, initial.FrameGeneration);
+                if (readback is not null) readbacks.Observe(readback, readbackSamples, qpcFrequency);
+                Control candidate = ReadControl(control, fixturePid);
+                if (candidate.Detours == detour.Calls
+                    && candidate.LastPresentCompletedSequence == detour.Completed
+                    && candidate.Readbacks == readbacks.LastCounter
+                    && candidate.LastReadbackSequence == readbacks.LastSequence)
+                    final = candidate;
+                else Thread.Sleep(1);
             }
-            if (pendingReadback != 0) readbackMissed++;
-            else if (final.Readbacks > lastReadback) readbackMissed += final.Readbacks - lastReadback;
+            if (final is null) throw new InvalidDataException("Could not drain stable final timing counters.");
+            detours.Finish(final.Detours, final.LastPresentCompletedSequence);
+            readbacks.Finish(final.Readbacks, final.LastReadbackSequence);
             processSamples.Add(ProcessJson(watch.Elapsed.TotalSeconds, fixture, core));
             snapshots.Add(ControlJson(watch.Elapsed.TotalSeconds, final));
 
-            ulong eligibleDetours = lastDetour > initial.Detours ? lastDetour - initial.Detours - 1 : 0;
             var result = new JsonObject
             {
                 ["elapsed_seconds"] = watch.Elapsed.TotalSeconds,
                 ["qpc_frequency"] = qpcFrequency,
                 ["initial_control"] = ControlJson(0, initial),
                 ["final_control"] = ControlJson(watch.Elapsed.TotalSeconds, final),
-                ["detour_sample_count"] = detourCount,
-                ["detour_eligible_count"] = eligibleDetours,
-                ["detour_missed_count"] = detourMissed,
-                ["readback_sample_count"] = readbackCount,
-                ["readback_missed_count"] = readbackMissed,
-                ["readback_pair_errors"] = readbackPairErrors,
+                ["detour_sample_count"] = detours.Samples,
+                ["detour_missed_count"] = detours.Misses,
+                ["detour_in_flight_count"] = detours.InFlight,
+                ["detour_discarded_read_count"] = detourDiscarded,
+                ["readback_sample_count"] = readbacks.Samples,
+                ["readback_missed_count"] = readbacks.Misses,
+                ["readback_protocol_error_count"] = readbacks.ProtocolErrors,
+                ["readback_discarded_read_count"] = readbackDiscarded,
                 ["frame_mapping"] = frameEvidence
             };
             WriteJson(Path.Combine(directory, "sampler-result.json"), result);
@@ -361,31 +346,260 @@ public static class ControlSampler
         finally { timeEndPeriod(1); }
     }
 
-    private static void AddReadback(MemoryMappedViewAccessor frame, Control control, long frequency,
-        JsonArray samples, ref ulong errors)
+    private sealed class StableDetour
     {
-        // Observe slot metadata without changing slot state or retaining pixels.
+        public ulong Calls, Completed;
+        public long Duration;
+    }
+
+    private sealed class StableReadback
+    {
+        public ulong Counter, Sequence;
+        public long CompletedQpc, SubmittedQpc;
+    }
+
+    private sealed class DetourAccounting
+    {
+        private readonly ulong _initialCalls;
+        public ulong Samples, Misses, InFlight, AccountedCompleted;
+
+        public DetourAccounting(ulong initialCalls)
+        {
+            _initialCalls = initialCalls;
+            AccountedCompleted = initialCalls;
+        }
+
+        public void Observe(StableDetour value, JsonArray samples, long frequency)
+        {
+            if (value.Calls < value.Completed) throw new InvalidDataException("Completed detour exceeds detour calls.");
+            if (value.Completed <= _initialCalls || value.Completed == AccountedCompleted) return;
+            if (value.Completed < AccountedCompleted) throw new InvalidDataException("Detour completion regressed.");
+            ulong delta = value.Completed - AccountedCompleted;
+            if (delta > 1) Misses += delta - 1;
+            if (value.Duration < 0) throw new InvalidDataException("Negative detour duration.");
+            samples.Add(new JsonObject
+            {
+                ["call"] = value.Completed,
+                ["duration_qpc"] = value.Duration,
+                ["duration_ms"] = value.Duration * 1000.0 / frequency
+            });
+            Samples++;
+            AccountedCompleted = value.Completed;
+        }
+
+        public void Finish(ulong finalCalls, ulong finalCompleted)
+        {
+            if (finalCalls < _initialCalls || finalCompleted > finalCalls)
+                throw new InvalidDataException("Invalid final detour counters.");
+            ulong completedForWindow = Math.Max(finalCompleted, _initialCalls);
+            if (completedForWindow != AccountedCompleted)
+                throw new InvalidDataException("Final detour completion was not drained.");
+            InFlight = finalCalls - completedForWindow;
+            if (Samples + Misses + InFlight != finalCalls - _initialCalls)
+                throw new InvalidDataException("Detour samples + misses + in-flight do not reconcile with final calls.");
+        }
+    }
+
+    private sealed class ReadbackAccounting
+    {
+        private readonly ulong _initialCounter;
+        public ulong Samples, Misses, ProtocolErrors, LastCounter, LastSequence;
+
+        public ReadbackAccounting(ulong initialCounter, ulong initialSequence)
+        {
+            _initialCounter = initialCounter;
+            LastCounter = initialCounter;
+            LastSequence = initialSequence;
+        }
+
+        public void Observe(StableReadback value, JsonArray samples, long frequency)
+        {
+            if (value.Counter < LastCounter || value.Sequence < LastSequence)
+                throw new InvalidDataException("Readback counters regressed.");
+            if (value.Counter == LastCounter)
+            {
+                if (value.Sequence != LastSequence)
+                {
+                    ProtocolErrors++;
+                    LastSequence = value.Sequence;
+                }
+                return;
+            }
+
+            ulong counterDelta = value.Counter - LastCounter;
+            ulong sequenceDelta = value.Sequence - LastSequence;
+            if (counterDelta != sequenceDelta)
+            {
+                Misses += counterDelta;
+                ProtocolErrors++;
+                LastCounter = value.Counter;
+                LastSequence = value.Sequence;
+                return;
+            }
+            if (counterDelta > 1) Misses += counterDelta - 1;
+            if (value.SubmittedQpc < 0 || value.CompletedQpc < value.SubmittedQpc)
+                throw new InvalidDataException("Invalid coherent readback timestamps.");
+            samples.Add(new JsonObject
+            {
+                ["readback"] = value.Counter,
+                ["sequence"] = value.Sequence,
+                ["submitted_qpc"] = value.SubmittedQpc,
+                ["completed_qpc"] = value.CompletedQpc,
+                ["latency_ms"] = (value.CompletedQpc - value.SubmittedQpc) * 1000.0 / frequency
+            });
+            Samples++;
+            LastCounter = value.Counter;
+            LastSequence = value.Sequence;
+        }
+
+        public void Finish(ulong finalCounter, ulong finalSequence)
+        {
+            if (finalCounter != LastCounter || finalSequence != LastSequence)
+                throw new InvalidDataException("Final readback counters were not drained.");
+            if (Samples + Misses != finalCounter - _initialCounter)
+                throw new InvalidDataException("Readback samples + misses do not reconcile with final completions.");
+        }
+    }
+
+    private static ulong AcquireU64(MemoryMappedViewAccessor view, int offset)
+    {
+        ulong value = view.ReadUInt64(offset);
+        Thread.MemoryBarrier();
+        return value;
+    }
+
+    private static bool SessionMatches(MemoryMappedViewAccessor view, ulong generation, ulong frameGeneration) =>
+        view.ReadUInt64(32) == generation && view.ReadUInt64(80) == frameGeneration;
+
+    private static StableDetour ReadStableDetour(
+        MemoryMappedViewAccessor view, ulong generation, ulong frameGeneration, Action afterPayload = null)
+    {
+        ulong sequenceBefore = AcquireU64(view, 168);
+        if (!SessionMatches(view, generation, frameGeneration)) return null;
+        long durationBefore = view.ReadInt64(144);
+        afterPayload?.Invoke();
+        ulong callsBefore = view.ReadUInt64(128);
+        long durationAfter = view.ReadInt64(144);
+        ulong sequenceAfter = AcquireU64(view, 168);
+        ulong callsAfter = view.ReadUInt64(128);
+        if (sequenceBefore != sequenceAfter || durationBefore != durationAfter || callsBefore != callsAfter
+            || !SessionMatches(view, generation, frameGeneration)) return null;
+        return new StableDetour { Calls = callsAfter, Completed = sequenceAfter, Duration = durationAfter };
+    }
+
+    private static StableReadback ReadStableReadback(
+        MemoryMappedViewAccessor control, MemoryMappedViewAccessor frame,
+        ulong generation, ulong frameGeneration, Action afterPayload = null)
+    {
+        ulong counterBefore = AcquireU64(control, 136);
+        ulong sequenceBefore = AcquireU64(control, 176);
+        if (counterBefore == 0 || counterBefore != sequenceBefore
+            || !SessionMatches(control, generation, frameGeneration)) return null;
+        long completedBefore = control.ReadInt64(152);
+        if (!TryReadSubmitted(frame, sequenceBefore, out long submitted)) return null;
+        afterPayload?.Invoke();
+        long completedAfter = control.ReadInt64(152);
+        ulong sequenceAfter = AcquireU64(control, 176);
+        ulong counterAfter = AcquireU64(control, 136);
+        if (!TryReadSubmitted(frame, sequenceBefore, out long submittedAfter)
+            || submitted != submittedAfter || completedBefore != completedAfter
+            || sequenceBefore != sequenceAfter || counterBefore != counterAfter
+            || counterAfter != sequenceAfter || !SessionMatches(control, generation, frameGeneration)) return null;
+        return new StableReadback
+        {
+            Counter = counterAfter, Sequence = sequenceAfter,
+            CompletedQpc = completedAfter, SubmittedQpc = submittedAfter
+        };
+    }
+
+    private static bool TryReadSubmitted(MemoryMappedViewAccessor frame, ulong sequence, out long submitted)
+    {
         ulong slotStride = frame.ReadUInt64(64);
-        bool found = false;
         for (int slot = 0; slot < 3; slot++)
         {
             long offset = checked(128L + (long)slotStride * slot);
-            if (frame.ReadUInt64(offset) != control.Latest) continue;
-            long submitted = frame.ReadInt64(offset + 32);
-            double latency = (control.LastReadback - submitted) * 1000.0 / frequency;
-            if (submitted < 0 || latency < 0) { errors++; return; }
-            samples.Add(new JsonObject
-            {
-                ["readback"] = control.Readbacks,
-                ["sequence"] = control.Latest,
-                ["submitted_qpc"] = submitted,
-                ["completed_qpc"] = control.LastReadback,
-                ["latency_ms"] = latency
-            });
-            found = true;
-            break;
+            if (frame.ReadUInt64(offset) != sequence) continue;
+            submitted = frame.ReadInt64(offset + 32);
+            return frame.ReadUInt64(offset) == sequence;
         }
-        if (!found) errors++;
+        submitted = 0;
+        return false;
+    }
+
+    public static void RunSelfTests()
+    {
+        static void Require(bool condition, string message)
+        {
+            if (!condition) throw new InvalidDataException(message);
+        }
+
+        var detour = new DetourAccounting(0);
+        var detourJson = new JsonArray();
+        detour.Observe(new StableDetour { Calls = 0, Completed = 0 }, detourJson, 10_000_000);
+        detour.Observe(new StableDetour { Calls = 1, Completed = 0 }, detourJson, 10_000_000);
+        Require(detour.Samples == 0, "During-capture detour was sampled before completion.");
+        detour.Observe(new StableDetour { Calls = 1, Completed = 1, Duration = 25 }, detourJson, 10_000_000);
+        detour.Observe(new StableDetour { Calls = 1, Completed = 1, Duration = 25 }, detourJson, 10_000_000);
+        detour.Finish(2, 1);
+        Require(detour.Samples == 1 && detour.Misses == 0 && detour.InFlight == 1,
+            "Pre/during/post or tail in-flight detour accounting failed.");
+
+        var detourGap = new DetourAccounting(0);
+        detourGap.Observe(new StableDetour { Calls = 3, Completed = 3, Duration = 30 }, new JsonArray(), 10_000_000);
+        detourGap.Finish(3, 3);
+        Require(detourGap.Samples == 1 && detourGap.Misses == 2 && detourGap.InFlight == 0,
+            "Detour sequence gaps were not explicit misses.");
+
+        using (var mapping = MemoryMappedFile.CreateNew(null, 256))
+        using (var view = mapping.CreateViewAccessor(0, 256, MemoryMappedFileAccess.ReadWrite))
+        {
+            view.Write(32, 7UL); view.Write(80, 1UL); view.Write(128, 1UL);
+            view.Write(144, 42L); view.Write(168, 1UL);
+            StableDetour changed = ReadStableDetour(view, 7, 1, () => view.Write(168, 2UL));
+            Require(changed is null, "Detour sequence change during payload read was accepted.");
+        }
+
+        var duplicate = new ReadbackAccounting(0, 0);
+        var readbackJson = new JsonArray();
+        duplicate.Observe(new StableReadback { Counter = 1, Sequence = 1, SubmittedQpc = 100, CompletedQpc = 150 }, readbackJson, 10_000_000);
+        duplicate.Observe(new StableReadback { Counter = 2, Sequence = 1, SubmittedQpc = 100, CompletedQpc = 200 }, readbackJson, 10_000_000);
+        duplicate.Finish(2, 1);
+        Require(duplicate.Samples == 1 && duplicate.Misses == 1 && duplicate.ProtocolErrors == 1,
+            "Duplicate readback completion was accepted or accounting drifted.");
+
+        var readbackGap = new ReadbackAccounting(0, 0);
+        readbackGap.Observe(new StableReadback { Counter = 3, Sequence = 3, SubmittedQpc = 100, CompletedQpc = 150 }, new JsonArray(), 10_000_000);
+        readbackGap.Finish(3, 3);
+        Require(readbackGap.Samples == 1 && readbackGap.Misses == 2 && readbackGap.ProtocolErrors == 0,
+            "Readback sequence gaps were not explicit misses.");
+
+        using (var controlMapping = MemoryMappedFile.CreateNew(null, 256))
+        using (var control = controlMapping.CreateViewAccessor(0, 256, MemoryMappedFileAccess.ReadWrite))
+        using (var frameMapping = MemoryMappedFile.CreateNew(null, 512))
+        using (var frame = frameMapping.CreateViewAccessor(0, 512, MemoryMappedFileAccess.ReadWrite))
+        {
+            frame.Write(64, 128UL); frame.Write(128, 1UL); frame.Write(128 + 32, 100L);
+            void Reset()
+            {
+                control.Write(32, 7UL); control.Write(80, 1UL);
+                control.Write(136, 1UL); control.Write(152, 150L); control.Write(176, 1UL);
+            }
+            Reset();
+            StableReadback valid = ReadStableReadback(control, frame, 7, 1);
+            Require(valid is not null && valid.CompletedQpc - valid.SubmittedQpc == 50,
+                "Stable readback fixture was rejected.");
+            Require(ReadStableReadback(control, frame, 7, 1, () => control.Write(152, 151L)) is null,
+                "Readback timestamp change was accepted.");
+            Reset();
+            Require(ReadStableReadback(control, frame, 7, 1, () => control.Write(136, 2UL)) is null,
+                "Readback counter change was accepted.");
+            Reset();
+            Require(ReadStableReadback(control, frame, 7, 1, () => control.Write(176, 2UL)) is null,
+                "Readback sequence change was accepted.");
+            Reset();
+            Require(ReadStableReadback(control, frame, 7, 1, () => control.Write(32, 8UL)) is null,
+                "Readback generation change was accepted.");
+        }
     }
 
     private static Control ReadControl(MemoryMappedViewAccessor view, int pid)
@@ -396,6 +610,8 @@ public static class ControlSampler
         if (Encoding.ASCII.GetString(b, 0, 8) != "RTHKCTL1" || BitConverter.ToUInt32(b, 8) != 1
             || BitConverter.ToUInt32(b, 12) != ControlBytes || BitConverter.ToUInt32(b, 16) != (uint)pid)
             throw new InvalidDataException("Control ABI validation failed.");
+        if (b.AsSpan(184, 72).IndexOfAnyExcept((byte)0) >= 0)
+            throw new InvalidDataException("Control metrics reserved tail is nonzero.");
         var c = new Control
         {
             Generation = BitConverter.ToUInt64(b, 32), Fps = BitConverter.ToUInt32(b, 56),
@@ -405,7 +621,9 @@ public static class ControlSampler
             Latest = BitConverter.ToUInt64(b, 112), Drops = BitConverter.ToUInt64(b, 120),
             Detours = BitConverter.ToUInt64(b, 128), Readbacks = BitConverter.ToUInt64(b, 136),
             LastDuration = BitConverter.ToInt64(b, 144), LastReadback = BitConverter.ToInt64(b, 152),
-            MappingBytes = BitConverter.ToUInt64(b, 160)
+            MappingBytes = BitConverter.ToUInt64(b, 160),
+            LastPresentCompletedSequence = BitConverter.ToUInt64(b, 168),
+            LastReadbackSequence = BitConverter.ToUInt64(b, 176)
         };
         Array.Copy(b, 40, c.Nonce, 0, 16);
         return c;
@@ -445,7 +663,9 @@ public static class ControlSampler
         ["latest_published_sequence"] = c.Latest, ["dropped_capture_ticks"] = c.Drops,
         ["detour_calls"] = c.Detours, ["completed_readbacks"] = c.Readbacks,
         ["last_present_duration_qpc"] = c.LastDuration, ["last_completed_readback_qpc"] = c.LastReadback,
-        ["required_mapping_bytes"] = c.MappingBytes
+        ["required_mapping_bytes"] = c.MappingBytes,
+        ["last_present_completed_sequence"] = c.LastPresentCompletedSequence,
+        ["last_readback_sequence"] = c.LastReadbackSequence
     };
 
     private static JsonObject ProcessJson(double elapsed, Process fixture, Process core)
@@ -469,6 +689,22 @@ public static class ControlSampler
         File.WriteAllText(path, value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 }
 '@
+
+if ($SelfTest) {
+    Assert-True ((Get-Percentile @(4, 1, 3, 2) 0.50) -eq 2) 'Nearest-rank p50 self-check failed.'
+    Assert-True ((Get-Percentile @(4, 1, 3, 2) 0.95) -eq 4) 'Nearest-rank p95 self-check failed.'
+    Assert-True (Test-BudgetBreach 2.0 0.0) 'Capture threshold must be inclusive.'
+    Assert-True (Test-BudgetBreach 0.0 8.0) 'Total threshold must be inclusive.'
+    Assert-True (-not (Test-BudgetBreach 1.99 7.99)) 'Below-threshold self-check failed.'
+    $emptyFailed = $false
+    try { Get-Percentile @() 0.50 | Out-Null } catch { $emptyFailed = $true }
+    Assert-True $emptyFailed 'Empty percentile input must fail.'
+    $references = @(Get-ChildItem -LiteralPath (Join-Path $PSHOME 'ref') -Filter '*.dll').FullName
+    Add-Type -TypeDefinition $samplerSource -Language CSharp -ReferencedAssemblies $references
+    [ControlSampler]::RunSelfTests()
+    Write-Host 'PASS: Measure-Hook deterministic self-checks'
+    exit 0
+}
 
 try {
     $fixtureExe = Join-Path $repoRoot 'ReTran.OCR\hook\target\release\d3d11_fixture.exe'
@@ -652,9 +888,8 @@ try {
     $dropDelta = $final.dropped_capture_ticks - $initial.dropped_capture_ticks
     Assert-Measurement 'window.exact_60_seconds' ($sampler.elapsed_seconds -ge 60 -and $sampler.elapsed_seconds -lt 61) $sampler.elapsed_seconds
     Assert-Measurement 'hook.actual_detours_and_readbacks' ($detourDelta -gt 0 -and $readbackDelta -gt 0 -and $final.terminal_status -eq 0) @{ detours = $detourDelta; readbacks = $readbackDelta; terminal = $final.terminal_status }
-    $detourCoverage = $(if ($sampler.detour_eligible_count -gt 0) { $sampler.detour_sample_count / $sampler.detour_eligible_count } else { 0 })
-    Assert-Measurement 'detour.control_sample_coverage' ($detourCoverage -ge 0.99 -and $sampler.detour_sample_count + $sampler.detour_missed_count -eq $sampler.detour_eligible_count -and $detours.samples.Count -gt 0) @{ samples = $sampler.detour_sample_count; eligible = $sampler.detour_eligible_count; missed = $sampler.detour_missed_count; coverage = $detourCoverage }
-    Assert-Measurement 'readback.complete_control_samples' ($sampler.readback_missed_count -eq 0 -and $sampler.readback_pair_errors -eq 0 -and $readbacks.samples.Count -eq $readbackDelta) @{ samples = $readbacks.samples.Count; readbacks = $readbackDelta; missed = $sampler.readback_missed_count; pair_errors = $sampler.readback_pair_errors }
+    Assert-Measurement 'detour.coherent_final_accounting' ($sampler.detour_sample_count -gt 0 -and $detours.samples.Count -eq $sampler.detour_sample_count -and $sampler.detour_sample_count + $sampler.detour_missed_count + $sampler.detour_in_flight_count -eq $detourDelta) @{ samples = $sampler.detour_sample_count; missed = $sampler.detour_missed_count; in_flight = $sampler.detour_in_flight_count; final_calls = $detourDelta; discarded_reads = $sampler.detour_discarded_read_count }
+    Assert-Measurement 'readback.coherent_final_accounting' ($sampler.readback_protocol_error_count -eq 0 -and $readbacks.samples.Count -eq $sampler.readback_sample_count -and $sampler.readback_sample_count + $sampler.readback_missed_count -eq $readbackDelta) @{ samples = $sampler.readback_sample_count; readbacks = $readbackDelta; missed = $sampler.readback_missed_count; protocol_errors = $sampler.readback_protocol_error_count; discarded_reads = $sampler.readback_discarded_read_count }
     Assert-Measurement 'process.cpu_boundaries_cover_window' ($processSamples.Count -eq 2 -and $processSamples[-1].elapsed_seconds -ge 60) $processSamples.Count
     Assert-Measurement 'resource.samples_present' ($resourceSamples.Count -ge 2) $resourceSamples.Count
 
@@ -709,8 +944,8 @@ try {
         'The measured CPU total is fixture + Core harness only, not App + Core + real sidecar and not the gaming + streaming budget total.',
         'No real OCR sidecar, external provider, OBS, streaming, screenshots or exclusive mode was used.',
         'Detour duration is native QPC wall time for capture work before the original Present, not CPU time and not original Present duration.',
-        'Readback latency is submission QPC to native completion after Map/copy/publication; the sampler reads control data without consuming frames.',
-        'Detour percentiles use completed detours followed by another observed Present start; eligible calls with no observed duration are counted as missed and coverage must be at least 99%. FPS uses all detour-call deltas.',
+        'Readback latency is submission QPC to native completion after Map/copy/publication. Counter, LastReadbackSequence, completion QPC, session and slot sequence must remain coherent across two reads; changes are discarded/retried.',
+        'Detour samples require a stable LastPresentCompletedSequence before/after duration. Final calls reconcile exactly as samples + misses + in-flight; missed completions are never hidden by a coverage threshold.',
         'Baseline FPS is a separate fixed-frame unhooked process and includes final report/close; it is not a simultaneous before/after measurement.',
         'GPU values are Windows GPU Process Memory counters summed across PID/LUID instances; missing instances are unavailable, never zero.',
         'Measurement controller, build, baseline and GPU sampler processes are excluded from attributed CPU; background machine load was not controlled.'
@@ -743,8 +978,8 @@ try {
         }
         latency_ms = [ordered]@{
             percentile_method = 'nearest-rank over observed actual control-data samples'
-            detour = [ordered]@{ count = $detourMs.Count; eligible = $sampler.detour_eligible_count; coverage_percent = 100.0 * $detourCoverage; p50 = (Get-Percentile $detourMs 0.50); p95 = (Get-Percentile $detourMs 0.95); missed = $sampler.detour_missed_count }
-            readback = [ordered]@{ count = $readbackMs.Count; p50 = (Get-Percentile $readbackMs 0.50); p95 = (Get-Percentile $readbackMs 0.95); missed = $sampler.readback_missed_count; pair_errors = $sampler.readback_pair_errors }
+            detour = [ordered]@{ count = $detourMs.Count; p50 = (Get-Percentile $detourMs 0.50); p95 = (Get-Percentile $detourMs 0.95); missed = $sampler.detour_missed_count; in_flight = $sampler.detour_in_flight_count; discarded_reads = $sampler.detour_discarded_read_count }
+            readback = [ordered]@{ count = $readbackMs.Count; p50 = (Get-Percentile $readbackMs 0.50); p95 = (Get-Percentile $readbackMs 0.95); missed = $sampler.readback_missed_count; protocol_errors = $sampler.readback_protocol_error_count; discarded_reads = $sampler.readback_discarded_read_count }
         }
         drops = [ordered]@{ dropped_capture_ticks = $dropDelta; initial = $initial.dropped_capture_ticks; final = $final.dropped_capture_ticks }
         fps = [ordered]@{ baseline_unhooked = $baselineFps; hooked_detour_calls = $hookedFps; delta_percent = $fpsDeltaPercent; baseline_method = $baselineResult.note; core_delivered_frames = $harnessFinal.frames; core_elapsed_seconds = $harnessFinal.elapsed_seconds }

@@ -181,7 +181,9 @@ struct ControlHeader {
     last_present_duration_qpc: AtomicI64,
     last_completed_readback_qpc: AtomicI64,
     required_mapping_bytes: u64,
-    reserved: [u8; 88],
+    last_present_completed_sequence: AtomicU64,
+    last_readback_sequence: AtomicU64,
+    reserved: [u8; 72],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -252,7 +254,9 @@ impl Control {
                 last_present_duration_qpc: AtomicI64::new(0),
                 last_completed_readback_qpc: AtomicI64::new(0),
                 required_mapping_bytes: 0,
-                reserved: [0; 88],
+                last_present_completed_sequence: AtomicU64::new(0),
+                last_readback_sequence: AtomicU64::new(0),
+                reserved: [0; 72],
             });
         }
         Self {
@@ -522,8 +526,8 @@ impl Control {
             .store(hresult.0, Ordering::Release);
     }
 
-    pub(crate) fn record_detour_call(&self) {
-        self.header().detour_calls.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn record_detour_call(&self) -> u64 {
+        self.header().detour_calls.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     pub(crate) fn record_drop(&self) {
@@ -538,18 +542,64 @@ impl Control {
             .store(sequence, Ordering::Release);
     }
 
-    pub(crate) fn record_readback(&self, timestamp_qpc: i64) {
-        let header = self.header();
-        header.completed_readbacks.fetch_add(1, Ordering::Relaxed);
-        header
-            .last_completed_readback_qpc
-            .store(timestamp_qpc, Ordering::Release);
+    pub(crate) fn record_readback(&self, sequence: u64, timestamp_qpc: i64) {
+        self.record_readback_inner(
+            sequence,
+            timestamp_qpc,
+            #[cfg(test)]
+            &mut || {},
+        );
     }
 
-    pub(crate) fn record_present_duration(&self, duration_qpc: i64) {
-        self.header()
+    fn record_readback_inner(
+        &self,
+        sequence: u64,
+        timestamp_qpc: i64,
+        #[cfg(test)] after_metadata: &mut dyn FnMut(),
+    ) {
+        let header = self.header();
+        header
+            .last_completed_readback_qpc
+            .store(timestamp_qpc, Ordering::Relaxed);
+        header
+            .last_readback_sequence
+            .store(sequence, Ordering::Release);
+        #[cfg(test)]
+        after_metadata();
+        header.completed_readbacks.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn record_present_duration(&self, sequence: u64, duration_qpc: i64) {
+        self.record_present_duration_inner(
+            sequence,
+            duration_qpc,
+            #[cfg(test)]
+            &mut || {},
+        );
+    }
+
+    fn record_present_duration_inner(
+        &self,
+        sequence: u64,
+        duration_qpc: i64,
+        #[cfg(test)] after_payload: &mut dyn FnMut(),
+    ) {
+        let header = self.header();
+        header
             .last_present_duration_qpc
-            .store(duration_qpc, Ordering::Release);
+            .store(duration_qpc, Ordering::Relaxed);
+        #[cfg(test)]
+        after_payload();
+        header
+            .last_present_completed_sequence
+            .store(sequence, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn present_completed_sequence_for_test(&self) -> u64 {
+        self.header()
+            .last_present_completed_sequence
+            .load(Ordering::Acquire)
     }
 
     pub(crate) fn heartbeat(&self, timestamp_qpc: i64) {
@@ -981,7 +1031,16 @@ mod tests {
         assert_eq!(offset_of!(ControlHeader, last_present_duration_qpc), 144);
         assert_eq!(offset_of!(ControlHeader, last_completed_readback_qpc), 152);
         assert_eq!(offset_of!(ControlHeader, required_mapping_bytes), 160);
-        assert_eq!(offset_of!(ControlHeader, reserved), 168);
+        assert_eq!(
+            offset_of!(ControlHeader, last_present_completed_sequence),
+            168
+        );
+        assert_eq!(offset_of!(ControlHeader, last_readback_sequence), 176);
+        assert_eq!(offset_of!(ControlHeader, reserved), 184);
+        assert_eq!(
+            size_of::<ControlHeader>() - offset_of!(ControlHeader, reserved),
+            72
+        );
         assert_eq!(
             [BackendApi::Unknown as u32, BackendApi::D3d11 as u32],
             [0, 1]
@@ -1018,6 +1077,101 @@ mod tests {
             ],
             [0, 1, 2, 3, 4, 5, 6, 7]
         );
+    }
+
+    #[test]
+    fn present_duration_releases_completed_sequence_after_payload() {
+        let control = Control::new_test(0x1234);
+        let sequence = control.record_detour_call();
+        assert_eq!(sequence, 1);
+        assert_eq!(
+            control
+                .header()
+                .last_present_completed_sequence
+                .load(Ordering::Acquire),
+            0
+        );
+
+        control.record_present_duration_inner(sequence, 123, &mut || {
+            assert_eq!(
+                control
+                    .header()
+                    .last_present_duration_qpc
+                    .load(Ordering::Acquire),
+                123
+            );
+            assert_eq!(
+                control
+                    .header()
+                    .last_present_completed_sequence
+                    .load(Ordering::Acquire),
+                0
+            );
+        });
+
+        assert_eq!(
+            control
+                .header()
+                .last_present_completed_sequence
+                .load(Ordering::Acquire),
+            1
+        );
+        assert!(control.header().reserved.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn readback_releases_sequence_and_counter_after_timestamp() {
+        let control = Control::new_test(0x1234);
+        control.record_readback_inner(7, 456, &mut || {
+            assert_eq!(
+                control
+                    .header()
+                    .last_completed_readback_qpc
+                    .load(Ordering::Acquire),
+                456
+            );
+            assert_eq!(
+                control
+                    .header()
+                    .last_readback_sequence
+                    .load(Ordering::Acquire),
+                7
+            );
+            assert_eq!(
+                control.header().completed_readbacks.load(Ordering::Acquire),
+                0
+            );
+        });
+
+        assert_eq!(
+            control
+                .header()
+                .last_readback_sequence
+                .load(Ordering::Acquire),
+            7
+        );
+        assert_eq!(
+            control.header().completed_readbacks.load(Ordering::Acquire),
+            1
+        );
+        assert!(control.header().reserved.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn metrics_extension_keeps_only_tail_reserved() {
+        let mut control = Control::new_test(0x1234);
+        control
+            .header()
+            .last_present_completed_sequence
+            .store(3, Ordering::Release);
+        control
+            .header()
+            .last_readback_sequence
+            .store(5, Ordering::Release);
+        assert!(control.snapshot().is_ok());
+
+        control.header_mut().reserved[0] = 1;
+        assert!(control.snapshot().is_err());
     }
 
     #[test]

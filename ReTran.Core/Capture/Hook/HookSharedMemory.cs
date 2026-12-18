@@ -422,7 +422,7 @@ internal sealed class HookSharedMemory : IDisposable
         uint fps = U32(bytes, 56);
         byte[] nonce = bytes.AsSpan(40, 16).ToArray();
         if (generation == 0 || fps is < 1 or > 60 || nonce.All(b => b == 0)) throw Protocol("control session.");
-        if (bytes.AsSpan(168, 88).IndexOfAnyExcept((byte)0) >= 0) throw Protocol("control reserved bytes.");
+        if (bytes.AsSpan(184, 72).IndexOfAnyExcept((byte)0) >= 0) throw Protocol("control reserved bytes.");
         return new(requested, generation, nonce, fps, U32(bytes, 60), backend, terminal,
             U32(bytes, 72), U32(bytes, 76), U64(bytes, 80), ready,
             I64(bytes, 88), I64(bytes, 96), I32(bytes, 104), U64(bytes, 160), U64(bytes, 112));

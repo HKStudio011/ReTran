@@ -51,9 +51,19 @@ The mutex prevents two active ReTran capture sessions in one game process. A loa
 | 144 | Last Present duration QPC | `i64` |
 | 152 | Last completed readback QPC | `i64` |
 | 160 | Required mapping bytes | `u64` |
-| 168 | Reserved zero | 88 bytes |
+| 168 | Last Present completed sequence | atomic `u64` |
+| 176 | Last readback sequence | atomic `u64` |
+| 184 | Reserved zero | 72 bytes |
 
 Enum values are defined in `data-model.md`. QPC values come from `QueryPerformanceCounter` / `Stopwatch.GetTimestamp`; each side measures timeout against its own local QPC, never wall-clock time.
+
+### Timing metrics publication and sampling
+
+- `DetourCalls` (128) is incremented when a detour starts. For a call that reaches capture, the producer stores `LastPresentDurationQpc` (144) first, then release-stores that call's sequence in `LastPresentCompletedSequence` (168). An early return has no completed duration; a later sequence gap is a miss, not a sample. `DetourCalls - LastPresentCompletedSequence` distinguishes calls still in flight at a stable final snapshot.
+- A frame is fully published before readback metrics. The producer stores `LastCompletedReadbackQpc` (152), release-stores the published frame sequence in `LastReadbackSequence` (176), then release-increments `CompletedReadbacks` (136). Metrics are recorded only when frame publication returns a real sequence. Consequently the completion counter and readback sequence advance together for published readbacks.
+- A timing reader acquire-reads the relevant sequence/counter before payload and revalidates sequence, counter, timestamps, session/frame generations, and slot sequence after payload. Any change, counter/sequence mismatch, or duplicate completion is discarded or recorded as an explicit miss/protocol error; samples never mix calls or generations.
+- Final detour accounting is exactly `samples + misses + in_flight = final_detour_calls - initial_detour_calls`. Final readback accounting is exactly `samples + misses = final_completed_readbacks - initial_completed_readbacks`. Percentiles are computed only over coherent completed samples; misses and discarded reads remain visible.
+- This extension uses former reserved offsets 168 and 176 without changing ABI version, transport, frame publication, or capture behavior. Bytes 184–255 remain reserved-zero.
 
 ## Bootstrap and reattach
 
