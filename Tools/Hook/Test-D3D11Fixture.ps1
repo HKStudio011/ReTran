@@ -44,17 +44,27 @@ $assertionNames = if ($Mode -eq 'Consent') {
         'source.window_start_unchanged_zero_injection'
     )
 } else {
-    @(
+    $acceptanceAssertions = @(
         'fixture.preexisting_swapchain',
         'identity.consented_hwnd',
         'consent.other_hwnd_denied',
         'capture.exact_bgra_strict_sequences',
         'capture.selected_hwnd_isolation',
-        'translation.frame_translated',
+        'translation.frame_translated'
+    )
+    if ($Mode -eq 'Exclusive') {
+        $acceptanceAssertions += @(
+            'lifecycle.stop_start_cycles',
+            'lifecycle.no_post_stop_frames',
+            'lifecycle.bounded_resources'
+        )
+    }
+    $acceptanceAssertions += @(
         'capture.unsupported_format_typed_reason',
         'fixture.native_self_check',
         'cleanup.processes_display'
     )
+    $acceptanceAssertions
 }
 $source = @'
 #nullable enable
@@ -110,18 +120,28 @@ namespace ReTranHookAcceptance
 
     internal sealed class AcceptanceRun
     {
-        private static readonly string[] AssertionNames =
+        private static string[] GetAssertionNames(string mode)
         {
-            "fixture.preexisting_swapchain",
-            "identity.consented_hwnd",
-            "consent.other_hwnd_denied",
-            "capture.exact_bgra_strict_sequences",
-            "capture.selected_hwnd_isolation",
-            "translation.frame_translated",
-            "capture.unsupported_format_typed_reason",
-            "fixture.native_self_check",
-            "cleanup.processes_display"
-        };
+            var names = new List<string>
+            {
+                "fixture.preexisting_swapchain",
+                "identity.consented_hwnd",
+                "consent.other_hwnd_denied",
+                "capture.exact_bgra_strict_sequences",
+                "capture.selected_hwnd_isolation",
+                "translation.frame_translated"
+            };
+            if (mode == "exclusive")
+            {
+                names.Add("lifecycle.stop_start_cycles");
+                names.Add("lifecycle.no_post_stop_frames");
+                names.Add("lifecycle.bounded_resources");
+            }
+            names.Add("capture.unsupported_format_typed_reason");
+            names.Add("fixture.native_self_check");
+            names.Add("cleanup.processes_display");
+            return names.ToArray();
+        }
 
         private readonly string _fixturePath;
         private readonly string _coreDirectory;
@@ -133,8 +153,13 @@ namespace ReTranHookAcceptance
         private readonly JsonArray _assertions = new();
         private readonly JsonArray _processes = new();
         private readonly JsonObject _summary = new();
+        private readonly List<JsonObject> _lifecycleCycles = new();
+        private readonly List<JsonObject> _resourceSamples = new();
         private readonly DisplaySnapshot _displayBefore;
         private readonly StringWriter _coreErrors = new();
+        private const int MaxHandleGrowth = 32;
+        private const long MaxWorkingSetGrowthBytes = 16L * 1024 * 1024;
+
         private Fixture? _selected;
         private Fixture? _decoy;
         private Fixture? _unsupported;
@@ -159,7 +184,7 @@ namespace ReTranHookAcceptance
             _requestedSwapEffect = requestedSwapEffect;
             _fixtureHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(_fixturePath))).ToLowerInvariant();
             _displayBefore = DisplaySnapshot.Capture();
-            foreach (string name in AssertionNames)
+            foreach (string name in GetAssertionNames(_mode))
             {
                 _assertions.Add(new JsonObject
                 {
@@ -208,76 +233,53 @@ namespace ReTranHookAcceptance
                         requestedSwapEffect = _requestedSwapEffect, expectedSwapEffect,
                         desktop = _displayBefore.Evidence });
 
-                _manager = CreateManager(_coreDirectory);
-                JsonNode inspection = (await _manager.InspectAsync(new JsonObject
-                {
-                    ["hwnd"] = _selected.HwndHex
-                }, CancellationToken.None).ConfigureAwait(false))!;
-                Require("identity.consented_hwnd",
-                    inspection?["processId"]?.GetValue<int>() == _selected.ProcessId
-                    && string.Equals(inspection["path"]?.GetValue<string>(), _fixturePath, StringComparison.OrdinalIgnoreCase)
-                    && inspection["sha256"]?.GetValue<string>() == _fixtureHash,
-                    inspection);
-
-                string mismatch = "";
+                HookSessionManager inspectionManager = CreateManager(_coreDirectory);
                 try
                 {
-                    await _manager.AuthorizeAsync(new JsonObject
+                    JsonNode inspection = (await inspectionManager.InspectAsync(new JsonObject
                     {
-                        ["processId"] = _selected.ProcessId,
-                        ["hwnd"] = _decoy.HwndHex
-                    }, CancellationToken.None).ConfigureAwait(false);
+                        ["hwnd"] = _selected.HwndHex
+                    }, CancellationToken.None).ConfigureAwait(false))!;
+                    Require("identity.consented_hwnd",
+                        inspection?["processId"]?.GetValue<int>() == _selected.ProcessId
+                        && string.Equals(inspection["path"]?.GetValue<string>(), _fixturePath, StringComparison.OrdinalIgnoreCase)
+                        && inspection["sha256"]?.GetValue<string>() == _fixtureHash,
+                        inspection);
+
+                    string mismatch = "";
+                    try
+                    {
+                        await inspectionManager.AuthorizeAsync(new JsonObject
+                        {
+                            ["processId"] = _selected.ProcessId,
+                            ["hwnd"] = _decoy.HwndHex
+                        }, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (RpcMethodException ex)
+                    {
+                        mismatch = ex.Message;
+                    }
+                    Require("consent.other_hwnd_denied", mismatch.Contains("capture-error:consent-denied", StringComparison.Ordinal),
+                        new { selectedPid = _selected.ProcessId, decoyHwnd = _decoy.HwndHex, error = mismatch });
                 }
-                catch (RpcMethodException ex)
+                finally
                 {
-                    mismatch = ex.Message;
+                    inspectionManager.Dispose();
                 }
-                Require("consent.other_hwnd_denied", mismatch.Contains("capture-error:consent-denied", StringComparison.Ordinal),
-                    new { selectedPid = _selected.ProcessId, decoyHwnd = _decoy.HwndHex, error = mismatch });
 
-                _ocr = new FakeOcr();
-                _translator = new FakeTranslator();
-                var registry = new TranslatorRegistry();
-                registry.Register(_translator);
-                _transport = new LoopTransport();
-                var server = new JsonRpcServer();
-                _serverCts = new CancellationTokenSource();
-                _serverTask = server.RunAsync(_transport, _serverCts.Token);
-                _host = new PipelineHost(_ocr, registry, server, _coreErrors,
-                    sourceFactory: null, annotator: null, annotatorFps: 10,
-                    preparedHookFactory: _manager.PrepareSourceAsync);
-
-                JsonNode authorized = (await _manager.AuthorizeAsync(new JsonObject
+                int cycleCount = _mode == "exclusive" ? _requestedRestartCycles : 1;
+                AddResourceSample("before_lifecycle");
+                LifecycleCycle? previousCycle = null;
+                for (int cycle = 1; cycle <= cycleCount; cycle++)
                 {
-                    ["processId"] = _selected.ProcessId,
-                    ["hwnd"] = _selected.HwndHex
-                }, CancellationToken.None).ConfigureAwait(false))!;
-                string permit = authorized["permit"]!.GetValue<string>();
-                JsonObject start = new()
-                {
-                    ["source"] = new JsonObject
-                    {
-                        ["kind"] = "hook",
-                        ["processId"] = _selected.ProcessId,
-                        ["hwnd"] = _selected.HwndHex,
-                        ["permit"] = permit
-                    },
-                    ["translate"] = new JsonObject
-                    {
-                        ["provider"] = "fake-local-only",
-                        ["src"] = "en",
-                        ["dst"] = "vi"
-                    },
-                    ["ocrFps"] = 10,
-                    ["captureFps"] = 10,
-                    ["overlay"] = new JsonObject { ["cornerTicks"] = false }
-                };
-                await _host.StartAsync(start, CancellationToken.None).ConfigureAwait(false);
-                await WaitUntilAsync(() => _ocr.RealFrameCount >= 3
-                    && _transport.HasTranslation("fake-vi:fixture"), TimeSpan.FromSeconds(25),
-                    () => _ocr.Error ?? _transport.StateReason ?? _coreErrors.ToString()).ConfigureAwait(false);
+                    LifecycleCycle current = await RunAuthorizedCycleAsync(cycle, previousCycle).ConfigureAwait(false);
+                    current.Evidence["resource_sample"] = AddResourceSample("after_cycle_" + cycle);
+                    _lifecycleCycles.Add(current.Evidence);
+                    previousCycle = current;
+                }
+                AddResourceSample("after_lifecycle");
 
-                JsonArray capturedFrames = _ocr.Evidence;
+                JsonArray capturedFrames = _ocr!.Evidence;
                 Require("capture.exact_bgra_strict_sequences",
                     _ocr.RealFrameCount >= 3 && _ocr.Error is null && _ocr.AllExactBgra && _ocr.StrictSequences
                     && capturedFrames.All(frame => frame?["width"]?.GetValue<int>() == _selected.Width
@@ -294,16 +296,19 @@ namespace ReTranHookAcceptance
                         decoyPid = _decoy.ProcessId, decoyHwnd = _decoy.HwndHex,
                         decoyAlive, decoyHookLoaded, decoyControlExists });
 
-                JsonObject? translated = _transport.LatestTranslatedNotification();
+                JsonObject? translated = _transport!.LatestTranslatedNotification();
                 bool cachePut = _transport.HasCachePut("d3d11_fixture.exe", "fixture", "fake-vi:fixture");
                 Require("translation.frame_translated",
                     translated?["w"]?.GetValue<int>() == _selected.Width
                     && translated["h"]?.GetValue<int>() == _selected.Height
-                    && _translator.CallCount > 0 && cachePut && _transport.HasTranslation("fake-vi:fixture"),
-                    new { notification = translated, fakeTranslatorCalls = _translator.CallCount,
+                    && _translator!.CallCount > 0 && cachePut && _transport.HasTranslation("fake-vi:fixture"),
+                    new { notification = translated, fakeTranslatorCalls = _translator!.CallCount,
                         fakeTranslatorInputs = _translator.Inputs, cachePut, externalProvider = false });
 
-                // End the primary session before a separate windowed non-BGRA fixture proves the
+                if (_mode == "exclusive")
+                    RequireLifecycleAssertions();
+
+                // End any residual session before a separate windowed non-BGRA fixture proves the
                 // production detector from its real back buffer. No control status is written here.
                 await StopPipelineAsync().ConfigureAwait(false);
                 await _selected.CloseAsync().ConfigureAwait(false);
@@ -342,6 +347,244 @@ namespace ReTranHookAcceptance
                 throw;
             }
         }
+
+        private async Task<LifecycleCycle> RunAuthorizedCycleAsync(int cycle, LifecycleCycle? previous)
+        {
+            FakeOcr ocr = new();
+            FakeTranslator translator = new();
+            var registry = new TranslatorRegistry();
+            registry.Register(translator);
+            LoopTransport transport = new();
+            var server = new JsonRpcServer();
+            using CancellationTokenSource serverCts = new();
+            Task serverTask = server.RunAsync(transport, serverCts.Token);
+            HookSessionManager manager = CreateManager(_coreDirectory);
+            PipelineHost host = new(ocr, registry, server, _coreErrors,
+                sourceFactory: null, annotator: null, annotatorFps: 10,
+                preparedHookFactory: manager.PrepareSourceAsync);
+            _manager = manager;
+            _host = host;
+            _ocr = ocr;
+            _translator = translator;
+            _transport = transport;
+            _serverCts = serverCts;
+            _serverTask = serverTask;
+
+            try
+            {
+                JsonNode authorized = (await manager.AuthorizeAsync(new JsonObject
+                {
+                    ["processId"] = _selected!.ProcessId,
+                    ["hwnd"] = _selected.HwndHex
+                }, CancellationToken.None).ConfigureAwait(false))!;
+                string permit = authorized["permit"]!.GetValue<string>();
+                JsonObject start = new()
+                {
+                    ["source"] = new JsonObject
+                    {
+                        ["kind"] = "hook",
+                        ["processId"] = _selected.ProcessId,
+                        ["hwnd"] = _selected.HwndHex,
+                        ["permit"] = permit
+                    },
+                    ["translate"] = new JsonObject
+                    {
+                        ["provider"] = "fake-local-only",
+                        ["src"] = "en",
+                        ["dst"] = "vi"
+                    },
+                    ["ocrFps"] = 10,
+                    ["captureFps"] = 10,
+                    ["overlay"] = new JsonObject { ["cornerTicks"] = false }
+                };
+                await host.StartAsync(start, CancellationToken.None).ConfigureAwait(false);
+
+                HookControlEvidence? active = null;
+                string? controlError = null;
+                await WaitUntilAsync(() =>
+                {
+                    try
+                    {
+                        active = HookControlEvidence.Read(_selected.ProcessId, _selected.Hwnd);
+                        return ocr.RealFrameCount >= 3
+                            && ocr.Error is null
+                            && ocr.AllExactBgra
+                            && ocr.StrictSequences
+                            && transport.HasTranslation("fake-vi:fixture")
+                            && transport.HasCachePut("d3d11_fixture.exe", "fixture", "fake-vi:fixture")
+                            && active.BackendState == 2
+                            && active.TerminalStatus == 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        controlError = ex.ToString();
+                        return false;
+                    }
+                }, TimeSpan.FromSeconds(25), () => controlError ?? ocr.Error ?? transport.StateReason ?? _coreErrors.ToString()).ConfigureAwait(false);
+
+                HookControlEvidence activeControl = active ?? throw new InvalidDataException("Active control snapshot was not observed.");
+                JsonObject activeModules = CaptureHookModuleEvidence();
+                int cleanupErrorsBeforeStop = _cleanupErrors.Count;
+                await host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                HookControlEvidence stoppedControl = HookControlEvidence.Read(_selected.ProcessId, _selected.Hwnd);
+                int framesAtStop = ocr.RealFrameCount;
+                int notificationsAtStop = transport.NotificationCount;
+                await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                HookControlEvidence observedControl = HookControlEvidence.Read(_selected.ProcessId, _selected.Hwnd);
+                int framesAfterQuiet = ocr.RealFrameCount;
+                int notificationsAfterQuiet = transport.NotificationCount;
+                JsonObject stoppedModules = CaptureHookModuleEvidence();
+                int cleanupErrorsAfterStop = _cleanupErrors.Count;
+
+                bool generationIncreased = previous is null || activeControl.Generation > previous.Active.Generation;
+                bool nonceChanged = previous is null || !activeControl.Nonce.SequenceEqual(previous.Active.Nonce);
+                bool pidHwndUnchanged = activeControl.ProcessId == _selected.ProcessId
+                    && activeControl.TargetHwnd == _selected.Hwnd
+                    && stoppedControl.ProcessId == _selected.ProcessId
+                    && stoppedControl.TargetHwnd == _selected.Hwnd
+                    && observedControl.ProcessId == _selected.ProcessId
+                    && observedControl.TargetHwnd == _selected.Hwnd;
+                bool activeState = activeControl.BackendState == 2 && activeControl.TerminalStatus == 0;
+                bool stoppedQuiet = IsQuiescent(stoppedControl) && IsQuiescent(observedControl);
+                bool onlyHookModule = activeModules["count"]?.GetValue<int>() == 1
+                    && stoppedModules["count"]?.GetValue<int>() == 1
+                    && activeModules["present"]?.GetValue<bool>() == true
+                    && stoppedModules["present"]?.GetValue<bool>() == true;
+                bool noPostStopFrames = framesAtStop == framesAfterQuiet
+                    && notificationsAtStop == notificationsAfterQuiet
+                    && stoppedControl.LatestPublishedSequence == observedControl.LatestPublishedSequence;
+                bool cleanupSucceeded = cleanupErrorsAfterStop == cleanupErrorsBeforeStop;
+
+                var evidence = new LifecycleCycle
+                {
+                    Cycle = cycle,
+                    Evidence = new JsonObject
+                    {
+                        ["cycle"] = cycle,
+                        ["fixture_pid"] = _selected.ProcessId,
+                        ["fixture_hwnd"] = _selected.HwndHex,
+                        ["previous_generation"] = previous?.Active.Generation,
+                        ["previous_nonce"] = previous is null ? null : Convert.ToHexString(previous.Active.Nonce),
+                        ["active"] = activeControl.ToEvidence(),
+                        ["stopped"] = stoppedControl.ToEvidence(),
+                        ["after_quiet_period"] = observedControl.ToEvidence(),
+                        ["generation_increased"] = generationIncreased,
+                        ["nonce_changed"] = nonceChanged,
+                        ["pid_hwnd_unchanged"] = pidHwndUnchanged,
+                        ["active_backend_state"] = activeControl.BackendState,
+                        ["active_terminal_status"] = activeControl.TerminalStatus,
+                        ["stopped_quiescent"] = stoppedQuiet,
+                        ["active_hook_module_present"] = activeModules["present"]?.GetValue<bool>(),
+                        ["active_hook_module_count"] = activeModules["count"]?.GetValue<int>(),
+                        ["active_hook_module_paths"] = activeModules["paths"]!.DeepClone(),
+                        ["hook_module_present"] = stoppedModules["present"]?.GetValue<bool>(),
+                        ["hook_module_count"] = stoppedModules["count"]?.GetValue<int>(),
+                        ["hook_module_paths"] = stoppedModules["paths"]!.DeepClone(),
+                        ["fake_ocr_frame_count_at_stop"] = framesAtStop,
+                        ["fake_ocr_frame_count_after_quiet_period"] = framesAfterQuiet,
+                        ["notification_count_at_stop"] = notificationsAtStop,
+                        ["notification_count_after_quiet_period"] = notificationsAfterQuiet,
+                        ["no_post_stop_frames"] = noPostStopFrames,
+                        ["cleanup_errors_before_stop"] = cleanupErrorsBeforeStop,
+                        ["cleanup_errors_after_stop"] = cleanupErrorsAfterStop,
+                        ["cleanup_succeeded"] = cleanupSucceeded
+                    },
+                    Active = activeControl,
+                    NoPostStopFrames = noPostStopFrames,
+                    StopStartValid = pidHwndUnchanged && generationIncreased && nonceChanged
+                        && activeState && stoppedQuiet && onlyHookModule && cleanupSucceeded
+                };
+                return evidence;
+            }
+            finally
+            {
+                await StopPipelineAsync().ConfigureAwait(false);
+                serverCts.Dispose();
+            }
+        }
+
+        private void RequireLifecycleAssertions()
+        {
+            bool cyclesValid = _lifecycleCycles.Count == _requestedRestartCycles
+                && _lifecycleCycles.All(node => node!["pid_hwnd_unchanged"]?.GetValue<bool>() == true
+                    && node["generation_increased"]?.GetValue<bool>() == true
+                    && node["nonce_changed"]?.GetValue<bool>() == true
+                    && node["active_backend_state"]?.GetValue<uint>() == 2
+                    && node["active_terminal_status"]?.GetValue<uint>() == 0
+                    && node["stopped_quiescent"]?.GetValue<bool>() == true
+                    && node["active_hook_module_present"]?.GetValue<bool>() == true
+                    && node["active_hook_module_count"]?.GetValue<int>() == 1
+                    && node["hook_module_present"]?.GetValue<bool>() == true
+                    && node["hook_module_count"]?.GetValue<int>() == 1
+                    && node["cleanup_succeeded"]?.GetValue<bool>() == true);
+            Require("lifecycle.stop_start_cycles", cyclesValid,
+                new { requested_cycles = _requestedRestartCycles,
+                    cycles = _lifecycleCycles.Select(node => (JsonNode?)node.DeepClone()).ToArray() });
+
+            bool noPostStopFrames = _lifecycleCycles.All(node => node!["no_post_stop_frames"]?.GetValue<bool>() == true);
+            Require("lifecycle.no_post_stop_frames", noPostStopFrames,
+                new { cycles = _lifecycleCycles.Select(node => new
+                {
+                    cycle = node?["cycle"]?.GetValue<int>(),
+                    frames_at_stop = node?["fake_ocr_frame_count_at_stop"]?.GetValue<int>(),
+                    frames_after_quiet_period = node?["fake_ocr_frame_count_after_quiet_period"]?.GetValue<int>(),
+                    notifications_at_stop = node?["notification_count_at_stop"]?.GetValue<int>(),
+                    notifications_after_quiet_period = node?["notification_count_after_quiet_period"]?.GetValue<int>()
+                }).ToArray() });
+
+            JsonObject baseline = _resourceSamples.First();
+            int baselineHandles = baseline["handle_count"]!.GetValue<int>();
+            long baselineWorkingSet = baseline["working_set_bytes"]!.GetValue<long>();
+            int maxHandles = _resourceSamples.Skip(1)
+                .Select(sample => sample["handle_count"]?.GetValue<int>() ?? baselineHandles)
+                .DefaultIfEmpty(baselineHandles).Max();
+            long maxWorkingSet = _resourceSamples.Skip(1)
+                .Select(sample => sample["working_set_bytes"]?.GetValue<long>() ?? baselineWorkingSet)
+                .DefaultIfEmpty(baselineWorkingSet).Max();
+            bool bounded = maxHandles - baselineHandles <= MaxHandleGrowth
+                && maxWorkingSet - baselineWorkingSet <= MaxWorkingSetGrowthBytes;
+            Require("lifecycle.bounded_resources", bounded,
+                new { baseline_handles = baselineHandles, baseline_working_set_bytes = baselineWorkingSet,
+                    max_handles = maxHandles, max_working_set_bytes = maxWorkingSet,
+                    handle_growth = maxHandles - baselineHandles,
+                    working_set_growth_bytes = maxWorkingSet - baselineWorkingSet,
+                    handle_tolerance = MaxHandleGrowth, working_set_tolerance_bytes = MaxWorkingSetGrowthBytes,
+                    samples = _resourceSamples.Select(node => (JsonNode?)node.DeepClone()).ToArray() });
+        }
+
+        private JsonObject AddResourceSample(string phase)
+        {
+            Process process = _selected!.Process;
+            process.Refresh();
+            JsonObject sample = new()
+            {
+                ["phase"] = phase,
+                ["timestamp_utc"] = DateTimeOffset.UtcNow.ToString("O"),
+                ["pid"] = process.Id,
+                ["handle_count"] = process.HandleCount,
+                ["working_set_bytes"] = process.WorkingSet64
+            };
+            _resourceSamples.Add(sample);
+            return sample;
+        }
+
+        private JsonObject CaptureHookModuleEvidence()
+        {
+            ProcessModule[] modules = _selected!.Process.Modules.Cast<ProcessModule>().ToArray();
+            string[] hookModules = modules
+                .Where(module => string.Equals(module.ModuleName, "retran_hook.dll", StringComparison.OrdinalIgnoreCase))
+                .Select(module => module.FileName)
+                .ToArray();
+            return new JsonObject
+            {
+                ["present"] = hookModules.Length > 0,
+                ["count"] = hookModules.Length,
+                ["paths"] = new JsonArray(hookModules.Select(path => (JsonNode?)path).ToArray())
+            };
+        }
+
+        private static bool IsQuiescent(HookControlEvidence control)
+            => control.BackendState is 4 or 5 || control.TerminalStatus != 0;
 
         private async Task ProveUnsupportedFormatAsync()
         {
@@ -530,6 +773,13 @@ namespace ReTranHookAcceptance
             var indented = new JsonSerializerOptions { WriteIndented = true };
             File.WriteAllText(Path.Combine(_directory, "assertions.json"), _assertions.ToJsonString(indented));
             File.WriteAllText(Path.Combine(_directory, "processes.json"), _processes.ToJsonString(indented));
+            if (_mode == "exclusive")
+            {
+                File.WriteAllText(Path.Combine(_directory, "lifecycle-cycles.json"),
+                    new JsonArray(_lifecycleCycles.Select(node => (JsonNode?)node.DeepClone()).ToArray()).ToJsonString(indented));
+                File.WriteAllText(Path.Combine(_directory, "resource-samples.json"),
+                    new JsonArray(_resourceSamples.Select(node => (JsonNode?)node.DeepClone()).ToArray()).ToJsonString(indented));
+            }
             File.WriteAllText(Path.Combine(_directory, "core-stderr.log"), _coreErrors.ToString());
             if (_ocr is not null)
                 File.WriteAllText(Path.Combine(_directory, "frames.json"), _ocr.Evidence.ToJsonString(indented));
@@ -591,6 +841,101 @@ namespace ReTranHookAcceptance
                 await Task.Delay(50).ConfigureAwait(false);
             }
         }
+    }
+
+    internal sealed class LifecycleCycle
+    {
+        public int Cycle { get; init; }
+        public JsonObject Evidence { get; init; } = new();
+        public HookControlEvidence Active { get; init; } = null!;
+        public bool NoPostStopFrames { get; init; }
+        public bool StopStartValid { get; init; }
+    }
+
+    internal sealed class HookControlEvidence
+    {
+        private const int ControlBytes = 256;
+
+        private HookControlEvidence(
+            int processId, nint targetHwnd, uint requestedState, ulong generation, byte[] nonce,
+            uint backendState, uint terminalStatus, ulong frameMapGeneration, ulong latestPublishedSequence)
+        {
+            ProcessId = processId;
+            TargetHwnd = targetHwnd;
+            RequestedState = requestedState;
+            Generation = generation;
+            Nonce = nonce;
+            BackendState = backendState;
+            TerminalStatus = terminalStatus;
+            FrameMapGeneration = frameMapGeneration;
+            LatestPublishedSequence = latestPublishedSequence;
+        }
+
+        public int ProcessId { get; }
+        public nint TargetHwnd { get; }
+        public uint RequestedState { get; }
+        public ulong Generation { get; }
+        public byte[] Nonce { get; }
+        public uint BackendState { get; }
+        public uint TerminalStatus { get; }
+        public ulong FrameMapGeneration { get; }
+        public ulong LatestPublishedSequence { get; }
+
+        public static HookControlEvidence Read(int processId, nint expectedHwnd)
+        {
+            using MemoryMappedFile mapping = MemoryMappedFile.OpenExisting(
+                $@"Local\ReTran.Hook.Control.V1.{processId}", MemoryMappedFileRights.Read);
+            using MemoryMappedViewAccessor view = mapping.CreateViewAccessor(
+                0, ControlBytes, MemoryMappedFileAccess.Read);
+            byte[] bytes = new byte[ControlBytes];
+            int read = view.ReadArray(0, bytes, 0, bytes.Length);
+            if (read != bytes.Length)
+                throw new InvalidDataException($"Short control mapping read: {read}/{bytes.Length}.");
+            if (!bytes.AsSpan(0, 8).SequenceEqual("RTHKCTL1"u8))
+                throw new InvalidDataException("Control mapping magic is invalid.");
+            if (ReadU32(bytes, 8) != 1 || ReadU32(bytes, 12) != ControlBytes)
+                throw new InvalidDataException("Control mapping version or size is invalid.");
+            int mappedPid = unchecked((int)ReadU32(bytes, 16));
+            if (mappedPid != processId)
+                throw new InvalidDataException($"Control mapping PID is {mappedPid}, expected {processId}.");
+            nint targetHwnd = checked((nint)ReadInt64(bytes, 24));
+            if (targetHwnd != expectedHwnd)
+                throw new InvalidDataException($"Control mapping HWND is 0x{targetHwnd:X}, expected 0x{expectedHwnd:X}.");
+            uint requestedState = ReadU32(bytes, 20);
+            ulong generation = ReadU64(bytes, 32);
+            byte[] nonce = bytes.AsSpan(40, 16).ToArray();
+            uint backendState = ReadU32(bytes, 64);
+            uint terminalStatus = ReadU32(bytes, 68);
+            ulong frameMapGeneration = ReadU64(bytes, 80);
+            ulong latestPublishedSequence = ReadU64(bytes, 112);
+            if (requestedState > 2 || backendState > 5 || terminalStatus > 7)
+                throw new InvalidDataException("Control mapping contains an invalid state enum.");
+            if (generation == 0 || nonce.All(value => value == 0))
+                throw new InvalidDataException("Control mapping session identity is invalid.");
+            if (bytes.AsSpan(184, 72).IndexOfAnyExcept((byte)0) >= 0)
+                throw new InvalidDataException("Control mapping reserved bytes are not zero.");
+            return new HookControlEvidence(
+                processId, targetHwnd, requestedState, generation, nonce,
+                backendState, terminalStatus, frameMapGeneration, latestPublishedSequence);
+        }
+
+        public JsonObject ToEvidence() => new()
+        {
+            ["process_id"] = ProcessId,
+            ["target_hwnd"] = "0x" + TargetHwnd.ToString("X"),
+            ["requested_state"] = RequestedState,
+            ["generation"] = Generation,
+            ["nonce"] = Convert.ToHexString(Nonce),
+            ["backend_state"] = BackendState,
+            ["terminal_status"] = TerminalStatus,
+            ["frame_map_generation"] = FrameMapGeneration,
+            ["latest_published_sequence"] = LatestPublishedSequence,
+            ["control_mapping_valid"] = true
+        };
+
+        private static uint ReadU32(byte[] bytes, int offset) => BitConverter.ToUInt32(bytes, offset);
+        private static long ReadInt64(byte[] bytes, int offset) => BitConverter.ToInt64(bytes, offset);
+        private static ulong ReadU64(byte[] bytes, int offset) => BitConverter.ToUInt64(bytes, offset);
     }
 
     internal sealed class Fixture
@@ -960,6 +1305,7 @@ namespace ReTranHookAcceptance
         private bool _closed;
 
         public string? StateReason { get; private set; }
+        public int NotificationCount { get { lock (_gate) return _notifications.Count; } }
         public JsonArray Evidence { get { lock (_gate) return _notifications.DeepClone().AsArray(); } }
 
         public async Task<string?> ReadLineAsync(CancellationToken ct)
