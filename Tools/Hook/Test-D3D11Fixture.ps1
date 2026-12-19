@@ -2,11 +2,24 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('Windowed', 'Exclusive', 'Consent')]
-    [string]$Mode
+    [string]$Mode,
+
+    [ValidateRange(10, [int]::MaxValue)]
+    [int]$RestartCycles = 10,
+
+    [ValidateSet('flip-discard', 'discard', 'sequential')]
+    [string]$SwapEffect = 'flip-discard'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ($Mode -eq 'Exclusive' -and $RestartCycles -lt 10) {
+    throw 'RestartCycles must be at least 10 for Exclusive mode.'
+}
+if ($Mode -eq 'Windowed' -and $SwapEffect -ne 'flip-discard') {
+    throw 'SwapEffect must be flip-discard for Windowed mode; windowed fixtures never receive exclusive transition arguments.'
+}
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $evidenceRoot = Join-Path $env:LOCALAPPDATA 'Temp\opencode\retran-hook'
@@ -71,7 +84,9 @@ namespace ReTranHookAcceptance
 {
     public static class Driver
     {
-        public static async Task<string> RunAsync(string fixturePath, string coreDirectory, string evidenceDirectory, string mode)
+        public static async Task<string> RunAsync(
+            string fixturePath, string coreDirectory, string evidenceDirectory, string mode,
+            int requestedRestartCycles, string requestedSwapEffect)
         {
             Func<AssemblyLoadContext, AssemblyName, Assembly?> resolver = (context, assemblyName) =>
             {
@@ -81,7 +96,9 @@ namespace ReTranHookAcceptance
             AssemblyLoadContext.Default.Resolving += resolver;
             try
             {
-                return await new AcceptanceRun(fixturePath, coreDirectory, evidenceDirectory, mode)
+                return await new AcceptanceRun(
+                    fixturePath, coreDirectory, evidenceDirectory, mode,
+                    requestedRestartCycles, requestedSwapEffect)
                     .ExecuteAsync().ConfigureAwait(false);
             }
             finally
@@ -110,6 +127,9 @@ namespace ReTranHookAcceptance
         private readonly string _coreDirectory;
         private readonly string _directory;
         private readonly string _mode;
+        private readonly int _requestedRestartCycles;
+        private readonly string _requestedSwapEffect;
+        private readonly string _fixtureHash;
         private readonly JsonArray _assertions = new();
         private readonly JsonArray _processes = new();
         private readonly JsonObject _summary = new();
@@ -127,12 +147,17 @@ namespace ReTranHookAcceptance
         private Task? _serverTask;
         private readonly List<string> _cleanupErrors = new();
 
-        public AcceptanceRun(string fixturePath, string coreDirectory, string evidenceDirectory, string mode)
+        public AcceptanceRun(
+            string fixturePath, string coreDirectory, string evidenceDirectory, string mode,
+            int requestedRestartCycles, string requestedSwapEffect)
         {
             _fixturePath = Path.GetFullPath(fixturePath);
             _coreDirectory = Path.GetFullPath(coreDirectory);
             _directory = Path.GetFullPath(evidenceDirectory);
             _mode = mode.ToLowerInvariant();
+            _requestedRestartCycles = requestedRestartCycles;
+            _requestedSwapEffect = requestedSwapEffect;
+            _fixtureHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(_fixturePath))).ToLowerInvariant();
             _displayBefore = DisplaySnapshot.Capture();
             foreach (string name in AssertionNames)
             {
@@ -152,27 +177,35 @@ namespace ReTranHookAcceptance
             try
             {
                 string decoyMode = _mode == "exclusive" ? "windowed" : _mode;
-                int selectedWidth = _mode == "exclusive" ? _displayBefore.Width : 64;
-                int selectedHeight = _mode == "exclusive" ? _displayBefore.Height : 48;
-                int expectedRefreshNumerator = _mode == "exclusive" ? 0 : 60;
-                int expectedRefreshDenominator = _mode == "exclusive" ? 0 : 1;
+                bool exclusiveTransition = _mode == "exclusive";
+                string expectedSwapEffect = _requestedSwapEffect == "flip-discard"
+                    ? "FLIP_DISCARD" : _requestedSwapEffect.ToUpperInvariant().Replace('-', '_');
+                int selectedWidth = exclusiveTransition ? _displayBefore.Width : 64;
+                int selectedHeight = exclusiveTransition ? _displayBefore.Height : 48;
+                int expectedRefreshNumerator = exclusiveTransition ? 0 : 60;
+                int expectedRefreshDenominator = exclusiveTransition ? 0 : 1;
                 _decoy = await StartFixtureAsync("decoy", decoyMode).ConfigureAwait(false);
-                _selected = await StartFixtureAsync("selected", _mode, "bgra8", selectedWidth, selectedHeight).ConfigureAwait(false);
+                _selected = await StartFixtureAsync(
+                    "selected", _mode, "bgra8", selectedWidth, selectedHeight,
+                    setFullscreen: exclusiveTransition).ConfigureAwait(false);
                 Require("fixture.preexisting_swapchain",
                     _selected.Mode == _mode && _selected.PresentApi == "Present" && _selected.Format == "BGRA8"
                     && _selected.Width == selectedWidth && _selected.Height == selectedHeight
                     && _selected.RefreshNumerator == expectedRefreshNumerator
                     && _selected.RefreshDenominator == expectedRefreshDenominator
-                    && _selected.WindowedAtCreation == (_mode == "windowed")
-                    && _selected.AllowModeSwitch == (_mode == "exclusive")
-                    && _selected.Fullscreen == (_mode == "exclusive")
+                    && _selected.WindowedAtCreation
+                    && _selected.AllowModeSwitch == exclusiveTransition
+                    && _selected.Fullscreen == exclusiveTransition
+                    && _selected.SwapEffect == expectedSwapEffect
                     && _selected.GetFullscreenStateHresult == "0x00000000"
                     && _decoy.Format == "BGRA8" && _decoy.Width == 64 && _decoy.Height == 48
                     && _decoy.RefreshNumerator == 60 && _decoy.RefreshDenominator == 1
+                    && _decoy.SwapEffect == "FLIP_DISCARD"
                     && _decoy.WindowedAtCreation && !_decoy.AllowModeSwitch && !_decoy.Fullscreen
                     && _decoy.GetFullscreenStateHresult == "0x00000000" && _selected.SwapchainPreexisting
                     && _selected.ProcessId != _decoy.ProcessId && _selected.Hwnd != _decoy.Hwnd,
-                    new { selected = _selected.Ready, decoy = _decoy.Ready, decoyMode,
+                    new { selected = _selected.Ready, decoy = _decoy.Ready, decoyMode, exclusiveTransition,
+                        requestedSwapEffect = _requestedSwapEffect, expectedSwapEffect,
                         desktop = _displayBefore.Evidence });
 
                 _manager = CreateManager(_coreDirectory);
@@ -180,11 +213,10 @@ namespace ReTranHookAcceptance
                 {
                     ["hwnd"] = _selected.HwndHex
                 }, CancellationToken.None).ConfigureAwait(false))!;
-                string expectedHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(_fixturePath))).ToLowerInvariant();
                 Require("identity.consented_hwnd",
                     inspection?["processId"]?.GetValue<int>() == _selected.ProcessId
                     && string.Equals(inspection["path"]?.GetValue<string>(), _fixturePath, StringComparison.OrdinalIgnoreCase)
-                    && inspection["sha256"]?.GetValue<string>() == expectedHash,
+                    && inspection["sha256"]?.GetValue<string>() == _fixtureHash,
                     inspection);
 
                 string mismatch = "";
@@ -292,9 +324,12 @@ namespace ReTranHookAcceptance
         }
 
         private async Task<Fixture> StartFixtureAsync(
-            string role, string mode, string format = "bgra8", int width = 64, int height = 48)
+            string role, string mode, string format = "bgra8", int width = 64, int height = 48,
+            bool setFullscreen = false)
         {
-            var fixture = new Fixture(_fixturePath, role, mode, format, width, height, _directory);
+            var fixture = new Fixture(
+                _fixturePath, role, mode, format, width, height, _directory,
+                setFullscreen, _requestedSwapEffect);
             _processes.Add(fixture.Evidence);
             try
             {
@@ -390,7 +425,8 @@ namespace ReTranHookAcceptance
             bool nativeOk = _unsupported.NativeFormatSelfCheckPassed("windowed", "R10G10B10A2_UNORM");
             Require("capture.unsupported_format_typed_reason",
                 reason == "capture-error:unsupported-format" && nativeOk
-                && _unsupported.Format == "R10G10B10A2_UNORM" && _cleanupErrors.Count == 0,
+                && _unsupported.Format == "R10G10B10A2_UNORM"
+                && _unsupported.SwapEffect == "FLIP_DISCARD" && _cleanupErrors.Count == 0,
                 new { reason, stimulus = "separate startup --format r10g10b10a2 fixture; production swapchain descriptor detection",
                     actualUnsupportedBackBuffer = true, controlStatusWrittenByHarness = false,
                     format = _unsupported.Format, nativeReport = _unsupported.NativeReportSummary,
@@ -466,9 +502,19 @@ namespace ReTranHookAcceptance
             _summary["schema_version"] = 1;
             _summary["status"] = pass ? "PASS" : "FAIL";
             _summary["mode"] = _mode;
+            _summary["requested_restart_cycles"] = _requestedRestartCycles;
+            _summary["requested_swap_effect"] = _requestedSwapEffect;
             _summary["exclusive_proof"] = _mode == "exclusive"
                 && _selected?.Mode == "exclusive" && _selected.NativeSelfCheckPassed("exclusive") == true;
             _summary["fixture"] = _fixturePath;
+            _summary["fixture_sha256"] = _fixtureHash;
+            _summary["environment"] = new JsonObject
+            {
+                ["operating_system"] = RuntimeInformation.OSDescription,
+                ["os_architecture"] = RuntimeInformation.OSArchitecture.ToString(),
+                ["process_architecture"] = RuntimeInformation.ProcessArchitecture.ToString(),
+                ["dotnet_version"] = Environment.Version.ToString()
+            };
             _summary["core_assembly_directory"] = _coreDirectory;
             _summary["core_process_started"] = false;
             _summary["ocr_provider"] = "in-memory fake reading the real OCR shared-memory frame";
@@ -557,12 +603,15 @@ namespace ReTranHookAcceptance
         private bool _closeCompleted;
 
         public Fixture(
-            string executable, string role, string mode, string format, int width, int height, string directory)
+            string executable, string role, string mode, string format, int width, int height, string directory,
+            bool setFullscreen, string requestedSwapEffect)
         {
             _executable = executable;
             Role = role;
             Mode = mode;
+            SetFullscreen = setFullscreen;
             RequestedFormat = format;
+            RequestedSwapEffect = requestedSwapEffect;
             Format = format;
             RequestedWidth = width;
             RequestedHeight = height;
@@ -576,13 +625,17 @@ namespace ReTranHookAcceptance
                 ["requested_format"] = format,
                 ["requested_width"] = width,
                 ["requested_height"] = height,
+                ["set_fullscreen"] = setFullscreen,
+                ["requested_swap_effect"] = requestedSwapEffect,
                 ["pid"] = null
             };
         }
 
         public string Role { get; }
         public string Mode { get; }
+        public bool SetFullscreen { get; }
         public string RequestedFormat { get; }
+        public string RequestedSwapEffect { get; }
         public string Format { get; private set; }
         public int RequestedWidth { get; }
         public int RequestedHeight { get; }
@@ -599,6 +652,7 @@ namespace ReTranHookAcceptance
         public nint Hwnd { get; private set; }
         public string HwndHex { get; private set; } = "";
         public string PresentApi { get; private set; } = "";
+        public string SwapEffect { get; private set; } = "";
         public bool SwapchainPreexisting { get; private set; }
         public JsonObject Ready { get; private set; } = new();
         public JsonObject Evidence { get; }
@@ -615,8 +669,7 @@ namespace ReTranHookAcceptance
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
-            foreach (string argument in new[] { "--mode", Mode, "--present", "present", "--format", RequestedFormat, "--frames", "0",
-                "--width", RequestedWidth.ToString(), "--height", RequestedHeight.ToString(), "--report", _reportPath })
+            foreach (string argument in BuildArguments())
                 start.ArgumentList.Add(argument);
             Process = new Process { StartInfo = start };
             if (!Process.Start()) throw new InvalidOperationException("Could not start repository fixture.");
@@ -635,6 +688,7 @@ namespace ReTranHookAcceptance
             HwndHex = Ready["hwnd"]!.GetValue<string>();
             Hwnd = checked((nint)Convert.ToInt64(HwndHex, 16));
             PresentApi = Ready["present_api"]!.GetValue<string>();
+            SwapEffect = Ready["swap_effect"]!.GetValue<string>();
             Format = Ready["format"]!.GetValue<string>();
             Width = Ready["width"]!.GetValue<int>();
             Height = Ready["height"]!.GetValue<int>();
@@ -646,10 +700,31 @@ namespace ReTranHookAcceptance
             GetFullscreenStateHresult = Ready["get_fullscreen_state_hresult"]!.GetValue<string>();
             SwapchainPreexisting = Ready["swapchain_preexisting"]!.GetValue<bool>();
             Evidence["ready"] = Ready.DeepClone();
-            Evidence["arguments"] = new JsonArray("--mode", Mode, "--present", "present", "--format", RequestedFormat, "--frames", "0",
-                "--width", RequestedWidth.ToString(), "--height", RequestedHeight.ToString(), "--report", _reportPath);
+            Evidence["arguments"] = new JsonArray(
+                BuildArguments().Select(argument => (JsonNode?)argument).ToArray());
             _stdoutTail = Process.StandardOutput.ReadToEndAsync();
             _stderr = Process.StandardError.ReadToEndAsync();
+        }
+
+        private List<string> BuildArguments()
+        {
+            var arguments = new List<string>
+            {
+                "--mode", Mode,
+                "--present", "present",
+                "--format", RequestedFormat,
+                "--frames", "0",
+                "--width", RequestedWidth.ToString(),
+                "--height", RequestedHeight.ToString(),
+                "--report", _reportPath
+            };
+            if (SetFullscreen)
+            {
+                arguments.Add("--set-fullscreen");
+                arguments.Add("--swap-effect");
+                arguments.Add(RequestedSwapEffect);
+            }
+            return arguments;
         }
 
         public async Task CloseAsync()
@@ -1083,7 +1158,7 @@ try {
     }
 
     $json = [ReTranHookAcceptance.Driver]::RunAsync(
-        $fixture, $coreDirectory, $runDirectory, $Mode).GetAwaiter().GetResult()
+        $fixture, $coreDirectory, $runDirectory, $Mode, $RestartCycles, $SwapEffect).GetAwaiter().GetResult()
     [IO.File]::WriteAllText($summaryPath, $json)
     $summary = $json | ConvertFrom-Json
     Write-Host "D3D11 acceptance ($Mode): $($summary.status)"
