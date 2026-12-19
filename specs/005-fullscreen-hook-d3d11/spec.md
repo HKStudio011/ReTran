@@ -4,7 +4,9 @@
 
 **Created**: 2026-12-15
 
-**Status**: Approved — ready for subagent-driven implementation
+**Status**: Implemented — awaiting exclusive and real-game acceptance evidence (T031/T032)
+
+**Latest verification (2026-12-19)**: Rust 60/60; full parallel C# suite 1845 total, 0 errors, 0 failed, 2 OCR environment skips, 2 explicit not-run; frontend and Release builds pass; security and whole-branch fix waves re-reviewed clean. Skipped/not-run items are not counted as passes. T019/T027 remain open because the available desktop does not enter actual exclusive fullscreen; game + streaming, real sidecar, OBS raster, hosted CI/Azure signing and full budgets remain open.
 
 **Input**: Cho phép người dùng chủ động cấp quyền capture một game D3D11 đang chạy, kể cả exclusive fullscreen, rồi đưa frame vào pipeline OCR/dịch hiện có. Consent phải theo từng executable, có allowlist/revoke; stop/restart phải an toàn. Thiết kế đã duyệt tại `Docs/superpowers/specs/2026-12-15-exclusive-fullscreen-hook-design.md`.
 

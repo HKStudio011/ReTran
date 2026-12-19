@@ -100,7 +100,7 @@ Revoke entry trong Settings phải disable entry trong SQLite trước để ch�
 
 ### 6.2 Attach vào game đã chạy
 
-Không bắt buộc user launch game từ ReTran. Backend tạo temporary device/swapchain/queue trong chính game process để lấy đúng DXGI/D3D vtable của process, cài detour rồi giải phóng temporary objects. Detour chọn swapchain có `OutputWindow` khớp HWND đã consent, vì vậy hook có thể attach vào swapchain được tạo **trước** lúc injection.
+Không bắt buộc user launch game từ ReTran. Backend tạo temporary device/swapchain/queue trong chính game process để lấy đúng DXGI/D3D vtable của process, cài detour rồi giải phóng temporary objects. Discovery swapchain phải được tạo trên **hidden helper window do hook worker sở hữu**, không tạo trên HWND game vì flip model chỉ cho một swapchain trên một HWND; helper được hủy sau discovery và không bao giờ là capture target. Detour chọn swapchain có `OutputWindow` khớp HWND đã consent, vì vậy hook có thể attach vào swapchain được tạo **trước** lúc injection.
 
 Mỗi process chỉ có một active ReTran session. Guard bằng named mutex cùng session generation; lần inject lặp phải attach vào control session hiện có hoặc báo đã active, không cài chồng hook.
 

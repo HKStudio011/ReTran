@@ -79,31 +79,31 @@ description: "Task list for Exclusive Fullscreen Hook — D3D11 Vertical Slice"
 
 ### D3D11 backend tests
 
-- [ ] T013 [US1] Add failing `ExistingSwapchain_ConsentedHwnd_IsCaptured`, `OtherSwapchain_IsNeverPublished`, `BusyReadback_DropsCaptureTick`, `PresentFailure_StillCallsOriginal`, `Present1_UsesOriginalReturn`, `UnsupportedFormat_IsTerminal`, and `Panic_DisablesBackendWithoutUnwind` tests in `ReTran.OCR/hook/src/d3d11.rs`, `control.rs`, and `dll.rs`; run Cargo RED
+- [x] T013 [US1] Add failing `ExistingSwapchain_ConsentedHwnd_IsCaptured`, `OtherSwapchain_IsNeverPublished`, `BusyReadback_DropsCaptureTick`, `PresentFailure_StillCallsOriginal`, `Present1_UsesOriginalReturn`, `UnsupportedFormat_IsTerminal`, and `Panic_DisablesBackendWithoutUnwind` tests in `ReTran.OCR/hook/src/d3d11.rs`, `control.rs`, and `dll.rs`; run Cargo RED
 
 ### D3D11 backend implementation
 
-- [ ] T014 [US1] Implement minimal DllMain/session worker, in-process vtable discovery, consented-HWND filtering, original-preserving Present/Present1/ResizeBuffers detours, three-slot staging+event-query readback, and PID-stable bootstrap/control handshake in `ReTran.OCR/hook/src/dll.rs`, `control.rs`, and `d3d11.rs`; enforce `BackendApi`/`BackendState`/`TerminalStatus` from `data-model.md`, run Cargo GREEN, and commit T013+T014
+- [x] T014 [US1] Implement minimal DllMain/session worker, in-process vtable discovery using a hidden hook-owned helper window rather than the game HWND, consented-HWND filtering, original-preserving Present/Present1/ResizeBuffers detours, three-slot staging+event-query readback, and PID-stable bootstrap/control handshake in `ReTran.OCR/hook/src/dll.rs`, `control.rs`, and `d3d11.rs`; enforce `BackendApi`/`BackendState`/`TerminalStatus` from `data-model.md`, run Cargo GREEN, and commit T013+T014
 
 ### Core live-source tests
 
-- [ ] T015 [US1] Add failing control/frame-map generation, full/stale mapping, heartbeat, bounded Stop/Dispose, identity-change/final-permit-deny-before-injection, `InjectionTimeout_LateLoadStaysDormant`, late typed-failure event, full-path injection failure, and explicit fixture pixel/sequence tests in `ReTran.Tests/Hook/HookCaptureSourceTests.cs` and `ReTran.Tests/Hook/D3D11FixtureTests.cs`; mark only the real-fixture tests as explicit live tests and capture unit RED without injecting
+- [x] T015 [US1] Add failing control/frame-map generation, full/stale mapping, heartbeat, bounded Stop/Dispose, identity-change/final-permit-deny-before-injection, `InjectionTimeout_LateLoadStaysDormant`, late typed-failure event, full-path injection failure, and explicit fixture pixel/sequence tests in `ReTran.Tests/Hook/HookCaptureSourceTests.cs` and `ReTran.Tests/Hook/D3D11FixtureTests.cs`; mark only the real-fixture tests as explicit live tests and capture unit RED without injecting
 
 ### Core live-source implementation
 
-- [ ] T016 [US1] Complete `HookSessionManager.PrepareSourceAsync` and default PipelineHost wiring alongside the real source; implement ACL, PID-stable bootstrap control objects, dual-generation frame objects and resize handshake in `ReTran.Core/Capture/Hook/HookSharedMemory.cs`, covering `HookSessionControl.Generation`, `HookSessionControl.Nonce`, `HookSessionControl.CaptureFps`, `HookSessionControl.RequestedState`, `HookSessionControl.BackendApi`, `HookSessionControl.BackendState`, `HookSessionControl.TerminalStatus`, `HookSessionControl.RequiredWidth`, `HookSessionControl.RequiredHeight`, `HookSessionControl.FrameMapGeneration`, `HookSessionControl.FrameMapReady`, `HookSessionControl.CoreHeartbeatQpc`, `HookSessionControl.HookHeartbeatQpc`, and `HookSessionControl.LastErrorHResult` exactly as `data-model.md`; implement checked `CreateRemoteThread+LoadLibraryW` with timeout/late-load disabled-state handling in `ProcessInjector.cs`, final identity/bound-permit revalidation and the `ICaptureSource`/`ICaptureFailureSource` reader/lifecycle in `HookCaptureSource.cs`, and the self-checked Cargo→staging build in `Tools/Hook/BuildHook.ps1`; run unit GREEN then windowed fixture pixel/sequence tests and commit T015+T016
+- [x] T016 [US1] Complete `HookSessionManager.PrepareSourceAsync` and default PipelineHost wiring alongside the real source; implement ACL, PID-stable bootstrap control objects, dual-generation frame objects and resize handshake in `ReTran.Core/Capture/Hook/HookSharedMemory.cs`, covering `HookSessionControl.Generation`, `HookSessionControl.Nonce`, `HookSessionControl.CaptureFps`, `HookSessionControl.RequestedState`, `HookSessionControl.BackendApi`, `HookSessionControl.BackendState`, `HookSessionControl.TerminalStatus`, `HookSessionControl.RequiredWidth`, `HookSessionControl.RequiredHeight`, `HookSessionControl.FrameMapGeneration`, `HookSessionControl.FrameMapReady`, `HookSessionControl.CoreHeartbeatQpc`, `HookSessionControl.HookHeartbeatQpc`, and `HookSessionControl.LastErrorHResult` exactly as `data-model.md`; implement checked `CreateRemoteThread+LoadLibraryW` with timeout/late-load disabled-state handling in `ProcessInjector.cs`, final identity/bound-permit revalidation and the `ICaptureSource`/`ICaptureFailureSource` reader/lifecycle in `HookCaptureSource.cs`, and the self-checked Cargo→staging build in `Tools/Hook/BuildHook.ps1`; run unit GREEN then windowed fixture pixel/sequence tests and commit T015+T016
 
 ### App pipeline contract tests
 
-- [ ] T017 [P] [US1] Add failing `HookStart_ChecksAllowlistBeforeAuthorize`, `HookStart_SendsProcessIdHwndAndPermit`, early inspect/precheck, allowlist re-check plus authorize after local-LLM-ready and immediately before `core.start`, malformed/missing permit deny, permit revoke on rollback, existing Screen/Window unchanged, and hook-HWND active-anchor tests in `ReTran.Tests/PipelineControllerTests.cs` and `ReTran.Tests/Architecture/UiHomeContractTests.cs`; add concurrent allowlist serialization, tracker-clear, and unknown-path revoke regressions in `ReTran.Tests/Hook/HookAllowlistTests.cs`; run RED
+- [x] T017 [P] [US1] Add failing `HookStart_ChecksAllowlistBeforeAuthorize`, `HookStart_SendsProcessIdHwndAndPermit`, early inspect/precheck, allowlist re-check plus authorize after local-LLM-ready and immediately before `core.start`, malformed/missing permit deny, permit revoke on rollback, existing Screen/Window unchanged, and hook-HWND active-anchor tests in `ReTran.Tests/PipelineControllerTests.cs` and `ReTran.Tests/Architecture/UiHomeContractTests.cs`; add concurrent allowlist serialization, tracker-clear, and unknown-path revoke regressions in `ReTran.Tests/Hook/HookAllowlistTests.cs`; run RED
 
 ### App pipeline contract implementation
 
-- [ ] T018 [P] [US1] Extend `SourceSelection.UseWindow`, `SourceSelection.Monitor`, `SourceSelection.HwndHex`, `SourceSelection.UseHook`, and `SourceSelection.ProcessId` in `ReTran.UI/Contracts/PipelineDtos.cs` exactly as `data-model.md`, implement early current-allowlist precheck, post-LLM-ready re-check plus `hook.authorize` immediately before permit start JSON, permit revoke on rollback, pending/active hook identity with matching-path cancellation/stop seams in `ReTran.App/Core/PipelineController.cs`, preserving all existing three-argument callers and Screen/Window behavior; serialize shared `DbContext` access with one gate and clear tracking after writes in `ReTran.App/Services/HookAllowlist.cs`, run GREEN and commit T017+T018
+- [x] T018 [P] [US1] Extend `SourceSelection.UseWindow`, `SourceSelection.Monitor`, `SourceSelection.HwndHex`, `SourceSelection.UseHook`, and `SourceSelection.ProcessId` in `ReTran.UI/Contracts/PipelineDtos.cs` exactly as `data-model.md`, implement early current-allowlist precheck, post-LLM-ready re-check plus `hook.authorize` immediately before permit start JSON, permit revoke on rollback, pending/active hook identity with matching-path cancellation/stop seams in `ReTran.App/Core/PipelineController.cs`, preserving all existing three-argument callers and Screen/Window behavior; serialize shared `DbContext` access with one gate and clear tracking after writes in `ReTran.App/Services/HookAllowlist.cs`, run GREEN and commit T017+T018
 
 ### D3D11 vertical-slice acceptance
 
-- [ ] T019 [US1] Implement the explicit local-only orchestration in `Tools/Hook/Test-D3D11Fixture.ps1`, then prove pre-existing-swapchain capture, selected-HWND isolation, BGRA sequence correctness, unsupported-format reporting, and the existing `frame.translated` path using fake OCR/translator test doubles rather than an external provider; record windowed/exclusive results under `%LOCALAPPDATA%\Temp\opencode\retran-hook\` and commit only the harness
+- [ ] T019 [US1] Implement the explicit local-only orchestration in `Tools/Hook/Test-D3D11Fixture.ps1`, then prove pre-existing-swapchain capture, selected-HWND isolation, BGRA sequence correctness, unsupported-format reporting, and the existing `frame.translated` path using fake OCR/translator test doubles rather than an external provider; record windowed/exclusive results under `%LOCALAPPDATA%\Temp\opencode\retran-hook\` and commit the harness. Live evidence also permits focused `ReTran.OCR/hook/src/bin/d3d11_fixture.rs` fixes for correct exclusive creation (`ALLOW_MODE_SWITCH` + initial windowed state) and a startup-only non-BGRA format case; no production hook behavior may be changed to make acceptance easier
 
 **Checkpoint**: US1 captures and translates a consented D3D11 fixture without changing OCR/translation contracts or sending pixels through stdio
 
@@ -117,23 +117,23 @@ description: "Task list for Exclusive Fullscreen Hook — D3D11 Vertical Slice"
 
 ### Consent-service tests
 
-- [ ] T020 [US2] Add failing inspect allowed-state, explicit-grant upsert, changed-hash re-consent, durable-disable-before-Core-revoke, revoke-matching-pending-start cancellation, revoke-matching-active-stop ordering, revoke-other-no-stop, cleanup-failure-keeps-entry-denied, and DB-error fail-closed tests in `ReTran.Tests/Hook/HookConsentServiceTests.cs` and `ReTran.Tests/PipelineControllerTests.cs`; run RED
+- [x] T020 [US2] Add failing inspect allowed-state, explicit-grant upsert, changed-hash re-consent, durable-disable-before-Core-revoke, revoke-matching-pending-start cancellation, revoke-matching-active-stop ordering, revoke-other-no-stop, cleanup-failure-keeps-entry-denied, and DB-error fail-closed tests in `ReTran.Tests/Hook/HookConsentServiceTests.cs` and `ReTran.Tests/PipelineControllerTests.cs`; run RED
 
 ### Consent-service implementation
 
-- [ ] T021 [US2] Implement the exact DTO/interface from `contracts/hook-ipc.md` in `ReTran.UI/Contracts/IHookConsentService.cs` and `ReTran.App/Services/HookConsentService.cs`, use the concrete `PipelineController` only as the App-side inspect/permit/pending/active-session seam, disable the durable row before requesting permit revocation plus matching cancellation/rollback or stop, and preserve denial when cleanup fails, register the UI+App singletons in `ReTran.App/MauiProgram.cs`, run GREEN, and commit T020+T021
+- [x] T021 [US2] Implement the exact DTO/interface from `contracts/hook-ipc.md` in `ReTran.UI/Contracts/IHookConsentService.cs` and `ReTran.App/Services/HookConsentService.cs`, use the concrete `PipelineController` only as the App-side inspect/permit/pending/active-session seam, disable the durable row before requesting permit revocation plus matching cancellation/rollback or stop, and preserve denial when cleanup fails, register the UI+App singletons in `ReTran.App/MauiProgram.cs`, run GREEN, and commit T020+T021
 
 ### Consent/revoke UI tests
 
-- [ ] T022 [US2] Add failing Game-option/window-required, full-path+anti-cheat dialog, Cancel-no-side-effect, Allow-then-start, changed-hash prompt, Settings Capture list/revoke, VI/EN text, and active-revoke tests in `ReTran.Tests/Architecture/UiHomeContractTests.cs` and `ReTran.Tests/Architecture/UiSettingsContractTests.cs`; run RED
+- [x] T022 [US2] Add failing Game-option/window-required, full-path+anti-cheat dialog, Cancel-no-side-effect, Allow-then-start, changed-hash prompt, Settings Capture list/revoke, VI/EN text, and active-revoke tests in `ReTran.Tests/Architecture/UiHomeContractTests.cs` and `ReTran.Tests/Architecture/UiSettingsContractTests.cs`; run RED
 
 ### Consent/revoke UI implementation
 
-- [ ] T023 [US2] Add Game to the existing selector and explicit dialog flow in `ReTran.UI/Components/Pages/Home.razor`, create `ReTran.UI/Components/Shared/HookConsentDialog.razor`, add the allowlist/revoke card to the existing Capture section in `ReTran.UI/Components/Shared/SettingsPanel.razor`, add VI/EN keys in `ReTran.UI/Services/I18nStrings.cs`, run GREEN, and commit T022+T023
+- [x] T023 [US2] Add Game to the existing selector and explicit dialog flow in `ReTran.UI/Components/Pages/Home.razor`, create `ReTran.UI/Components/Shared/HookConsentDialog.razor`, add the allowlist/revoke card to the existing Capture section in `ReTran.UI/Components/Shared/SettingsPanel.razor`, add VI/EN keys in `ReTran.UI/Services/I18nStrings.cs`, run GREEN, and commit T022+T023
 
 ### Consent UI acceptance
 
-- [ ] T024 [US2] Run the fake-injection smoke in `Tools/Hook/Test-D3D11Fixture.ps1` for Cancel, Allow, changed hash, wrong PID/HWND, missing/expired/used permit, and revoke; verify no unintended start/injection and that Screen/Window still start, then record the results without capturing/sending screenshots
+- [x] T024 [US2] Run the fake-injection smoke in `Tools/Hook/Test-D3D11Fixture.ps1` for Cancel, Allow, changed hash, wrong PID/HWND, missing/expired/used permit, and revoke; verify no unintended start/injection and that Screen/Window still start, then record the results without capturing/sending screenshots
 
 **Checkpoint**: US2 is independently enforceable and every real/native path requires a current allowlist decision plus a valid bound Core permit
 
@@ -147,11 +147,11 @@ description: "Task list for Exclusive Fullscreen Hook — D3D11 Vertical Slice"
 
 ### Lifecycle regression tests
 
-- [ ] T025 [US3] Add failing `CoreHeartbeatTimeout_DisablesWriter`, `StopDuringReadback_DoesNotPublish`, `Restart_DoesNotStackHooks`, `ResizeBeyondCapacity_UsesNewGeneration`, `GameExit_CleansSource`, `DisposeTwice_IsSafe`, and panic-at-FFI tests in `ReTran.OCR/hook/src/control.rs`, `dll.rs`, `d3d11.rs`, `ReTran.Tests/Hook/HookCaptureSourceTests.cs`, and `ReTran.Tests/Hook/D3D11FixtureTests.cs`; run Rust+C# RED
+- [x] T025 [US3] Add failing `CoreHeartbeatTimeout_DisablesWriter`, `StopDuringReadback_DoesNotPublish`, `Restart_DoesNotStackHooks`, `ResizeBeyondCapacity_UsesNewGeneration`, `GameExit_CleansSource`, `DisposeTwice_IsSafe`, and panic-at-FFI tests in `ReTran.OCR/hook/src/control.rs`, `dll.rs`, `d3d11.rs`, `ReTran.Tests/Hook/HookCaptureSourceTests.cs`, and `ReTran.Tests/Hook/D3D11FixtureTests.cs`; run Rust+C# RED
 
 ### Lifecycle implementation
 
-- [ ] T026 [US3] Implement bounded heartbeat/disable/drain/dormant/restart and frame-map replacement behavior in `ReTran.OCR/hook/src/control.rs`, `dll.rs`, `d3d11.rs`, `ReTran.Core/Capture/Hook/HookSharedMemory.cs`, `ProcessInjector.cs`, and `HookCaptureSource.cs`, without remote `FreeLibrary` or automatic reinjection; run Rust+C# GREEN and commit T025+T026
+- [x] T026 [US3] Implement bounded heartbeat/disable/drain/dormant/restart and frame-map replacement behavior in `ReTran.OCR/hook/src/control.rs`, `dll.rs`, `d3d11.rs`, `ReTran.Core/Capture/Hook/HookSharedMemory.cs`, `ProcessInjector.cs`, and `HookCaptureSource.cs`, without remote `FreeLibrary` or automatic reinjection; run Rust+C# GREEN and commit T025+T026
 
 ### Lifecycle acceptance
 
@@ -165,9 +165,9 @@ description: "Task list for Exclusive Fullscreen Hook — D3D11 Vertical Slice"
 
 **Purpose**: Ship the native artifact deliberately, measure the real budget, and verify/converge the whole feature
 
-- [ ] T028 Add release-gate missing/wrong-architecture self-checks, then update `ReTran.Core/ReTran.Core.csproj`, `Tools/Release/Test-ReleasePackage.ps1`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml` to Cargo test/build explicitly, merge/require x64 `native/retran_hook.dll`, preserve App payload hashes, and sign the DLL when existing Azure signing is enabled; run CI-equivalent and negative package tests before committing
-- [ ] T029 Add the assert-based measurement driver in `Tools/Perf/Hook/Measure-Hook.ps1`, run a 60-second fixture and user-approved offline game + streaming acceptance where available, record CPU/detour/readback/drops/FPS/RAM/VRAM/mapping sizes and every unmeasured case in `Docs/performance.md`, and stop for user tradeoff if capture ≥2% or total CPU ≥8%
-- [ ] T030 Run every command in `specs/005-fullscreen-hook-d3d11/quickstart.md`, the full C# suite with isolated TEMP/TMP, `npm run build --prefix ReTran.UI/vite-project`, Release solution build, focused security review, whole-branch review, and `/speckit.converge`; update `specs/005-fullscreen-hook-d3d11/spec.md` status/tasks and fix all Critical/Important findings before requesting PR approval
+- [x] T028 Add release-gate missing/wrong-architecture self-checks, then update `ReTran.Core/ReTran.Core.csproj`, `Tools/Release/Test-ReleasePackage.ps1`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml` to Cargo test/build explicitly, merge/require x64 `native/retran_hook.dll`, preserve App payload hashes, and sign the DLL when existing Azure signing is enabled; run CI-equivalent and negative package tests before committing
+- [x] T029 Add the assert-based measurement driver in `Tools/Perf/Hook/Measure-Hook.ps1`, implement `HookSessionControl.LastPresentCompletedSequence` and `HookSessionControl.LastReadbackSequence` exactly as `data-model.md`, run a 60-second fixture and user-approved offline game + streaming acceptance where available, record CPU/detour/readback/drops/FPS/RAM/VRAM/mapping sizes and every unmeasured case in `Docs/performance.md`, and stop for user tradeoff if capture ≥2% or total CPU ≥8%
+- [x] T030 Run every command in `specs/005-fullscreen-hook-d3d11/quickstart.md`, the full C# suite with isolated TEMP/TMP, `npm run build --prefix ReTran.UI/vite-project`, Release solution build, focused security review, whole-branch review, and `/speckit.converge`; update `specs/005-fullscreen-hook-d3d11/spec.md` status/tasks and fix all Critical/Important findings before requesting PR approval
 
 ## Dependencies & Execution Order
 
@@ -217,3 +217,8 @@ description: "Task list for Exclusive Fullscreen Hook — D3D11 Vertical Slice"
 - **FR-017**: T016 and T028.
 - **FR-018**: T027–T030.
 - **SC-001 through SC-008**: T002–T030, with unmeasured/skipped criteria explicitly open rather than assumed.
+
+## Phase 7: Convergence
+
+- [ ] T031 After explicit user approval on a compatible interactive desktop, extend and run `Tools/Hook/Test-D3D11Fixture.ps1 -Mode Exclusive -RestartCycles 10` to prove pre-existing-swapchain BGRA/sequence correctness, selected-HWND isolation, fake OCR/translator delivery, typed unsupported-format handling, windowed↔exclusive resize/Alt-Tab/readback-stall recovery, Core loss/game exit, and ten Stop→Start cycles with monotonic generations, no post-Stop frames or stacked hooks, and bounded resources; record all results and environment limits under `%LOCALAPPDATA%\Temp\opencode\retran-hook\` per US1/AC1-4, US3/AC1-5, SC-001, SC-003, SC-004, T019, T027 (partial)
+- [ ] T032 With a user-approved offline D3D11 game on a compatible desktop, run App + Core + real OCR sidecar + OBS Browser Source while gaming and streaming, verify OBS raster/output locally, measure capture CPU, detour/readback p50/p95, drops, FPS delta, total App + Core + sidecar CPU, total RAM, VRAM and mapping sizes, record every result and unmeasured budget in `Docs/performance.md`, and stop for user tradeoff if capture ≥2% or total CPU ≥8% per FR-018, SC-005, T029 (partial)

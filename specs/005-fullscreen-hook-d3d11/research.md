@@ -12,7 +12,7 @@
 ## Decision 2 — Official `windows` crate and direct vtable detours
 
 - **Decision:** Use one Rust cdylib with the official `windows` crate. Create temporary DXGI/D3D11 objects inside the target process to obtain its actual vtables, replace Present/Present1/ResizeBuffers entries, and retain original function pointers.
-- **Rationale:** The vtable is obtained in the same process and can cover a swapchain created before injection. Matching `OutputWindow` selects only the consented HWND. Direct entry replacement avoids a new detour dependency and does not require a code trampoline.
+- **Rationale:** The vtable is obtained in the same process and can cover a swapchain created before injection. Matching `OutputWindow` selects only the consented HWND. The discovery swapchain uses a hidden helper window owned by the hook worker—not the game HWND—because flip model permits only one swapchain per window; helper objects are destroyed after vtable discovery. Direct entry replacement avoids a new detour dependency and does not require a code trampoline.
 - **Alternatives rejected:** Hooking only swapchain-creation APIs (misses already-running games); parsing exports/memory signatures (brittle); adding a third-party detour framework.
 
 ## Decision 3 — D3D11 event queries + bounded staging ring
