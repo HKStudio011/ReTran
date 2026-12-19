@@ -56,7 +56,12 @@ $assertionNames = if ($Mode -eq 'Consent') {
         $acceptanceAssertions += @(
             'lifecycle.stop_start_cycles',
             'lifecycle.no_post_stop_frames',
-            'lifecycle.bounded_resources'
+            'lifecycle.bounded_resources',
+            'stimulus.resize',
+            'stimulus.alt_tab',
+            'lifecycle.game_exit',
+            'lifecycle.core_loss',
+            'lifecycle.readback_stall'
         )
     }
     $acceptanceAssertions += @(
@@ -136,6 +141,11 @@ namespace ReTranHookAcceptance
                 names.Add("lifecycle.stop_start_cycles");
                 names.Add("lifecycle.no_post_stop_frames");
                 names.Add("lifecycle.bounded_resources");
+                names.Add("stimulus.resize");
+                names.Add("stimulus.alt_tab");
+                names.Add("lifecycle.game_exit");
+                names.Add("lifecycle.core_loss");
+                names.Add("lifecycle.readback_stall");
             }
             names.Add("capture.unsupported_format_typed_reason");
             names.Add("fixture.native_self_check");
@@ -156,6 +166,7 @@ namespace ReTranHookAcceptance
         private readonly List<JsonObject> _lifecycleCycles = new();
         private readonly List<JsonObject> _resourceSamples = new();
         private readonly DisplaySnapshot _displayBefore;
+        private bool _preStimulusNativeSelfCheckPassed;
         private readonly StringWriter _coreErrors = new();
         private const int MaxHandleGrowth = 32;
         private const long MaxWorkingSetGrowthBytes = 16L * 1024 * 1024;
@@ -191,7 +202,7 @@ namespace ReTranHookAcceptance
                     ["name"] = name,
                     ["mode"] = _mode,
                     ["status"] = "unrun",
-                    ["details"] = null
+                    ["details"] = UnrunDetails(name)
                 });
             }
         }
@@ -306,7 +317,10 @@ namespace ReTranHookAcceptance
                         fakeTranslatorInputs = _translator.Inputs, cachePut, externalProvider = false });
 
                 if (_mode == "exclusive")
+                {
                     RequireLifecycleAssertions();
+                    await RunExclusiveStimuliAsync().ConfigureAwait(false);
+                }
 
                 // End any residual session before a separate windowed non-BGRA fixture proves the
                 // production detector from its real back buffer. No control status is written here.
@@ -330,11 +344,11 @@ namespace ReTranHookAcceptance
 
         private async Task<Fixture> StartFixtureAsync(
             string role, string mode, string format = "bgra8", int width = 64, int height = 48,
-            bool setFullscreen = false)
+            bool setFullscreen = false, int? resizeAt = null, int resizeWidth = 0, int resizeHeight = 0)
         {
             var fixture = new Fixture(
                 _fixturePath, role, mode, format, width, height, _directory,
-                setFullscreen, _requestedSwapEffect);
+                setFullscreen, _requestedSwapEffect, resizeAt, resizeWidth, resizeHeight);
             _processes.Add(fixture.Evidence);
             try
             {
@@ -552,6 +566,309 @@ namespace ReTranHookAcceptance
                     samples = _resourceSamples.Select(node => (JsonNode?)node.DeepClone()).ToArray() });
         }
 
+        private async Task RunExclusiveStimuliAsync()
+        {
+            const int resizeWidth = 1280;
+            const int resizeHeight = 720;
+            const int resizeAt = 500;
+
+            await StopPipelineAsync().ConfigureAwait(false);
+            await _selected!.CloseAsync().ConfigureAwait(false);
+            _preStimulusNativeSelfCheckPassed = _selected.NativeSelfCheckPassed(_mode);
+            _selected = await StartFixtureAsync(
+                "selected-stimulus", _mode, "bgra8",
+                _displayBefore.Width, _displayBefore.Height,
+                setFullscreen: true,
+                resizeAt: resizeAt,
+                resizeWidth: resizeWidth,
+                resizeHeight: resizeHeight).ConfigureAwait(false);
+
+            FakeOcr ocr = new();
+            FakeTranslator translator = new();
+            var registry = new TranslatorRegistry();
+            registry.Register(translator);
+            LoopTransport transport = new();
+            var server = new JsonRpcServer();
+            using CancellationTokenSource serverCts = new();
+            Task serverTask = server.RunAsync(transport, serverCts.Token);
+            HookSessionManager manager = CreateManager(_coreDirectory);
+            PipelineHost host = new(ocr, registry, server, _coreErrors,
+                sourceFactory: null, annotator: null, annotatorFps: 10,
+                preparedHookFactory: manager.PrepareSourceAsync);
+            _manager = manager;
+            _host = host;
+            _ocr = ocr;
+            _translator = translator;
+            _transport = transport;
+            _serverCts = serverCts;
+            _serverTask = serverTask;
+
+            try
+            {
+                JsonNode authorized = (await manager.AuthorizeAsync(new JsonObject
+                {
+                    ["processId"] = _selected.ProcessId,
+                    ["hwnd"] = _selected.HwndHex
+                }, CancellationToken.None).ConfigureAwait(false))!;
+                string permit = authorized["permit"]!.GetValue<string>();
+                JsonObject start = new()
+                {
+                    ["source"] = new JsonObject
+                    {
+                        ["kind"] = "hook",
+                        ["processId"] = _selected.ProcessId,
+                        ["hwnd"] = _selected.HwndHex,
+                        ["permit"] = permit
+                    },
+                    ["translate"] = new JsonObject
+                    {
+                        ["provider"] = "fake-local-only",
+                        ["src"] = "en",
+                        ["dst"] = "vi"
+                    },
+                    ["ocrFps"] = 10,
+                    ["captureFps"] = 10,
+                    ["overlay"] = new JsonObject { ["cornerTicks"] = false }
+                };
+                await host.StartAsync(start, CancellationToken.None).ConfigureAwait(false);
+
+                HookControlEvidence? active = null;
+                string? controlError = null;
+                await WaitUntilAsync(() =>
+                {
+                    try
+                    {
+                        active = HookControlEvidence.Read(_selected.ProcessId, _selected.Hwnd);
+                        return ocr.RealFrameCount >= 3
+                            && ocr.Error is null
+                            && ocr.AllExactBgra
+                            && ocr.StrictSequences
+                            && transport.HasTranslation("fake-vi:fixture")
+                            && transport.HasCachePut("d3d11_fixture.exe", "fixture", "fake-vi:fixture")
+                            && active.BackendState == 2
+                            && active.TerminalStatus == 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        controlError = ex.ToString();
+                        return false;
+                    }
+                }, TimeSpan.FromSeconds(25), () => controlError ?? ocr.Error ?? transport.StateReason ?? _coreErrors.ToString()).ConfigureAwait(false);
+
+                HookControlEvidence activeControl = active ?? throw new InvalidDataException("Active stimulus control snapshot was not observed.");
+                JsonObject activeModules = CaptureHookModuleEvidence();
+                bool initialSizeObserved = ocr.HasLeadingExactFrames(
+                    _displayBefore.Width, _displayBefore.Height, 3);
+
+                bool resizeExact = false;
+                bool resizeTypedFailure = false;
+                string? resizeReason = null;
+                string? resizeTimeout = null;
+                DateTime resizeDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+                while (true)
+                {
+                    if (ocr.HasTrailingExactFrames(resizeWidth, resizeHeight, 3))
+                    {
+                        resizeExact = true;
+                        break;
+                    }
+                    resizeReason = transport.StateReason;
+                    if (IsTypedCaptureFailure(resizeReason))
+                    {
+                        resizeTypedFailure = true;
+                        break;
+                    }
+                    if (_selected.Process.HasExited)
+                        break;
+                    if (DateTime.UtcNow >= resizeDeadline)
+                    {
+                        resizeTimeout = "No exact 1280x720 frame or existing typed capture failure observed within 30 seconds.";
+                        break;
+                    }
+                    await Task.Delay(50).ConfigureAwait(false);
+                }
+
+                HookControlEvidence? resizeControl = null;
+                string? resizeControlError = null;
+                JsonObject? resizeModules = null;
+                if (!_selected.Process.HasExited)
+                {
+                    try { resizeControl = HookControlEvidence.Read(_selected.ProcessId, _selected.Hwnd); }
+                    catch (Exception ex) { resizeControlError = ex.ToString(); }
+                    try { resizeModules = CaptureHookModuleEvidence(); }
+                    catch (Exception ex) { resizeControlError = (resizeControlError ?? string.Empty) + ex; }
+                }
+
+                // A smaller resize can reuse the existing frame map, so required_* remains
+                // capacity; the exact captured frames prove the new back-buffer size.
+                bool resizeActive = resizeControl is not null
+                    && resizeControl.BackendState == 2
+                    && resizeControl.TerminalStatus == 0
+                    && resizeControl.FrameMapGeneration >= activeControl.FrameMapGeneration;
+                bool resizeRecovered = resizeExact && resizeActive
+                    && resizeModules?["count"]?.GetValue<int>() == 1;
+                bool resizeTyped = resizeTypedFailure
+                    && resizeControl is not null
+                    && resizeControl.TerminalStatus != 0
+                    && resizeModules?["count"]?.GetValue<int>() == 1;
+                bool resizePassed = !_selected.Process.HasExited
+                    && initialSizeObserved
+                    && ocr.Error is null
+                    && (resizeRecovered || resizeTyped);
+                Require("stimulus.resize", resizePassed, new
+                {
+                    stimulus = "repository fixture --resize-at 500 --resize-width 1280 --resize-height 720",
+                    initial_desktop_mode = new { width = _displayBefore.Width, height = _displayBefore.Height },
+                    initial_size_observed = initialSizeObserved,
+                    exact_new_size = resizeExact,
+                    typed_failure = resizeReason,
+                    timeout = resizeTimeout,
+                    process_alive = !_selected.Process.HasExited,
+                    active_control = resizeControl?.ToEvidence(),
+                    control_error = resizeControlError,
+                    active_hook_module_count = activeModules["count"],
+                    hook_module_count = resizeModules?["count"],
+                    ocr_frames = ocr.RealFrameCount,
+                    ocr_error = ocr.Error,
+                    control_status_written_by_harness = false
+                });
+
+                HookControlEvidence resizeBaseline = resizeControl ?? activeControl;
+                int framesBeforeAltTab = ocr.RealFrameCount;
+                bool attached = NativeWindow.AttachCurrentInput(_decoy!.Hwnd);
+                bool foregroundSet;
+                try
+                {
+                    foregroundSet = NativeWindow.SetForegroundWindow(_decoy.Hwnd);
+                }
+                finally
+                {
+                    if (attached) NativeWindow.DetachCurrentInput(_decoy.Hwnd);
+                }
+                nint foregroundAfter = NativeWindow.GetForegroundWindow();
+                bool foregroundChanged = foregroundSet && foregroundAfter == _decoy.Hwnd;
+                await WaitUntilAsync(() =>
+                    ocr.RealFrameCount >= framesBeforeAltTab + 3
+                    && ocr.HasTrailingExactFrames(resizeWidth, resizeHeight, 3)
+                    && ocr.Error is null
+                    && transport.StateReason is null,
+                    TimeSpan.FromSeconds(5), () => ocr.Error ?? transport.StateReason ?? _coreErrors.ToString()).ConfigureAwait(false);
+
+                HookControlEvidence afterAltTab = HookControlEvidence.Read(_selected.ProcessId, _selected.Hwnd);
+                JsonObject afterAltModules = CaptureHookModuleEvidence();
+                bool decoyAlive = !_decoy.Process.HasExited;
+                bool decoyHookLoaded = decoyAlive && _decoy.Process.Modules.Cast<ProcessModule>()
+                    .Any(module => string.Equals(module.ModuleName, "retran_hook.dll", StringComparison.OrdinalIgnoreCase));
+                bool decoyControlExists = ControlMappingExists(_decoy.ProcessId);
+                bool sameSession = afterAltTab.ProcessId == _selected.ProcessId
+                    && afterAltTab.TargetHwnd == _selected.Hwnd
+                    && afterAltTab.Generation == resizeBaseline.Generation
+                    && afterAltTab.Nonce.SequenceEqual(resizeBaseline.Nonce)
+                    && afterAltTab.BackendState == 2
+                    && afterAltTab.TerminalStatus == 0;
+                bool noSecondHookSession = afterAltModules["count"]?.GetValue<int>() == 1
+                    && afterAltModules["present"]?.GetValue<bool>() == true
+                    && decoyAlive && !decoyHookLoaded && !decoyControlExists;
+                Require("stimulus.alt_tab",
+                    foregroundChanged && sameSession && noSecondHookSession
+                    && ocr.Error is null && transport.StateReason is null,
+                    new
+                    {
+                        stimulus = "SetForegroundWindow(decoy HWND) with attached current input thread",
+                        foreground_set_returned = foregroundSet,
+                        foreground_hwnd = "0x" + foregroundAfter.ToString("X"),
+                        decoy_hwnd = _decoy.HwndHex,
+                        selected_alive = !_selected.Process.HasExited,
+                        frames_before = framesBeforeAltTab,
+                        frames_after = ocr.RealFrameCount,
+                        session_before = resizeBaseline.ToEvidence(),
+                        session_after = afterAltTab.ToEvidence(),
+                        same_session = sameSession,
+                        selected_hook_modules = afterAltModules,
+                        decoy_alive = decoyAlive,
+                        decoy_hook_loaded = decoyHookLoaded,
+                        decoy_control_exists = decoyControlExists,
+                        pipeline_reason = transport.StateReason,
+                        control_status_written_by_harness = false
+                    });
+
+                HookControlEvidence beforeExit = HookControlEvidence.Read(_selected.ProcessId, _selected.Hwnd);
+                JsonObject exitModules = CaptureHookModuleEvidence();
+                int framesBeforeExit = ocr.RealFrameCount;
+                await _selected.CloseAsync().ConfigureAwait(false);
+                string? exitWaitError = null;
+                try
+                {
+                    await WaitUntilAsync(() => transport.StateReason == "capture-error:hook-timeout",
+                        TimeSpan.FromSeconds(5), () => transport.StateReason ?? _coreErrors.ToString()).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    exitWaitError = ex.ToString();
+                }
+
+                bool typedProcessExit = transport.StateReason == "capture-error:hook-timeout"
+                    && _coreErrors.ToString().Contains("authorized process exited.", StringComparison.Ordinal);
+                bool cleanGameExit = _selected.Process.HasExited
+                    && _selected.CleanupError is null
+                    && _selected.Evidence["exit_code"]?.GetValue<int>() == 0
+                    && _selected.NativeReportSummary?["status"]?.GetValue<string>() == "ok";
+                bool noReinjection = exitModules["count"]?.GetValue<int>() == 1
+                    && beforeExit.BackendState == 2
+                    && beforeExit.TerminalStatus == 0;
+                Require("lifecycle.game_exit",
+                    typedProcessExit && cleanGameExit && noReinjection && exitWaitError is null,
+                    new
+                    {
+                        stimulus = "CloseMainWindow on the selected fixture while its authorized hook session was active",
+                        pipeline_reason = transport.StateReason,
+                        core_stderr = _coreErrors.ToString(),
+                        process_exited = _selected.Process.HasExited,
+                        exit_code = _selected.Evidence["exit_code"],
+                        cleanup = _selected.Evidence["cleanup"],
+                        native_report_status = _selected.NativeReportSummary?["status"],
+                        frames_before_exit = framesBeforeExit,
+                        active_control = beforeExit.ToEvidence(),
+                        hook_module_count_before_exit = exitModules["count"],
+                        replacement_process_started = false,
+                        second_authorize_or_start_after_exit = false,
+                        wait_error = exitWaitError,
+                        control_status_written_by_harness = false
+                    });
+            }
+            finally
+            {
+                await StopPipelineAsync().ConfigureAwait(false);
+            }
+        }
+
+        private static bool IsTypedCaptureFailure(string? reason)
+            => reason is
+                "capture-error:device-lost" or
+                "capture-error:protocol-error" or
+                "capture-error:hook-timeout" or
+                "capture-error:backend-panic" or
+                "capture-error:unsupported-format" or
+                "capture-error:injection-failed" or
+                "capture-error:consent-denied";
+
+        private static JsonObject? UnrunDetails(string name) => name switch
+        {
+            "lifecycle.core_loss" => new JsonObject
+            {
+                ["reason"] = "The harness hosts PipelineHost, HookSessionManager and the fake JSON-RPC transport inside this PowerShell process; it does not start a separate Core process (core_process_started=false). No existing fixture or control surface stops only the Core peer/heartbeat while keeping the harness and hook session alive. Killing this process would also destroy the stimulus, and manually writing the control heartbeat is forbidden, so a faithful live Core-loss stimulus is unavailable.",
+                ["existing_typed_surface"] = "capture-error:hook-timeout",
+                ["control_status_written_by_harness"] = false
+            },
+            "lifecycle.readback_stall" => new JsonObject
+            {
+                ["reason"] = "The repository fixture exposes --device-error-at, which returns a device-removal HRESULT, but it has no control that blocks or delays a real GPU readback/Map while keeping the process and session alive. Forcing a stall would require a fixture or production-hook change, or manually writing control/readback state; both are forbidden, so a faithful live readback-stall stimulus is unavailable.",
+                ["existing_typed_surface"] = "capture-error:device-lost",
+                ["control_status_written_by_harness"] = false
+            },
+            _ => null
+        };
+
         private JsonObject AddResourceSample(string phase)
         {
             Process process = _selected!.Process;
@@ -711,10 +1028,13 @@ namespace ReTranHookAcceptance
             if (_decoy is not null) await _decoy.CloseAsync().ConfigureAwait(false);
             if (_unsupported is not null) await _unsupported.CloseAsync().ConfigureAwait(false);
 
-            bool nativeOk = _selected?.NativeSelfCheckPassed(_mode) == true
+            bool preStimulusNativeOk = _mode != "exclusive" || _preStimulusNativeSelfCheckPassed;
+            bool nativeOk = preStimulusNativeOk
+                && _selected?.NativeSelfCheckPassed(_mode) == true
                 && _decoy?.NativeSelfCheckPassed(_mode == "exclusive" ? "windowed" : _mode) == true;
             Record("fixture.native_self_check", nativeOk,
-                new { selected = _selected?.NativeReportSummary, decoy = _decoy?.NativeReportSummary });
+                new { pre_stimulus_selected = _preStimulusNativeSelfCheckPassed,
+                    selected = _selected?.NativeReportSummary, decoy = _decoy?.NativeReportSummary });
 
             DisplaySnapshot after = DisplaySnapshot.Capture();
             bool displayRestored = _displayBefore.Matches(after);
@@ -740,10 +1060,17 @@ namespace ReTranHookAcceptance
 
         private void FinalizeEvidence()
         {
-            bool pass = !_summary.ContainsKey("harness_error")
-                && _assertions.All(node => node?["status"]?.GetValue<string>() == "pass");
+            bool noHarnessError = !_summary.ContainsKey("harness_error");
+            bool allExecutedPassed = _assertions
+                .Where(node => node?["status"]?.GetValue<string>() != "unrun")
+                .All(node => node?["status"]?.GetValue<string>() == "pass");
+            bool hasUnrun = _assertions
+                .Any(node => node?["status"]?.GetValue<string>() == "unrun");
+            bool complete = noHarnessError && allExecutedPassed && !hasUnrun;
             _summary["schema_version"] = 1;
-            _summary["status"] = pass ? "PASS" : "FAIL";
+            _summary["status"] = complete ? "PASS"
+                : noHarnessError && allExecutedPassed ? "INCOMPLETE" : "FAIL";
+            _summary["t031_complete"] = complete;
             _summary["mode"] = _mode;
             _summary["requested_restart_cycles"] = _requestedRestartCycles;
             _summary["requested_swap_effect"] = _requestedSwapEffect;
@@ -858,7 +1185,8 @@ namespace ReTranHookAcceptance
 
         private HookControlEvidence(
             int processId, nint targetHwnd, uint requestedState, ulong generation, byte[] nonce,
-            uint backendState, uint terminalStatus, ulong frameMapGeneration, ulong latestPublishedSequence)
+            uint backendState, uint terminalStatus, uint requiredWidth, uint requiredHeight,
+            int lastErrorHResult, ulong frameMapGeneration, ulong latestPublishedSequence)
         {
             ProcessId = processId;
             TargetHwnd = targetHwnd;
@@ -867,6 +1195,9 @@ namespace ReTranHookAcceptance
             Nonce = nonce;
             BackendState = backendState;
             TerminalStatus = terminalStatus;
+            RequiredWidth = requiredWidth;
+            RequiredHeight = requiredHeight;
+            LastErrorHResult = lastErrorHResult;
             FrameMapGeneration = frameMapGeneration;
             LatestPublishedSequence = latestPublishedSequence;
         }
@@ -878,6 +1209,9 @@ namespace ReTranHookAcceptance
         public byte[] Nonce { get; }
         public uint BackendState { get; }
         public uint TerminalStatus { get; }
+        public uint RequiredWidth { get; }
+        public uint RequiredHeight { get; }
+        public int LastErrorHResult { get; }
         public ulong FrameMapGeneration { get; }
         public ulong LatestPublishedSequence { get; }
 
@@ -906,6 +1240,9 @@ namespace ReTranHookAcceptance
             byte[] nonce = bytes.AsSpan(40, 16).ToArray();
             uint backendState = ReadU32(bytes, 64);
             uint terminalStatus = ReadU32(bytes, 68);
+            uint requiredWidth = ReadU32(bytes, 72);
+            uint requiredHeight = ReadU32(bytes, 76);
+            int lastErrorHResult = unchecked((int)ReadU32(bytes, 104));
             ulong frameMapGeneration = ReadU64(bytes, 80);
             ulong latestPublishedSequence = ReadU64(bytes, 112);
             if (requestedState > 2 || backendState > 5 || terminalStatus > 7)
@@ -916,7 +1253,8 @@ namespace ReTranHookAcceptance
                 throw new InvalidDataException("Control mapping reserved bytes are not zero.");
             return new HookControlEvidence(
                 processId, targetHwnd, requestedState, generation, nonce,
-                backendState, terminalStatus, frameMapGeneration, latestPublishedSequence);
+                backendState, terminalStatus, requiredWidth, requiredHeight,
+                lastErrorHResult, frameMapGeneration, latestPublishedSequence);
         }
 
         public JsonObject ToEvidence() => new()
@@ -928,6 +1266,9 @@ namespace ReTranHookAcceptance
             ["nonce"] = Convert.ToHexString(Nonce),
             ["backend_state"] = BackendState,
             ["terminal_status"] = TerminalStatus,
+            ["required_width"] = RequiredWidth,
+            ["required_height"] = RequiredHeight,
+            ["last_error_hresult"] = "0x" + LastErrorHResult.ToString("X8"),
             ["frame_map_generation"] = FrameMapGeneration,
             ["latest_published_sequence"] = LatestPublishedSequence,
             ["control_mapping_valid"] = true
@@ -949,7 +1290,8 @@ namespace ReTranHookAcceptance
 
         public Fixture(
             string executable, string role, string mode, string format, int width, int height, string directory,
-            bool setFullscreen, string requestedSwapEffect)
+            bool setFullscreen, string requestedSwapEffect,
+            int? resizeAt = null, int resizeWidth = 0, int resizeHeight = 0)
         {
             _executable = executable;
             Role = role;
@@ -957,6 +1299,9 @@ namespace ReTranHookAcceptance
             SetFullscreen = setFullscreen;
             RequestedFormat = format;
             RequestedSwapEffect = requestedSwapEffect;
+            ResizeAt = resizeAt;
+            ResizeWidth = resizeWidth;
+            ResizeHeight = resizeHeight;
             Format = format;
             RequestedWidth = width;
             RequestedHeight = height;
@@ -972,6 +1317,9 @@ namespace ReTranHookAcceptance
                 ["requested_height"] = height,
                 ["set_fullscreen"] = setFullscreen,
                 ["requested_swap_effect"] = requestedSwapEffect,
+                ["resize_at"] = resizeAt,
+                ["resize_width"] = resizeAt is null ? 0 : resizeWidth,
+                ["resize_height"] = resizeAt is null ? 0 : resizeHeight,
                 ["pid"] = null
             };
         }
@@ -981,6 +1329,9 @@ namespace ReTranHookAcceptance
         public bool SetFullscreen { get; }
         public string RequestedFormat { get; }
         public string RequestedSwapEffect { get; }
+        public int? ResizeAt { get; }
+        public int ResizeWidth { get; }
+        public int ResizeHeight { get; }
         public string Format { get; private set; }
         public int RequestedWidth { get; }
         public int RequestedHeight { get; }
@@ -1069,6 +1420,15 @@ namespace ReTranHookAcceptance
                 arguments.Add("--swap-effect");
                 arguments.Add(RequestedSwapEffect);
             }
+            if (ResizeAt is int at)
+            {
+                arguments.Add("--resize-at");
+                arguments.Add(at.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                arguments.Add("--resize-width");
+                arguments.Add(ResizeWidth.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                arguments.Add("--resize-height");
+                arguments.Add(ResizeHeight.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
             return arguments;
         }
 
@@ -1124,6 +1484,7 @@ namespace ReTranHookAcceptance
                         ["initial_height"] = report["initial_size"]?[1]?.GetValue<int>(),
                         ["final_width"] = report["final_size"]?[0]?.GetValue<int>(),
                         ["final_height"] = report["final_size"]?[1]?.GetValue<int>(),
+                        ["resize_applied"] = report["resize_applied"]?.GetValue<bool>(),
                         ["frames_checked"] = report["frames_checked"]?.GetValue<ulong>(),
                         ["exact_bgra_match"] = report["self_check"]?["exact_bgra_match"]?.GetValue<bool>(),
                         ["exact_format_match"] = report["self_check"]?["exact_format_match"]?.GetValue<bool>()
@@ -1170,8 +1531,9 @@ namespace ReTranHookAcceptance
             && NativeReportSummary["get_fullscreen_state_hresult"]?.GetValue<string>() == GetFullscreenStateHresult
             && NativeReportSummary["initial_width"]?.GetValue<int>() == Width
             && NativeReportSummary["initial_height"]?.GetValue<int>() == Height
-            && NativeReportSummary["final_width"]?.GetValue<int>() == Width
-            && NativeReportSummary["final_height"]?.GetValue<int>() == Height
+            && NativeReportSummary["final_width"]?.GetValue<int>() == (ResizeAt is null ? Width : ResizeWidth)
+            && NativeReportSummary["final_height"]?.GetValue<int>() == (ResizeAt is null ? Height : ResizeHeight)
+            && (ResizeAt is null || NativeReportSummary["resize_applied"]?.GetValue<bool>() == true)
             && NativeReportSummary["frames_checked"]?.GetValue<ulong>() > 0
             && NativeReportSummary["exact_format_match"]?.GetValue<bool>() == true;
     }
@@ -1187,6 +1549,35 @@ namespace ReTranHookAcceptance
         public bool StrictSequences { get; private set; } = true;
         public string? Error { get; private set; }
         public JsonArray Evidence { get { lock (_gate) return _frames.DeepClone().AsArray(); } }
+
+        public bool HasLeadingExactFrames(int width, int height, int count)
+        {
+            lock (_gate)
+                return _frames.Count >= count
+                    && HasExactFrames(_frames, 0, count, width, height);
+        }
+
+        public bool HasTrailingExactFrames(int width, int height, int count)
+        {
+            lock (_gate)
+                return _frames.Count >= count
+                    && HasExactFrames(_frames, _frames.Count - count, count, width, height);
+        }
+
+        private static bool HasExactFrames(
+            JsonArray frames, int start, int count, int width, int height)
+        {
+            for (int index = start; index < start + count; index++)
+            {
+                JsonNode? frame = frames[index];
+                if (frame?["width"]?.GetValue<int>() != width
+                    || frame["height"]?.GetValue<int>() != height
+                    || frame["exact_bgra"]?.GetValue<bool>() != true
+                    || frame["strictly_increasing"]?.GetValue<bool>() != true)
+                    return false;
+            }
+            return true;
+        }
 
         public Task<JsonNode?> CallAsync(string method, JsonNode? parameters, CancellationToken ct)
         {
@@ -1388,6 +1779,44 @@ namespace ReTranHookAcceptance
         }
     }
 
+    internal static class NativeWindow
+    {
+        public static nint GetForegroundWindow() => GetForegroundWindowNative();
+
+        public static bool SetForegroundWindow(nint hwnd) => SetForegroundWindowNative(hwnd);
+
+        public static bool AttachCurrentInput(nint targetHwnd)
+        {
+            uint currentThread = GetCurrentThreadId();
+            uint targetThread = GetWindowThreadProcessId(targetHwnd, out _);
+            return currentThread != 0 && targetThread != 0 && currentThread != targetThread
+                && AttachThreadInput(currentThread, targetThread, true);
+        }
+
+        public static void DetachCurrentInput(nint targetHwnd)
+        {
+            uint currentThread = GetCurrentThreadId();
+            uint targetThread = GetWindowThreadProcessId(targetHwnd, out _);
+            if (currentThread != 0 && targetThread != 0 && currentThread != targetThread)
+                AttachThreadInput(currentThread, targetThread, false);
+        }
+
+        [DllImport("user32.dll", EntryPoint = "GetForegroundWindow")]
+        private static extern nint GetForegroundWindowNative();
+
+        [DllImport("user32.dll", EntryPoint = "SetForegroundWindow")]
+        private static extern bool SetForegroundWindowNative(nint hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+    }
+
     internal sealed class DisplaySnapshot
     {
         private DEVMODE _mode;
@@ -1477,7 +1906,9 @@ try {
         Write-Host "Hook consent smoke ($Mode; fake injection only): $($summary.status)"
         Write-Host "Evidence: $runDirectory"
         if ($smokeExitCode -ne 0 -or $summary.status -ne 'PASS') {
-            if ($summary.harness_error) { Write-Error $summary.harness_error -ErrorAction Continue }
+            if ($summary.PSObject.Properties['harness_error'] -and $summary.harness_error) {
+                Write-Error $summary.harness_error -ErrorAction Continue
+            }
             exit 1
         }
         exit 0
@@ -1510,7 +1941,9 @@ try {
     Write-Host "D3D11 acceptance ($Mode): $($summary.status)"
     Write-Host "Evidence: $runDirectory"
     if ($summary.status -ne 'PASS') {
-        if ($summary.harness_error) { Write-Error $summary.harness_error -ErrorAction Continue }
+        if ($summary.PSObject.Properties['harness_error'] -and $summary.harness_error) {
+            Write-Error $summary.harness_error -ErrorAction Continue
+        }
         exit 1
     }
     exit 0
