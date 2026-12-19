@@ -745,6 +745,17 @@ struct Renderer {
     height: u32,
 }
 
+/// Whether the swapchain descriptor starts windowed.
+///
+/// Direct exclusive creates a fullscreen swapchain; a `--set-fullscreen`
+/// exclusive probe deliberately starts windowed and transitions with
+/// SetFullscreenState so creation-state failure stays distinguishable from
+/// transition failure. Reporting uses this descriptor truth, not the
+/// requested mode alone.
+fn initially_windowed(config: &Config) -> bool {
+    config.mode == Mode::Windowed || config.set_fullscreen
+}
+
 fn swap_chain_desc(config: &Config, output_window: Hwnd) -> DxgiSwapChainDesc {
     DxgiSwapChainDesc {
         buffer_desc: DxgiModeDesc {
@@ -762,10 +773,7 @@ fn swap_chain_desc(config: &Config, output_window: Hwnd) -> DxgiSwapChainDesc {
         buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
         buffer_count: 2,
         output_window,
-        // Exclusive uses direct fullscreen creation; Windowed keeps its original descriptor.
-        // A --set-fullscreen probe deliberately starts windowed and transitions with
-        // SetFullscreenState so we can distinguish creation-state failure from transition failure.
-        windowed: i32::from(config.mode == Mode::Windowed || config.set_fullscreen),
+        windowed: i32::from(initially_windowed(config)),
         swap_effect: config.swap_effect.dxgi_swap_effect(),
         flags: if config.mode == Mode::Exclusive {
             DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH
@@ -1164,7 +1172,7 @@ impl Report {
             self.config.height,
             refresh_rate.numerator,
             refresh_rate.denominator,
-            self.config.mode == Mode::Windowed,
+            initially_windowed(&self.config),
             self.config.mode == Mode::Exclusive,
             self.fullscreen,
             self.config.width,
@@ -1215,7 +1223,7 @@ fn run(config: Config) -> Result<Report, String> {
         config.height,
         refresh_rate.numerator,
         refresh_rate.denominator,
-        config.mode == Mode::Windowed,
+        initially_windowed(&config),
         config.mode == Mode::Exclusive,
         renderer.fullscreen
     );
@@ -1287,7 +1295,7 @@ fn failure_json(config: &Config, error: &str) -> String {
         config.height,
         refresh_rate.numerator,
         refresh_rate.denominator,
-        config.mode == Mode::Windowed,
+        initially_windowed(config),
         config.mode == Mode::Exclusive,
         config.device_error_at.is_some(),
         json_escape(error)
@@ -1399,6 +1407,30 @@ mod tests {
         );
         assert_eq!(0, desc.buffer_desc.refresh_rate.numerator);
         assert_eq!(0, desc.buffer_desc.refresh_rate.denominator);
+    }
+
+    #[test]
+    fn initially_windowed_reflects_set_fullscreen_transition() {
+        let windowed = Config::parse(Vec::new()).unwrap();
+        assert!(initially_windowed(&windowed));
+
+        let direct_exclusive = Config::parse(
+            ["--mode", "exclusive"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )
+        .unwrap();
+        assert!(!initially_windowed(&direct_exclusive));
+
+        let transitioning = Config::parse(
+            ["--mode", "exclusive", "--set-fullscreen"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )
+        .unwrap();
+        assert!(initially_windowed(&transitioning));
     }
 
     #[test]
