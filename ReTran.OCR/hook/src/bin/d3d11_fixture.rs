@@ -327,6 +327,7 @@ struct Config {
     report: PathBuf,
     resize: Option<(u64, u32, u32)>,
     device_error_at: Option<u64>,
+    set_fullscreen: bool,
 }
 
 impl Config {
@@ -339,6 +340,7 @@ impl Config {
         let mut width = 320;
         let mut height = 180;
         let mut report = None;
+        let mut set_fullscreen = false;
         let mut resize_at = None;
         let mut resize_width = None;
         let mut resize_height = None;
@@ -395,6 +397,11 @@ impl Config {
                 "--device-error-at" => {
                     device_error_at = Some(parse_sequence(option, value(index)?)?);
                 }
+                "--set-fullscreen" => {
+                    set_fullscreen = true;
+                    index += 1;
+                    continue;
+                }
                 _ => return Err(format!("unknown option '{option}'")),
             }
             index += 2;
@@ -439,6 +446,7 @@ impl Config {
             report,
             resize,
             device_error_at,
+            set_fullscreen,
         })
     }
 }
@@ -755,7 +763,9 @@ fn swap_chain_desc(config: &Config, output_window: Hwnd) -> DxgiSwapChainDesc {
         buffer_count: 2,
         output_window,
         // Exclusive uses direct fullscreen creation; Windowed keeps its original descriptor.
-        windowed: i32::from(config.mode == Mode::Windowed),
+        // A --set-fullscreen probe deliberately starts windowed and transitions with
+        // SetFullscreenState so we can distinguish creation-state failure from transition failure.
+        windowed: i32::from(config.mode == Mode::Windowed || config.set_fullscreen),
         swap_effect: config.swap_effect.dxgi_swap_effect(),
         flags: if config.mode == Mode::Exclusive {
             DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH
@@ -779,6 +789,20 @@ fn get_fullscreen_state(swap_chain: *mut c_void) -> Result<bool, String> {
     };
     check_hr(hr, "IDXGISwapChain::GetFullscreenState")?;
     Ok(fullscreen != 0)
+}
+
+fn set_fullscreen_state(swap_chain: *mut c_void) -> Result<(), String> {
+    // SAFETY: swap_chain is live; slot ten is SetFullscreenState. TRUE selects
+    // fullscreen mode and a null target lets DXGI choose the window's output.
+    let hr = unsafe {
+        let set_fullscreen: unsafe extern "system" fn(
+            *mut c_void,
+            i32,
+            *mut *mut c_void,
+        ) -> HRESULT = vtable_fn(swap_chain, 10);
+        set_fullscreen(swap_chain, 1, null_mut())
+    };
+    check_hr(hr, "IDXGISwapChain::SetFullscreenState")
 }
 
 impl Renderer {
@@ -817,7 +841,12 @@ impl Renderer {
         } else {
             None
         };
-        let fullscreen = get_fullscreen_state(swap_chain.as_ptr())?;
+        let fullscreen = if config.set_fullscreen {
+            set_fullscreen_state(swap_chain.as_ptr())?;
+            get_fullscreen_state(swap_chain.as_ptr())?
+        } else {
+            get_fullscreen_state(swap_chain.as_ptr())?
+        };
         let expected_fullscreen = config.mode == Mode::Exclusive;
         if fullscreen != expected_fullscreen {
             return Err(format!(
