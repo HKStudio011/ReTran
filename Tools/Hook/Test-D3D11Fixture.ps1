@@ -571,10 +571,23 @@ namespace ReTranHookAcceptance
             const int resizeWidth = 1280;
             const int resizeHeight = 720;
             const int resizeAt = 500;
+            int fixtureStartCalls = 0;
+            int authorizeCalls = 0;
+            int pipelineStartCalls = 0;
+
+            if (_displayBefore.Width == resizeWidth && _displayBefore.Height == resizeHeight)
+                Require("stimulus.resize", false, new
+                {
+                    reason = "The current desktop mode already equals the 1280x720 target, so a dimension-change stimulus cannot be proven.",
+                    desktop = new { width = _displayBefore.Width, height = _displayBefore.Height },
+                    target = new { width = resizeWidth, height = resizeHeight },
+                    control_status_written_by_harness = false
+                });
 
             await StopPipelineAsync().ConfigureAwait(false);
             await _selected!.CloseAsync().ConfigureAwait(false);
             _preStimulusNativeSelfCheckPassed = _selected.NativeSelfCheckPassed(_mode);
+            fixtureStartCalls++;
             _selected = await StartFixtureAsync(
                 "selected-stimulus", _mode, "bgra8",
                 _displayBefore.Width, _displayBefore.Height,
@@ -605,6 +618,7 @@ namespace ReTranHookAcceptance
 
             try
             {
+                authorizeCalls++;
                 JsonNode authorized = (await manager.AuthorizeAsync(new JsonObject
                 {
                     ["processId"] = _selected.ProcessId,
@@ -630,6 +644,7 @@ namespace ReTranHookAcceptance
                     ["captureFps"] = 10,
                     ["overlay"] = new JsonObject { ["cornerTicks"] = false }
                 };
+                pipelineStartCalls++;
                 await host.StartAsync(start, CancellationToken.None).ConfigureAwait(false);
 
                 HookControlEvidence? active = null;
@@ -661,7 +676,6 @@ namespace ReTranHookAcceptance
                     _displayBefore.Width, _displayBefore.Height, 3);
 
                 bool resizeExact = false;
-                bool resizeTypedFailure = false;
                 string? resizeReason = null;
                 string? resizeTimeout = null;
                 DateTime resizeDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
@@ -674,15 +688,12 @@ namespace ReTranHookAcceptance
                     }
                     resizeReason = transport.StateReason;
                     if (IsTypedCaptureFailure(resizeReason))
-                    {
-                        resizeTypedFailure = true;
                         break;
-                    }
                     if (_selected.Process.HasExited)
                         break;
                     if (DateTime.UtcNow >= resizeDeadline)
                     {
-                        resizeTimeout = "No exact 1280x720 frame or existing typed capture failure observed within 30 seconds.";
+                        resizeTimeout = "No exact 1280x720 transition observed within 30 seconds; a typed failure alone is not accepted as resize proof.";
                         break;
                     }
                     await Task.Delay(50).ConfigureAwait(false);
@@ -705,23 +716,22 @@ namespace ReTranHookAcceptance
                     && resizeControl.BackendState == 2
                     && resizeControl.TerminalStatus == 0
                     && resizeControl.FrameMapGeneration >= activeControl.FrameMapGeneration;
-                bool resizeRecovered = resizeExact && resizeActive
-                    && resizeModules?["count"]?.GetValue<int>() == 1;
-                bool resizeTyped = resizeTypedFailure
-                    && resizeControl is not null
-                    && resizeControl.TerminalStatus != 0
+                bool resizeTransitionProven = initialSizeObserved
+                    && resizeExact
+                    && resizeActive
                     && resizeModules?["count"]?.GetValue<int>() == 1;
                 bool resizePassed = !_selected.Process.HasExited
-                    && initialSizeObserved
                     && ocr.Error is null
-                    && (resizeRecovered || resizeTyped);
+                    && resizeTransitionProven;
                 Require("stimulus.resize", resizePassed, new
                 {
                     stimulus = "repository fixture --resize-at 500 --resize-width 1280 --resize-height 720",
                     initial_desktop_mode = new { width = _displayBefore.Width, height = _displayBefore.Height },
                     initial_size_observed = initialSizeObserved,
                     exact_new_size = resizeExact,
+                    resize_transition_proven = resizeTransitionProven,
                     typed_failure = resizeReason,
+                    typed_failure_policy = "diagnostic only; exact-size transition required",
                     timeout = resizeTimeout,
                     process_alive = !_selected.Process.HasExited,
                     active_control = resizeControl?.ToEvidence(),
@@ -813,9 +823,13 @@ namespace ReTranHookAcceptance
                     && _selected.CleanupError is null
                     && _selected.Evidence["exit_code"]?.GetValue<int>() == 0
                     && _selected.NativeReportSummary?["status"]?.GetValue<string>() == "ok";
+                bool noSecondAuthorizeOrStartInHarness = fixtureStartCalls == 1
+                    && authorizeCalls == 1
+                    && pipelineStartCalls == 1;
                 bool noReinjection = exitModules["count"]?.GetValue<int>() == 1
                     && beforeExit.BackendState == 2
-                    && beforeExit.TerminalStatus == 0;
+                    && beforeExit.TerminalStatus == 0
+                    && noSecondAuthorizeOrStartInHarness;
                 Require("lifecycle.game_exit",
                     typedProcessExit && cleanGameExit && noReinjection && exitWaitError is null,
                     new
@@ -830,8 +844,10 @@ namespace ReTranHookAcceptance
                         frames_before_exit = framesBeforeExit,
                         active_control = beforeExit.ToEvidence(),
                         hook_module_count_before_exit = exitModules["count"],
-                        replacement_process_started = false,
-                        second_authorize_or_start_after_exit = false,
+                        fixture_start_calls_in_stimulus_phase = fixtureStartCalls,
+                        authorize_calls_in_stimulus_phase = authorizeCalls,
+                        pipeline_start_calls_in_stimulus_phase = pipelineStartCalls,
+                        no_second_authorize_or_start_in_harness = noSecondAuthorizeOrStartInHarness,
                         wait_error = exitWaitError,
                         control_status_written_by_harness = false
                     });
