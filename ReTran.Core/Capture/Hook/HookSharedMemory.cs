@@ -39,6 +39,7 @@ internal sealed class HookSharedMemory : IDisposable
     private readonly int _pid;
     private readonly nint _hwnd;
     private readonly int _captureFps;
+    private readonly Action<HookControlSnapshot>? _beforeFrameMapPublish;
     private readonly NativeHandle _sessionMutex;
     private MutexOwner? _mutexOwner;
     private MemoryMappedFile? _controlMapping;
@@ -54,7 +55,11 @@ internal sealed class HookSharedMemory : IDisposable
     private IHookProcessLease? _processLease;
     private HookPermitBinding? _binding;
 
-    internal HookSharedMemory(HookTarget target, int captureFps = 10, Action? beforeMutexWait = null)
+    internal HookSharedMemory(
+        HookTarget target,
+        int captureFps = 10,
+        Action? beforeMutexWait = null,
+        Action<HookControlSnapshot>? beforeFrameMapPublish = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         if (target.ProcessId <= 0 || target.Hwnd == 0)
@@ -63,6 +68,7 @@ internal sealed class HookSharedMemory : IDisposable
         _pid = target.ProcessId;
         _hwnd = target.Hwnd;
         _captureFps = captureFps;
+        _beforeFrameMapPublish = beforeFrameMapPublish;
         _sessionMutex = NativeMethods.CreateMutex($@"Local\ReTran.Hook.SessionMutex.V1.{_pid}");
         try
         {
@@ -117,7 +123,9 @@ internal sealed class HookSharedMemory : IDisposable
                 throw Protocol("control session changed.");
 
             if (snapshot.BackendState is 1 or 3 && snapshot.FrameMapReady == 0)
-                CreateFrameMap(snapshot);
+            {
+                if (!CreateFrameMap(snapshot)) return null;
+            }
             else if (snapshot.FrameMapReady == 1
                 && (_frame is null || _frame.Generation != snapshot.FrameMapGeneration))
                 throw Protocol("ready frame-map generation is stale or foreign.");
@@ -328,7 +336,7 @@ internal sealed class HookSharedMemory : IDisposable
         });
     }
 
-    private void CreateFrameMap(HookControlSnapshot snapshot)
+    private bool CreateFrameMap(HookControlSnapshot snapshot)
     {
         HookFrameMapLayout layout;
         try
@@ -348,6 +356,7 @@ internal sealed class HookSharedMemory : IDisposable
         MemoryMappedFile? mapping = null;
         MemoryMappedViewAccessor? view = null;
         NativeHandle? frameEvent = null;
+        FrameMapResources? owned = null;
         try
         {
             mapping = NativeMethods.CreateMapping($@"Local\ReTran.Hook.Frames.V1.{suffix}", mappingBytes);
@@ -375,20 +384,28 @@ internal sealed class HookSharedMemory : IDisposable
             Thread.MemoryBarrier();
             var ring = new HookFrameRing(view, layout.MappingBytes, generation, _nonce);
             var replacement = new FrameMapResources(mapping, view, frameEvent, ring, generation);
+            owned = replacement;
             mapping = null;
             view = null;
             frameEvent = null;
+            // This seam runs under `_gate` immediately before publication; keep it short and non-reentrant.
+            _beforeFrameMapPublish?.Invoke(snapshot);
+            HookControlSnapshot current = ReadStableControl();
+            if (!SameFrameMapHandshake(snapshot, current)) return false;
             FrameMapResources? previous = _frame;
             _frame = replacement;
+            owned = null;
             _control!.Write(80, generation);
             Thread.MemoryBarrier();
             _control.Write(108, 1u);
             Thread.MemoryBarrier();
             NativeMethods.SetEvent(_controlEvent!);
             previous?.Dispose();
+            return true;
         }
         finally
         {
+            owned?.Dispose();
             frameEvent?.Dispose();
             view?.Dispose();
             mapping?.Dispose();
@@ -406,6 +423,32 @@ internal sealed class HookSharedMemory : IDisposable
             if (_frame is not null) NativeMethods.SetEvent(_frame.Event);
         }
     }
+
+    private HookControlSnapshot ReadStableControl(int attempts = 5)
+    {
+        HookControlSnapshot? previous = null;
+        for (int attempt = 0; attempt < attempts; attempt++)
+        {
+            HookControlSnapshot current = ParseControl(ReadControlBytes(), _pid);
+            if (previous is { } last && SameFrameMapHandshake(last, current)) return current;
+            previous = current;
+        }
+        throw Protocol("control handshake did not stabilize.");
+    }
+
+    private static bool SameFrameMapHandshake(HookControlSnapshot left, HookControlSnapshot right) =>
+        left.RequestedState == right.RequestedState
+        && left.Generation == right.Generation
+        && left.Nonce.AsSpan().SequenceEqual(right.Nonce)
+        && left.CaptureFps == right.CaptureFps
+        && left.BackendApi == right.BackendApi
+        && left.BackendState == right.BackendState
+        && left.TerminalStatus == right.TerminalStatus
+        && left.RequiredWidth == right.RequiredWidth
+        && left.RequiredHeight == right.RequiredHeight
+        && left.FrameMapGeneration == right.FrameMapGeneration
+        && left.FrameMapReady == right.FrameMapReady
+        && left.RequiredMappingBytes == right.RequiredMappingBytes;
 
     private byte[] ReadControlBytes()
     {

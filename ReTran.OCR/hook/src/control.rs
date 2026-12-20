@@ -19,7 +19,8 @@ use windows::{
 
 use crate::protocol::{
     ABI_VERSION, BGRA8_FORMAT, FRAME_MAP_HEADER_BYTES, FRAME_SLOT_COUNT, FrameMapLayout,
-    FrameSlotHeader, PAYLOAD_OFFSET, ProtocolError, checked_frame_metadata, validate_frame_map,
+    FrameSlotHeader, PAYLOAD_OFFSET, ProtocolError, checked_frame_metadata, read_frame_map_header,
+    validate_frame_map,
 };
 
 pub(crate) const CONTROL_BYTES: usize = 256;
@@ -824,9 +825,40 @@ impl SharedFrameMap {
         // section causes MapViewOfFile to fail rather than exposing short pixels.
         let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, mapping_len) };
         if view.Value.is_null() {
+            let error = windows::core::Error::from_thread();
+            // SAFETY: mapping was opened above; a header-only view is used only to
+            // distinguish a smaller published section from other mapping failures.
+            let header = unsafe {
+                MapViewOfFile(
+                    mapping,
+                    FILE_MAP_ALL_ACCESS,
+                    0,
+                    0,
+                    FRAME_MAP_HEADER_BYTES,
+                )
+            };
+            let mut capacity_error = false;
+            if !header.Value.is_null() {
+                let bytes = unsafe {
+                    slice::from_raw_parts(header.Value.cast::<u8>(), FRAME_MAP_HEADER_BYTES)
+                };
+                if let Ok(actual) =
+                    read_frame_map_header(bytes, generation, &snapshot.session_nonce)
+                {
+                    capacity_error = published_frame_map_is_smaller(&actual, &layout);
+                }
+                // SAFETY: header is a non-null view returned above.
+                unsafe {
+                    let _ = UnmapViewOfFile(header);
+                }
+            }
             // SAFETY: mapping was opened above.
             unsafe { CloseHandle(mapping)? };
-            return Err(windows::core::Error::from_thread().into());
+            return Err(if capacity_error {
+                ProtocolError::FrameMapCapacity.into()
+            } else {
+                error.into()
+            });
         }
         let event = unsafe {
             OpenEventW(
@@ -864,6 +896,14 @@ impl SharedFrameMap {
         // SAFETY: the complete mapped range is live for validation and is not
         // accessed beyond mapping_len. Early errors drop frame_map and close it.
         let bytes = unsafe { slice::from_raw_parts(frame_map.view, mapping_len) };
+        let header = read_frame_map_header(
+            &bytes[..FRAME_MAP_HEADER_BYTES],
+            generation,
+            &snapshot.session_nonce,
+        )?;
+        if published_frame_map_is_smaller(&header, &layout) {
+            return Err(ProtocolError::FrameMapCapacity.into());
+        }
         validate_frame_map(bytes, generation, &snapshot.session_nonce)?;
         for slot in 0..FRAME_SLOT_COUNT {
             // SAFETY: validate_frame_map checked the complete slot geometry.
@@ -993,6 +1033,12 @@ impl SharedFrameMap {
         }
         Ok(Some(sequence))
     }
+}
+
+fn published_frame_map_is_smaller(actual: &FrameMapLayout, required: &FrameMapLayout) -> bool {
+    actual.width < required.width
+        || actual.height < required.height
+        || actual.mapping_bytes < required.mapping_bytes
 }
 
 impl Drop for SharedFrameMap {
@@ -1265,6 +1311,106 @@ mod tests {
             .unwrap();
 
         assert!(observed);
+    }
+
+    struct NamedFrameResources {
+        mapping: windows::Win32::Foundation::HANDLE,
+        event: windows::Win32::Foundation::HANDLE,
+    }
+
+    impl Drop for NamedFrameResources {
+        fn drop(&mut self) {
+            // SAFETY: the test owns the only handles returned by the create calls.
+            unsafe {
+                let _ = CloseHandle(self.mapping);
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
+
+    fn create_stale_frame_map(
+        generation: u64,
+        actual: FrameMapLayout,
+        nonce: [u8; 16],
+    ) -> NamedFrameResources {
+        use windows::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            System::Memory::{CreateFileMappingW, PAGE_READWRITE},
+            System::Threading::CreateEventW,
+        };
+
+        let pid = std::process::id();
+        let name = wide(&format!(
+            "Local\\ReTran.Hook.Frames.V1.{pid}.7.{generation}"
+        ));
+        let event_name = wide(&format!(
+            "Local\\ReTran.Hook.FrameEvent.V1.{pid}.7.{generation}"
+        ));
+        let mapping = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                actual.mapping_bytes as u32,
+                PCWSTR(name.as_ptr()),
+            )
+        }
+        .expect("create stale frame mapping");
+        let event = unsafe {
+            CreateEventW(None, false, false, PCWSTR(event_name.as_ptr()))
+        }
+        .expect("create stale frame event");
+        let view = unsafe {
+            MapViewOfFile(
+                mapping,
+                FILE_MAP_ALL_ACCESS,
+                0,
+                0,
+                actual.mapping_bytes as usize,
+            )
+        };
+        assert!(!view.Value.is_null(), "map stale frame test section");
+        unsafe {
+            ptr::write(
+                view.Value.cast::<crate::protocol::FrameMapHeader>(),
+                crate::protocol::FrameMapHeader::new(actual, generation, nonce),
+            );
+            let _ = UnmapViewOfFile(view);
+        }
+        NamedFrameResources { mapping, event }
+    }
+
+    #[test]
+    fn shared_frame_map_open_rejects_published_map_smaller_than_required() {
+        let nonce = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let actual = FrameMapLayout::new(2, 2).unwrap();
+        let required = [
+            FrameMapLayout::new(4, 4).unwrap(),
+            FrameMapLayout::new(8, 8).unwrap(),
+        ];
+
+        for (index, required) in required.into_iter().enumerate() {
+            let generation = (index + 1) as u64;
+            let _section = create_stale_frame_map(generation, actual, nonce);
+            let mut control = Control::new_test(0x1234);
+            control
+                .header_mut()
+                .frame_map_ready
+                .store(1, Ordering::Release);
+            control.header_mut().frame_map_generation = generation;
+            control.header_mut().required_width = required.width;
+            control.header_mut().required_height = required.height;
+            control.header_mut().required_mapping_bytes = required.mapping_bytes;
+
+            let result = SharedFrameMap::open(std::sync::Arc::new(control));
+            if !matches!(
+                result,
+                Err(ControlError::Protocol(ProtocolError::FrameMapCapacity))
+            ) {
+                panic!("unexpected frame-map open result: {:?}", result.map(|_| ()));
+            }
+        }
     }
 
     fn test_publisher() -> (std::sync::Arc<Control>, SharedFrameMap) {

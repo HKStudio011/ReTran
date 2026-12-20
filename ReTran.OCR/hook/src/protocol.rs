@@ -30,6 +30,8 @@ pub enum ProtocolError {
     AllocationFailed,
     /// The next sequence would wrap to the reserved value zero.
     SequenceExhausted,
+    /// The published frame map cannot contain the geometry required by the control handshake.
+    FrameMapCapacity,
     /// A mapping or frame field violated ABI v1.
     InvalidMetadata(&'static str),
     /// The supplied pixel slice does not match the checked frame payload size.
@@ -42,6 +44,9 @@ impl fmt::Display for ProtocolError {
             Self::ArithmeticOverflow => formatter.write_str("checked ABI arithmetic overflowed"),
             Self::AllocationFailed => formatter.write_str("frame mapping allocation failed"),
             Self::SequenceExhausted => formatter.write_str("frame sequence is exhausted"),
+            Self::FrameMapCapacity => {
+                formatter.write_str("published frame map is smaller than the required geometry")
+            }
             Self::InvalidMetadata(field) => write!(formatter, "invalid ABI metadata: {field}"),
             Self::PixelLengthMismatch { expected, actual } => write!(
                 formatter,
@@ -229,6 +234,20 @@ pub fn validate_frame_map(
     expected_generation: u64,
     expected_nonce: &[u8; 16],
 ) -> Result<FrameMapLayout, ProtocolError> {
+    let layout = read_frame_map_header(mapping, expected_generation, expected_nonce)?;
+    if usize::try_from(layout.mapping_bytes).ok() != Some(mapping.len()) {
+        return Err(ProtocolError::InvalidMetadata("mapping bytes"));
+    }
+
+    Ok(layout)
+}
+
+/// Validates the fixed 128-byte frame-map header without requiring the full mapping.
+pub(crate) fn read_frame_map_header(
+    mapping: &[u8],
+    expected_generation: u64,
+    expected_nonce: &[u8; 16],
+) -> Result<FrameMapLayout, ProtocolError> {
     if mapping.len() < FRAME_MAP_HEADER_BYTES {
         return Err(ProtocolError::InvalidMetadata("mapping length"));
     }
@@ -264,9 +283,7 @@ pub fn validate_frame_map(
     if u64_at(mapping, 64) != layout.slot_stride_bytes {
         return Err(ProtocolError::InvalidMetadata("slot stride"));
     }
-    if u64_at(mapping, 72) != layout.mapping_bytes
-        || usize::try_from(layout.mapping_bytes).ok() != Some(mapping.len())
-    {
+    if u64_at(mapping, 72) != layout.mapping_bytes {
         return Err(ProtocolError::InvalidMetadata("mapping bytes"));
     }
     if mapping[80..128].iter().any(|byte| *byte != 0) {

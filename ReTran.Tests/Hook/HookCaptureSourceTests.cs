@@ -100,6 +100,57 @@ public sealed class HookCaptureSourceTests
         }
     }
 
+    [Fact]
+    public void FrameMapPublication_RevalidatesNativeResizeBeforePublishingStaleMap()
+    {
+        int pid = NextPid();
+        var target = new HookTarget(pid, Hwnd);
+        NativeControl? control = null;
+        bool resized = false;
+        try
+        {
+            using var memory = new HookSharedMemory(target, beforeFrameMapPublish: snapshot =>
+            {
+                if (resized) return;
+                Assert.Equal(2u, snapshot.RequiredWidth);
+                Assert.Equal(2u, snapshot.RequiredHeight);
+                control!.SetResizeRequired(4, 4, requiredBytes: 512);
+                resized = true;
+            });
+            try
+            {
+                control = NativeControl.Open(pid);
+                control.SetAwaitingFrameMap(2, 2, requiredBytes: 512);
+
+                Assert.Null(memory.ReadLatest());
+                Assert.True(resized);
+                Assert.Equal(0UL, control.U64(80));
+                Assert.Equal(0u, control.U32(108));
+
+                Assert.Null(memory.ReadLatest());
+                Assert.Equal(1UL, control.U64(80));
+                Assert.Equal(1u, control.U32(108));
+                Assert.Equal(4u, control.U32(72));
+                Assert.Equal(4u, control.U32(76));
+                Assert.Equal(512UL, control.U64(160));
+                control.SetBackendState(4);
+                Assert.Equal(4u, control.U32(64));
+                HookControlSnapshot observed = memory.ReadControl();
+                Assert.Equal(4u, observed.BackendState);
+                memory.RequestStop();
+                Assert.Equal(2u, control.U32(20));
+            }
+            finally
+            {
+                control?.SetBackendState(4);
+            }
+        }
+        finally
+        {
+            control?.Dispose();
+        }
+    }
+
     [Theory]
     [InlineData(3841, 2160)]
     [InlineData(3840, 2161)]
@@ -672,8 +723,8 @@ public sealed class HookCaptureSourceTests
             {
                 bool acquired = probe.WaitOne(0);
                 if (acquired) probe.ReleaseMutex();
-                return acquired;
-            }, "Process exit did not release the retained cleanup owner.");
+                return acquired && h.Binding.IsReleased && lease.DisposeCount == 1;
+            }, "Process exit did not release the retained cleanup owner.", timeoutSeconds: 10);
             Assert.True(h.Binding.IsReleased);
             Assert.Equal(1, lease.DisposeCount);
             Assert.Equal(1, h.Fake.CallCount);

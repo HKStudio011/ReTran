@@ -56,6 +56,13 @@ const GET_DESC_SLOT: usize = 12;
 const RESIZE_BUFFERS_SLOT: usize = 13;
 const PRESENT1_SLOT: usize = 22;
 
+// Test-only, inert unless both variables are present. The delay happens immediately
+// before the real staging Map so live acceptance can exercise a bounded readback stall.
+const TEST_READBACK_STALL_DELAY_MS_ENV: &str = "RETRAN_HOOK_TEST_MAP_DELAY_MS";
+const TEST_READBACK_STALL_COUNT_ENV: &str = "RETRAN_HOOK_TEST_MAP_DELAY_COUNT";
+const MAX_TEST_READBACK_STALL_MS: u64 = 5_000;
+const MAX_TEST_READBACK_STALL_COUNT: u64 = 100;
+
 type PresentFn = unsafe extern "system" fn(*mut c_void, u32, DXGI_PRESENT) -> HRESULT;
 type Present1Fn = unsafe extern "system" fn(
     *mut c_void,
@@ -187,6 +194,8 @@ struct RealSession {
     readback: ReadbackRing,
     frame_map: Option<SharedFrameMap>,
     next_capture_qpc: i64,
+    test_readback_stall_delay: std::time::Duration,
+    test_readback_stall_remaining: u64,
 }
 
 impl RealSession {
@@ -200,6 +209,8 @@ impl RealSession {
         }
         control.set_backend_api(BackendApi::D3d11);
         control.set_state(BackendState::Initializing);
+        let (test_readback_stall_delay, test_readback_stall_remaining) =
+            test_readback_stall_from_env();
         Ok(Self {
             control,
             target_hwnd: snapshot.target_hwnd,
@@ -215,6 +226,8 @@ impl RealSession {
             readback: ReadbackRing::new(),
             frame_map: None,
             next_capture_qpc: 0,
+            test_readback_stall_delay,
+            test_readback_stall_remaining,
         })
     }
 
@@ -229,15 +242,42 @@ impl RealSession {
     }
 
     fn attach_frame_map(&mut self) -> Result<(), ControlError> {
-        let frame_map = SharedFrameMap::open(self.control.clone())?;
+        self.attach_frame_map_with(SharedFrameMap::open)
+    }
+
+    fn attach_frame_map_with(
+        &mut self,
+        open: fn(Arc<Control>) -> Result<SharedFrameMap, ControlError>,
+    ) -> Result<(), ControlError> {
+        let frame_map = match open(self.control.clone()) {
+            Ok(frame_map) => frame_map,
+            Err(ControlError::Protocol(ProtocolError::FrameMapCapacity)) => {
+                return self.reenter_frame_map_resize();
+            }
+            Err(error) => return Err(error),
+        };
         let capacity = frame_map.capacity();
         if self.width > capacity.width || self.height > capacity.height {
-            return Err(ProtocolError::InvalidMetadata("frame-map capacity").into());
+            return self.reenter_frame_map_resize();
         }
         self.frame_map = Some(frame_map);
         self.active = true;
         self.control.set_state(BackendState::Active);
         Ok(())
+    }
+
+    fn reenter_frame_map_resize(&mut self) -> Result<(), ControlError> {
+        self.frame_map = None;
+        self.active = false;
+        let snapshot = self.control.snapshot()?;
+        if snapshot.requested_state != RequestedState::Enabled
+            || snapshot.terminal_status != TerminalStatus::None
+        {
+            return Ok(());
+        }
+        let layout = FrameMapLayout::new(snapshot.required_width, snapshot.required_height)?;
+        self.control
+            .set_required(layout, BackendState::ResizeRequired)
     }
 
     fn ensure_geometry(
@@ -421,6 +461,9 @@ impl RealSession {
     }
 
     fn complete_readback(&mut self, slot: usize, timestamp_qpc: i64) -> Result<(), ControlError> {
+        if let Some(delay) = self.take_test_readback_stall() {
+            std::thread::sleep(delay);
+        }
         let context = self
             .context
             .as_ref()
@@ -469,6 +512,41 @@ impl RealSession {
         // The next Present reads the resulting descriptor and performs the
         // capacity/generation handshake before any new write.
         self.next_capture_qpc = 0;
+    }
+}
+
+fn parse_test_readback_stall(
+    delay: Option<&str>,
+    count: Option<&str>,
+) -> (std::time::Duration, u64) {
+    let delay_ms = delay
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(MAX_TEST_READBACK_STALL_MS);
+    let mut remaining = count
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(MAX_TEST_READBACK_STALL_COUNT);
+    if delay_ms == 0 {
+        remaining = 0;
+    }
+    (std::time::Duration::from_millis(delay_ms), remaining)
+}
+
+fn test_readback_stall_from_env() -> (std::time::Duration, u64) {
+    parse_test_readback_stall(
+        std::env::var(TEST_READBACK_STALL_DELAY_MS_ENV).ok().as_deref(),
+        std::env::var(TEST_READBACK_STALL_COUNT_ENV).ok().as_deref(),
+    )
+}
+
+impl RealSession {
+    fn take_test_readback_stall(&mut self) -> Option<std::time::Duration> {
+        if self.test_readback_stall_remaining == 0 {
+            return None;
+        }
+        self.test_readback_stall_remaining -= 1;
+        Some(self.test_readback_stall_delay)
     }
 }
 
@@ -2120,6 +2198,84 @@ mod tests {
         let snapshot = control.snapshot().unwrap();
         assert_eq!(snapshot.terminal_status, TerminalStatus::DeviceLost);
         assert_eq!(snapshot.requested_state, RequestedState::Disabled);
+    }
+
+    #[test]
+    fn TestReadbackStallSeam_IsBoundedAndOneShot() {
+        assert_eq!(
+            parse_test_readback_stall(Some("250"), Some("2")),
+            (std::time::Duration::from_millis(250), 2)
+        );
+        assert_eq!(
+            parse_test_readback_stall(None, Some("5")),
+            (std::time::Duration::ZERO, 0)
+        );
+        assert_eq!(
+            parse_test_readback_stall(Some("invalid"), Some("5")),
+            (std::time::Duration::ZERO, 0)
+        );
+        assert_eq!(
+            parse_test_readback_stall(Some("999999"), Some("999")),
+            (
+                std::time::Duration::from_millis(MAX_TEST_READBACK_STALL_MS),
+                MAX_TEST_READBACK_STALL_COUNT
+            )
+        );
+
+        let control = Arc::new(Control::new_test(0x1234));
+        let mut session = RealSession::new(control).unwrap();
+        session.test_readback_stall_delay = std::time::Duration::from_millis(250);
+        session.test_readback_stall_remaining = 1;
+        assert_eq!(
+            session.take_test_readback_stall(),
+            Some(std::time::Duration::from_millis(250))
+        );
+        assert_eq!(session.take_test_readback_stall(), None);
+    }
+
+    #[test]
+    fn AttachFrameMap_InsufficientCapacity_ReentersResizeWithoutTerminal() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let control = Arc::new(Control::new_test(0x1234));
+        control
+            .set_required(FrameMapLayout::new(4, 4).unwrap(), BackendState::ResizeRequired)
+            .unwrap();
+        let mut session = RealSession::new(control.clone()).unwrap();
+        session.width = 2;
+        session.height = 2;
+
+        let result = session.attach_frame_map_with(|_| {
+            Err(ControlError::Protocol(ProtocolError::FrameMapCapacity))
+        });
+
+        assert!(result.is_ok());
+        let snapshot = control.snapshot().unwrap();
+        assert_eq!(snapshot.backend_state, BackendState::ResizeRequired);
+        assert!(!snapshot.frame_map_ready);
+        assert_eq!(snapshot.terminal_status, TerminalStatus::None);
+        assert_eq!(snapshot.requested_state, RequestedState::Enabled);
+        assert!(!session.active);
+        assert!(session.frame_map.is_none());
+    }
+
+    #[test]
+    fn AttachFrameMap_NonCapacityError_IsNotConvertedToResize() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let control = Arc::new(Control::new_test(0x1234));
+        control
+            .set_required(FrameMapLayout::new(4, 4).unwrap(), BackendState::ResizeRequired)
+            .unwrap();
+        let mut session = RealSession::new(control.clone()).unwrap();
+
+        let error = session
+            .attach_frame_map_with(|_| Err(ControlError::Hresult(E_FAIL)))
+            .unwrap_err();
+
+        assert!(matches!(error, ControlError::Hresult(value) if value == E_FAIL));
+        assert_eq!(
+            control.snapshot().unwrap().backend_state,
+            BackendState::Initializing
+        );
     }
 
     fn assert_replacement_generation_is_unaffected() {

@@ -1,14 +1,20 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Windowed', 'Exclusive', 'Consent')]
+    [ValidateSet('Windowed', 'Exclusive', 'Consent', 'CoreHost')]
     [string]$Mode,
 
     [ValidateRange(10, [int]::MaxValue)]
     [int]$RestartCycles = 10,
 
     [ValidateSet('flip-discard', 'discard', 'sequential')]
-    [string]$SwapEffect = 'flip-discard'
+    [string]$SwapEffect = 'flip-discard',
+
+    [string]$CoreHostFixture = '',
+    [string]$CoreHostCoreDirectory = '',
+    [string]$CoreHostEvidenceDirectory = '',
+    [int]$CoreHostProcessId = 0,
+    [string]$CoreHostHwnd = ''
 )
 
 Set-StrictMode -Version Latest
@@ -20,13 +26,27 @@ if ($Mode -eq 'Exclusive' -and $RestartCycles -lt 10) {
 if ($Mode -eq 'Windowed' -and $SwapEffect -ne 'flip-discard') {
     throw 'SwapEffect must be flip-discard for Windowed mode; windowed fixtures never receive exclusive transition arguments.'
 }
+if ($Mode -eq 'CoreHost' -and
+    ([string]::IsNullOrWhiteSpace($CoreHostFixture) -or
+     [string]::IsNullOrWhiteSpace($CoreHostCoreDirectory) -or
+     [string]::IsNullOrWhiteSpace($CoreHostEvidenceDirectory) -or
+     $CoreHostProcessId -le 0 -or
+     [string]::IsNullOrWhiteSpace($CoreHostHwnd))) {
+    throw 'CoreHost mode requires fixture, Core directory, evidence directory, target PID and target HWND.'
+}
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $evidenceRoot = Join-Path $env:LOCALAPPDATA 'Temp\opencode\retran-hook'
-$runDirectory = Join-Path $evidenceRoot ("acceptance-{0}-{1:yyyyMMdd-HHmmss}-{2}" -f $Mode.ToLowerInvariant(), [DateTimeOffset]::UtcNow, [Guid]::NewGuid().ToString('N'))
+$runDirectory = if ($Mode -eq 'CoreHost') {
+    [IO.Path]::GetFullPath($CoreHostEvidenceDirectory)
+} else {
+    Join-Path $evidenceRoot ("acceptance-{0}-{1:yyyyMMdd-HHmmss}-{2}" -f $Mode.ToLowerInvariant(), [DateTimeOffset]::UtcNow, [Guid]::NewGuid().ToString('N'))
+}
 New-Item -ItemType Directory -Force -Path $runDirectory | Out-Null
 $summaryPath = Join-Path $runDirectory 'summary.json'
-$assertionNames = if ($Mode -eq 'Consent') {
+$assertionNames = if ($Mode -eq 'CoreHost') {
+    @()
+} elseif ($Mode -eq 'Consent') {
     @(
         'consent.cancel_no_grant_start_or_injection',
         'consent.allow_one_grant_then_inspected_start',
@@ -101,7 +121,7 @@ namespace ReTranHookAcceptance
     {
         public static async Task<string> RunAsync(
             string fixturePath, string coreDirectory, string evidenceDirectory, string mode,
-            int requestedRestartCycles, string requestedSwapEffect)
+            int requestedRestartCycles, string requestedSwapEffect, string scriptPath)
         {
             Func<AssemblyLoadContext, AssemblyName, Assembly?> resolver = (context, assemblyName) =>
             {
@@ -113,7 +133,29 @@ namespace ReTranHookAcceptance
             {
                 return await new AcceptanceRun(
                     fixturePath, coreDirectory, evidenceDirectory, mode,
-                    requestedRestartCycles, requestedSwapEffect)
+                    requestedRestartCycles, requestedSwapEffect, scriptPath)
+                    .ExecuteAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                AssemblyLoadContext.Default.Resolving -= resolver;
+            }
+        }
+
+        public static async Task<int> RunCoreHostAsync(
+            string fixturePath, string coreDirectory, string evidenceDirectory,
+            int processId, string hwnd)
+        {
+            Func<AssemblyLoadContext, AssemblyName, Assembly?> resolver = (context, assemblyName) =>
+            {
+                string candidate = Path.Combine(coreDirectory, assemblyName.Name + ".dll");
+                return File.Exists(candidate) ? context.LoadFromAssemblyPath(candidate) : null;
+            };
+            AssemblyLoadContext.Default.Resolving += resolver;
+            try
+            {
+                return await new CoreHostRun(
+                    fixturePath, coreDirectory, evidenceDirectory, processId, hwnd)
                     .ExecuteAsync().ConfigureAwait(false);
             }
             finally
@@ -159,6 +201,7 @@ namespace ReTranHookAcceptance
         private readonly string _mode;
         private readonly int _requestedRestartCycles;
         private readonly string _requestedSwapEffect;
+        private readonly string _scriptPath;
         private readonly string _fixtureHash;
         private readonly JsonArray _assertions = new();
         private readonly JsonArray _processes = new();
@@ -167,6 +210,7 @@ namespace ReTranHookAcceptance
         private readonly List<JsonObject> _resourceSamples = new();
         private readonly DisplaySnapshot _displayBefore;
         private bool _preStimulusNativeSelfCheckPassed;
+        private bool _coreHostProcessStarted;
         private readonly StringWriter _coreErrors = new();
         private const int MaxHandleGrowth = 32;
         private const long MaxWorkingSetGrowthBytes = 16L * 1024 * 1024;
@@ -185,7 +229,7 @@ namespace ReTranHookAcceptance
 
         public AcceptanceRun(
             string fixturePath, string coreDirectory, string evidenceDirectory, string mode,
-            int requestedRestartCycles, string requestedSwapEffect)
+            int requestedRestartCycles, string requestedSwapEffect, string scriptPath)
         {
             _fixturePath = Path.GetFullPath(fixturePath);
             _coreDirectory = Path.GetFullPath(coreDirectory);
@@ -193,6 +237,7 @@ namespace ReTranHookAcceptance
             _mode = mode.ToLowerInvariant();
             _requestedRestartCycles = requestedRestartCycles;
             _requestedSwapEffect = requestedSwapEffect;
+            _scriptPath = Path.GetFullPath(scriptPath);
             _fixtureHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(_fixturePath))).ToLowerInvariant();
             _displayBefore = DisplaySnapshot.Capture();
             foreach (string name in GetAssertionNames(_mode))
@@ -320,6 +365,8 @@ namespace ReTranHookAcceptance
                 {
                     RequireLifecycleAssertions();
                     await RunExclusiveStimuliAsync().ConfigureAwait(false);
+                    await RunCoreLossStimulusAsync().ConfigureAwait(false);
+                    await RunReadbackStallStimulusAsync().ConfigureAwait(false);
                 }
 
                 // End any residual session before a separate windowed non-BGRA fixture proves the
@@ -344,11 +391,13 @@ namespace ReTranHookAcceptance
 
         private async Task<Fixture> StartFixtureAsync(
             string role, string mode, string format = "bgra8", int width = 64, int height = 48,
-            bool setFullscreen = false, int? resizeAt = null, int resizeWidth = 0, int resizeHeight = 0)
+            bool setFullscreen = false, int? resizeAt = null, int resizeWidth = 0, int resizeHeight = 0,
+            int readbackStallDelayMs = 0, int readbackStallCount = 0)
         {
             var fixture = new Fixture(
                 _fixturePath, role, mode, format, width, height, _directory,
-                setFullscreen, _requestedSwapEffect, resizeAt, resizeWidth, resizeHeight);
+                setFullscreen, _requestedSwapEffect, resizeAt, resizeWidth, resizeHeight,
+                readbackStallDelayMs, readbackStallCount);
             _processes.Add(fixture.Evidence);
             try
             {
@@ -858,6 +907,314 @@ namespace ReTranHookAcceptance
             }
         }
 
+        private async Task RunCoreLossStimulusAsync()
+        {
+            string readyPath = Path.Combine(_directory, "core-host-ready.json");
+            string errorPath = Path.Combine(_directory, "core-host-error.json");
+            Fixture? fixture = null;
+            Process? child = null;
+            try
+            {
+                fixture = await StartFixtureAsync(
+                    "core-loss", _mode, "bgra8",
+                    _displayBefore.Width, _displayBefore.Height,
+                    setFullscreen: true).ConfigureAwait(false);
+                _selected = fixture;
+
+                var start = new ProcessStartInfo
+                {
+                    FileName = Environment.ProcessPath
+                        ?? throw new InvalidOperationException("PowerShell host path is unavailable."),
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                foreach (string argument in new[]
+                {
+                    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", _scriptPath,
+                    "-Mode", "CoreHost",
+                    "-CoreHostFixture", _fixturePath,
+                    "-CoreHostCoreDirectory", _coreDirectory,
+                    "-CoreHostEvidenceDirectory", _directory,
+                    "-CoreHostProcessId", fixture.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    "-CoreHostHwnd", fixture.HwndHex
+                })
+                    start.ArgumentList.Add(argument);
+                child = new Process { StartInfo = start };
+                if (!child.Start())
+                    throw new InvalidOperationException("Could not start the separate Core host process.");
+                _coreHostProcessStarted = true;
+                Task<string> stdout = child.StandardOutput.ReadToEndAsync();
+                Task<string> stderr = child.StandardError.ReadToEndAsync();
+
+                JsonObject? ready = null;
+                string? readyFailure = null;
+                DateTime readyDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+                while (true)
+                {
+                    if (File.Exists(readyPath))
+                    {
+                        ready = JsonNode.Parse(File.ReadAllText(readyPath))!.AsObject();
+                        break;
+                    }
+                    if (File.Exists(errorPath))
+                    {
+                        readyFailure = File.ReadAllText(errorPath);
+                        break;
+                    }
+                    if (child.HasExited)
+                    {
+                        readyFailure = "Core host exited before ready with code " +
+                            child.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".";
+                        break;
+                    }
+                    if (DateTime.UtcNow >= readyDeadline)
+                    {
+                        readyFailure = "Core host did not write its ready evidence within 30 seconds.";
+                        break;
+                    }
+                    await Task.Delay(100).ConfigureAwait(false);
+                }
+                if (ready is null || ready["status"]?.GetValue<string>() != "ready")
+                    throw new InvalidDataException(readyFailure ?? "Core host ready evidence is invalid.");
+                if (ready["pid"]?.GetValue<int>() != child.Id)
+                    throw new InvalidDataException("Core host ready evidence has a different PID.");
+
+                HookControlEvidence activeControl = HookControlEvidence.Read(fixture.ProcessId, fixture.Hwnd);
+                JsonObject activeModules = CaptureHookModuleEvidence();
+                child.Kill(entireProcessTree: true);
+                await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                string stdoutTail = await stdout.ConfigureAwait(false);
+                string stderrTail = await stderr.ConfigureAwait(false);
+
+                HookControlEvidence? quiescentControl = null;
+                string? quiescentError = null;
+                try
+                {
+                    await WaitUntilAsync(() =>
+                    {
+                        try
+                        {
+                            quiescentControl = HookControlEvidence.Read(fixture.ProcessId, fixture.Hwnd);
+                            return IsQuiescent(quiescentControl);
+                        }
+                        catch (Exception ex)
+                        {
+                            quiescentError = ex.ToString();
+                            return false;
+                        }
+                    }, TimeSpan.FromSeconds(10), () => quiescentError ?? "control mapping disappeared").ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    quiescentError = ex.ToString();
+                }
+
+                HookControlEvidence stoppedControl = quiescentControl
+                    ?? throw new InvalidDataException(quiescentError ?? "Core-loss control state was not observed.");
+                await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                HookControlEvidence observedControl = HookControlEvidence.Read(fixture.ProcessId, fixture.Hwnd);
+                JsonObject stoppedModules = CaptureHookModuleEvidence();
+
+                bool sameSession = activeControl.ProcessId == fixture.ProcessId
+                    && activeControl.TargetHwnd == fixture.Hwnd
+                    && stoppedControl.ProcessId == fixture.ProcessId
+                    && stoppedControl.TargetHwnd == fixture.Hwnd
+                    && observedControl.ProcessId == fixture.ProcessId
+                    && observedControl.TargetHwnd == fixture.Hwnd
+                    && stoppedControl.Generation == activeControl.Generation
+                    && stoppedControl.Nonce.SequenceEqual(activeControl.Nonce)
+                    && observedControl.Generation == stoppedControl.Generation
+                    && observedControl.Nonce.SequenceEqual(stoppedControl.Nonce);
+                bool dormant = stoppedControl.RequestedState == 0
+                    && stoppedControl.BackendState == 4
+                    && stoppedControl.TerminalStatus == 0
+                    && IsQuiescent(observedControl);
+                bool noNewFrames = stoppedControl.LatestPublishedSequence == observedControl.LatestPublishedSequence;
+                bool fixtureAlive = !fixture.Process.HasExited;
+                bool oneHookModule = activeModules["count"]?.GetValue<int>() == 1
+                    && activeModules["present"]?.GetValue<bool>() == true
+                    && stoppedModules["count"]?.GetValue<int>() == 1
+                    && stoppedModules["present"]?.GetValue<bool>() == true;
+                bool childExited = child.HasExited;
+                Require("lifecycle.core_loss",
+                    sameSession && dormant && noNewFrames && fixtureAlive && oneHookModule && childExited,
+                    new
+                    {
+                        stimulus = "Kill the separate Core host process while its authorized fixture and injected hook remain alive",
+                        core_host_pid = child.Id,
+                        core_host_exit_code = (int?)child.ExitCode,
+                        core_host_ready = ready.DeepClone(),
+                        active_control = activeControl.ToEvidence(),
+                        stopped_control = stoppedControl.ToEvidence(),
+                        observed_control = observedControl.ToEvidence(),
+                        same_session = sameSession,
+                        dormant_without_terminal = dormant,
+                        no_new_frames = noNewFrames,
+                        fixture_alive = fixtureAlive,
+                        hook_modules = stoppedModules.DeepClone(),
+                        child_exited = childExited,
+                        core_host_stdout = stdoutTail,
+                        core_host_stderr = stderrTail,
+                        control_status_written_by_harness = false
+                    });
+            }
+            finally
+            {
+                if (child is { HasExited: false })
+                {
+                    try { child.Kill(entireProcessTree: true); }
+                    catch (Exception ex) { _cleanupErrors.Add("Core host kill: " + ex.Message); }
+                }
+                if (fixture is not null)
+                {
+                    try { await fixture.CloseAsync().ConfigureAwait(false); }
+                    catch (Exception ex) { _cleanupErrors.Add("Core-loss fixture: " + ex.Message); }
+                }
+            }
+        }
+
+        private async Task RunReadbackStallStimulusAsync()
+        {
+            const int stallDelayMs = 500;
+            const int stallCount = 3;
+            await StopPipelineAsync().ConfigureAwait(false);
+            _selected = await StartFixtureAsync(
+                "readback-stall", _mode, "bgra8",
+                _displayBefore.Width, _displayBefore.Height,
+                setFullscreen: true,
+                readbackStallDelayMs: stallDelayMs,
+                readbackStallCount: stallCount).ConfigureAwait(false);
+
+            FakeOcr ocr = new();
+            FakeTranslator translator = new();
+            var registry = new TranslatorRegistry();
+            registry.Register(translator);
+            LoopTransport transport = new();
+            var server = new JsonRpcServer();
+            using CancellationTokenSource serverCts = new();
+            Task serverTask = server.RunAsync(transport, serverCts.Token);
+            HookSessionManager manager = CreateManager(_coreDirectory);
+            PipelineHost host = new(ocr, registry, server, _coreErrors,
+                sourceFactory: null, annotator: null, annotatorFps: 10,
+                preparedHookFactory: manager.PrepareSourceAsync);
+            _manager = manager;
+            _host = host;
+            _ocr = ocr;
+            _translator = translator;
+            _transport = transport;
+            _serverCts = serverCts;
+            _serverTask = serverTask;
+
+            try
+            {
+                JsonNode authorized = (await manager.AuthorizeAsync(new JsonObject
+                {
+                    ["processId"] = _selected.ProcessId,
+                    ["hwnd"] = _selected.HwndHex
+                }, CancellationToken.None).ConfigureAwait(false))!;
+                string permit = authorized["permit"]!.GetValue<string>();
+                JsonObject start = new()
+                {
+                    ["source"] = new JsonObject
+                    {
+                        ["kind"] = "hook",
+                        ["processId"] = _selected.ProcessId,
+                        ["hwnd"] = _selected.HwndHex,
+                        ["permit"] = permit
+                    },
+                    ["translate"] = new JsonObject
+                    {
+                        ["provider"] = "fake-local-only",
+                        ["src"] = "en",
+                        ["dst"] = "vi"
+                    },
+                    ["ocrFps"] = 10,
+                    ["captureFps"] = 10,
+                    ["overlay"] = new JsonObject { ["cornerTicks"] = false }
+                };
+                await host.StartAsync(start, CancellationToken.None).ConfigureAwait(false);
+
+                HookControlEvidence? firstCompletion = null;
+                string? controlError = null;
+                await WaitUntilAsync(() =>
+                {
+                    try
+                    {
+                        firstCompletion = HookControlEvidence.Read(_selected.ProcessId, _selected.Hwnd);
+                        return firstCompletion.BackendState == 2
+                            && firstCompletion.TerminalStatus == 0
+                            && firstCompletion.CompletedReadbacks >= 1
+                            && ocr.Error is null;
+                    }
+                    catch (Exception ex)
+                    {
+                        controlError = ex.ToString();
+                        return false;
+                    }
+                }, TimeSpan.FromSeconds(25), () => controlError ?? ocr.Error ?? transport.StateReason ?? _coreErrors.ToString()).ConfigureAwait(false);
+                HookControlEvidence stallBaseline = firstCompletion
+                    ?? throw new InvalidDataException("Readback-stall baseline was not observed.");
+
+                ulong completedBeforeWait = stallBaseline.CompletedReadbacks;
+                long waitStarted = Stopwatch.GetTimestamp();
+                await WaitUntilAsync(() =>
+                {
+                    HookControlEvidence current = HookControlEvidence.Read(_selected.ProcessId, _selected.Hwnd);
+                    return current.CompletedReadbacks > completedBeforeWait;
+                }, TimeSpan.FromSeconds(3), () => ocr.Error ?? transport.StateReason ?? _coreErrors.ToString()).ConfigureAwait(false);
+                double completionLatencyMs = (Stopwatch.GetTimestamp() - waitStarted)
+                    * 1000.0 / Stopwatch.Frequency;
+
+                int framesBeforeRecovery = ocr.RealFrameCount;
+                await WaitUntilAsync(() =>
+                    ocr.RealFrameCount >= framesBeforeRecovery + 3
+                    && ocr.HasTrailingExactFrames(_selected.Width, _selected.Height, 3)
+                    && ocr.Error is null
+                    && transport.StateReason is null,
+                    TimeSpan.FromSeconds(10), () => ocr.Error ?? transport.StateReason ?? _coreErrors.ToString()).ConfigureAwait(false);
+                HookControlEvidence afterStall = HookControlEvidence.Read(_selected.ProcessId, _selected.Hwnd);
+                JsonObject modules = CaptureHookModuleEvidence();
+
+                bool stallProven = completionLatencyMs >= stallDelayMs * 0.7;
+                bool recovered = afterStall.BackendState == 2
+                    && afterStall.TerminalStatus == 0
+                    && afterStall.ProcessId == _selected.ProcessId
+                    && afterStall.TargetHwnd == _selected.Hwnd
+                    && afterStall.Generation == stallBaseline.Generation
+                    && afterStall.Nonce.SequenceEqual(stallBaseline.Nonce)
+                    && ocr.Error is null
+                    && transport.StateReason is null
+                    && ocr.HasTrailingExactFrames(_selected.Width, _selected.Height, 3);
+                bool oneHookModule = modules["count"]?.GetValue<int>() == 1
+                    && modules["present"]?.GetValue<bool>() == true;
+                Require("lifecycle.readback_stall",
+                    stallProven && recovered && oneHookModule && !_selected.Process.HasExited,
+                    new
+                    {
+                        stimulus = "bounded test-only delay immediately before the real ID3D11DeviceContext::Map call",
+                        configured_delay_ms = stallDelayMs,
+                        configured_count = stallCount,
+                        baseline_control = stallBaseline.ToEvidence(),
+                        observed_completion_latency_ms = completionLatencyMs,
+                        stall_proven = stallProven,
+                        after_control = afterStall.ToEvidence(),
+                        recovered,
+                        fixture_alive = !_selected.Process.HasExited,
+                        hook_modules = modules.DeepClone(),
+                        ocr_frames = ocr.RealFrameCount,
+                        ocr_error = ocr.Error,
+                        pipeline_reason = transport.StateReason,
+                        control_status_written_by_harness = false
+                    });
+            }
+            finally
+            {
+                await StopPipelineAsync().ConfigureAwait(false);
+            }
+        }
+
         private static bool IsTypedCaptureFailure(string? reason)
             => reason is
                 "capture-error:device-lost" or
@@ -870,16 +1227,9 @@ namespace ReTranHookAcceptance
 
         private static JsonObject? UnrunDetails(string name) => name switch
         {
-            "lifecycle.core_loss" => new JsonObject
+            "lifecycle.core_loss" or "lifecycle.readback_stall" => new JsonObject
             {
-                ["reason"] = "The harness hosts PipelineHost, HookSessionManager and the fake JSON-RPC transport inside this PowerShell process; it does not start a separate Core process (core_process_started=false). No existing fixture or control surface stops only the Core peer/heartbeat while keeping the harness and hook session alive. Killing this process would also destroy the stimulus, and manually writing the control heartbeat is forbidden, so a faithful live Core-loss stimulus is unavailable.",
-                ["existing_typed_surface"] = "capture-error:hook-timeout",
-                ["control_status_written_by_harness"] = false
-            },
-            "lifecycle.readback_stall" => new JsonObject
-            {
-                ["reason"] = "The repository fixture exposes --device-error-at, which returns a device-removal HRESULT, but it has no control that blocks or delays a real GPU readback/Map while keeping the process and session alive. Forcing a stall would require a fixture or production-hook change, or manually writing control/readback state; both are forbidden, so a faithful live readback-stall stimulus is unavailable.",
-                ["existing_typed_surface"] = "capture-error:device-lost",
+                ["reason"] = "The faithful live stimulus was not reached because an earlier acceptance step stopped the run.",
                 ["control_status_written_by_harness"] = false
             },
             _ => null
@@ -1071,7 +1421,7 @@ namespace ReTranHookAcceptance
             Record("cleanup.processes_display", fixturesStopped && displayRestored && _cleanupErrors.Count == 0,
                 new { fixturesStopped, displayRestored, displayRestoreResult,
                     displayBefore = _displayBefore.Evidence, displayAfter = after.Evidence,
-                    coreProcessStarted = false, errors = _cleanupErrors });
+                    coreProcessStarted = _coreHostProcessStarted, errors = _cleanupErrors });
         }
 
         private void FinalizeEvidence()
@@ -1102,7 +1452,7 @@ namespace ReTranHookAcceptance
                 ["dotnet_version"] = Environment.Version.ToString()
             };
             _summary["core_assembly_directory"] = _coreDirectory;
-            _summary["core_process_started"] = false;
+            _summary["core_process_started"] = _coreHostProcessStarted;
             _summary["ocr_provider"] = "in-memory fake reading the real OCR shared-memory frame";
             _summary["translator_provider"] = "in-memory fake-local-only";
             _summary["unsupported_format_stimulus"] = "real R10G10B10A2_UNORM back buffer from a separate startup-only windowed fixture; no control-status write";
@@ -1144,7 +1494,7 @@ namespace ReTranHookAcceptance
             assertion["details"] = details is null ? null : JsonNode.Parse(JsonSerializer.Serialize(details));
         }
 
-        private static HookSessionManager CreateManager(string coreDirectory)
+        internal static HookSessionManager CreateManager(string coreDirectory)
         {
             Assembly assembly = typeof(HookSessionManager).Assembly;
             object inspector = Activator.CreateInstance(
@@ -1174,7 +1524,7 @@ namespace ReTranHookAcceptance
             }
         }
 
-        private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout, Func<string> diagnostics)
+        internal static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout, Func<string> diagnostics)
         {
             DateTime deadline = DateTime.UtcNow + timeout;
             while (!condition())
@@ -1183,6 +1533,159 @@ namespace ReTranHookAcceptance
                     throw new TimeoutException("Acceptance wait timed out. " + diagnostics());
                 await Task.Delay(50).ConfigureAwait(false);
             }
+        }
+    }
+
+    internal sealed class CoreHostRun
+    {
+        private readonly string _coreDirectory;
+        private readonly string _evidenceDirectory;
+        private readonly int _processId;
+        private readonly nint _hwnd;
+        private readonly string _readyPath;
+        private readonly string _errorPath;
+
+        public CoreHostRun(
+            string fixturePath, string coreDirectory, string evidenceDirectory,
+            int processId, string hwnd)
+        {
+            _ = Path.GetFullPath(fixturePath);
+            _coreDirectory = Path.GetFullPath(coreDirectory);
+            _evidenceDirectory = Path.GetFullPath(evidenceDirectory);
+            _processId = processId;
+            _hwnd = checked((nint)Convert.ToInt64(hwnd, 16));
+            _readyPath = Path.Combine(_evidenceDirectory, "core-host-ready.json");
+            _errorPath = Path.Combine(_evidenceDirectory, "core-host-error.json");
+        }
+
+        public async Task<int> ExecuteAsync()
+        {
+            Directory.CreateDirectory(_evidenceDirectory);
+            FakeOcr ocr = new();
+            FakeTranslator translator = new();
+            var registry = new TranslatorRegistry();
+            registry.Register(translator);
+            LoopTransport transport = new();
+            var server = new JsonRpcServer();
+            using CancellationTokenSource serverCts = new();
+            HookSessionManager? manager = null;
+            PipelineHost? host = null;
+            Task? serverTask = null;
+            try
+            {
+                manager = AcceptanceRun.CreateManager(_coreDirectory);
+                host = new PipelineHost(ocr, registry, server, Console.Error,
+                    sourceFactory: null, annotator: null, annotatorFps: 10,
+                    preparedHookFactory: manager.PrepareSourceAsync);
+                serverTask = server.RunAsync(transport, serverCts.Token);
+                JsonNode authorized = (await manager.AuthorizeAsync(new JsonObject
+                {
+                    ["processId"] = _processId,
+                    ["hwnd"] = "0x" + _hwnd.ToString("X")
+                }, CancellationToken.None).ConfigureAwait(false))!;
+                string permit = authorized["permit"]!.GetValue<string>();
+                JsonObject start = new()
+                {
+                    ["source"] = new JsonObject
+                    {
+                        ["kind"] = "hook",
+                        ["processId"] = _processId,
+                        ["hwnd"] = "0x" + _hwnd.ToString("X"),
+                        ["permit"] = permit
+                    },
+                    ["translate"] = new JsonObject
+                    {
+                        ["provider"] = "fake-local-only",
+                        ["src"] = "en",
+                        ["dst"] = "vi"
+                    },
+                    ["ocrFps"] = 10,
+                    ["captureFps"] = 10,
+                    ["overlay"] = new JsonObject { ["cornerTicks"] = false }
+                };
+                await host.StartAsync(start, CancellationToken.None).ConfigureAwait(false);
+
+                HookControlEvidence? active = null;
+                string? controlError = null;
+                await AcceptanceRun.WaitUntilAsync(() =>
+                {
+                    try
+                    {
+                        active = HookControlEvidence.Read(_processId, _hwnd);
+                        return ocr.RealFrameCount >= 3
+                            && ocr.Error is null
+                            && ocr.AllExactBgra
+                            && ocr.StrictSequences
+                            && transport.HasTranslation("fake-vi:fixture")
+                            && transport.HasCachePut("d3d11_fixture.exe", "fixture", "fake-vi:fixture")
+                            && active.BackendState == 2
+                            && active.TerminalStatus == 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        controlError = ex.ToString();
+                        return false;
+                    }
+                }, TimeSpan.FromSeconds(25), () => controlError ?? ocr.Error ?? transport.StateReason ?? "Core host pipeline did not become active.").ConfigureAwait(false);
+                HookControlEvidence control = active
+                    ?? throw new InvalidDataException("Core host did not observe an active hook session.");
+                WriteJsonAtomic(_readyPath, new JsonObject
+                {
+                    ["status"] = "ready",
+                    ["pid"] = Environment.ProcessId,
+                    ["target_process_id"] = _processId,
+                    ["target_hwnd"] = "0x" + _hwnd.ToString("X"),
+                    ["started_utc"] = DateTimeOffset.UtcNow.ToString("O"),
+                    ["fake_ocr_frame_count"] = ocr.RealFrameCount,
+                    ["fake_translator_calls"] = translator.CallCount,
+                    ["control"] = control.ToEvidence()
+                });
+
+                // The parent deliberately kills this process. Do not stop the session first.
+                await Task.Delay(Timeout.Infinite).ConfigureAwait(false);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    WriteJsonAtomic(_errorPath, new JsonObject
+                    {
+                        ["status"] = "error",
+                        ["pid"] = Environment.ProcessId,
+                        ["error"] = ex.ToString()
+                    });
+                }
+                catch
+                {
+                    // The process exit code and redirected stderr are the fallback evidence.
+                }
+                return 1;
+            }
+            finally
+            {
+                try
+                {
+                    if (host is not null)
+                        await host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                }
+                catch (Exception ex) { Console.Error.WriteLine("Core host pipeline cleanup: " + ex); }
+                transport.Close();
+                serverCts.Cancel();
+                if (serverTask is not null)
+                {
+                    try { await serverTask.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
+                    catch (Exception ex) { Console.Error.WriteLine("Core host server cleanup: " + ex); }
+                }
+                manager?.Dispose();
+            }
+        }
+
+        private static void WriteJsonAtomic(string path, JsonObject value)
+        {
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(temporary, value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(temporary, path, overwrite: true);
         }
     }
 
@@ -1202,7 +1705,8 @@ namespace ReTranHookAcceptance
         private HookControlEvidence(
             int processId, nint targetHwnd, uint requestedState, ulong generation, byte[] nonce,
             uint backendState, uint terminalStatus, uint requiredWidth, uint requiredHeight,
-            int lastErrorHResult, ulong frameMapGeneration, ulong latestPublishedSequence)
+            int lastErrorHResult, ulong frameMapGeneration, ulong latestPublishedSequence,
+            ulong completedReadbacks)
         {
             ProcessId = processId;
             TargetHwnd = targetHwnd;
@@ -1216,6 +1720,7 @@ namespace ReTranHookAcceptance
             LastErrorHResult = lastErrorHResult;
             FrameMapGeneration = frameMapGeneration;
             LatestPublishedSequence = latestPublishedSequence;
+            CompletedReadbacks = completedReadbacks;
         }
 
         public int ProcessId { get; }
@@ -1230,6 +1735,7 @@ namespace ReTranHookAcceptance
         public int LastErrorHResult { get; }
         public ulong FrameMapGeneration { get; }
         public ulong LatestPublishedSequence { get; }
+        public ulong CompletedReadbacks { get; }
 
         public static HookControlEvidence Read(int processId, nint expectedHwnd)
         {
@@ -1261,6 +1767,7 @@ namespace ReTranHookAcceptance
             int lastErrorHResult = unchecked((int)ReadU32(bytes, 104));
             ulong frameMapGeneration = ReadU64(bytes, 80);
             ulong latestPublishedSequence = ReadU64(bytes, 112);
+            ulong completedReadbacks = ReadU64(bytes, 136);
             if (requestedState > 2 || backendState > 5 || terminalStatus > 7)
                 throw new InvalidDataException("Control mapping contains an invalid state enum.");
             if (generation == 0 || nonce.All(value => value == 0))
@@ -1270,7 +1777,7 @@ namespace ReTranHookAcceptance
             return new HookControlEvidence(
                 processId, targetHwnd, requestedState, generation, nonce,
                 backendState, terminalStatus, requiredWidth, requiredHeight,
-                lastErrorHResult, frameMapGeneration, latestPublishedSequence);
+                lastErrorHResult, frameMapGeneration, latestPublishedSequence, completedReadbacks);
         }
 
         public JsonObject ToEvidence() => new()
@@ -1287,6 +1794,7 @@ namespace ReTranHookAcceptance
             ["last_error_hresult"] = "0x" + LastErrorHResult.ToString("X8"),
             ["frame_map_generation"] = FrameMapGeneration,
             ["latest_published_sequence"] = LatestPublishedSequence,
+            ["completed_readbacks"] = CompletedReadbacks,
             ["control_mapping_valid"] = true
         };
 
@@ -1307,7 +1815,8 @@ namespace ReTranHookAcceptance
         public Fixture(
             string executable, string role, string mode, string format, int width, int height, string directory,
             bool setFullscreen, string requestedSwapEffect,
-            int? resizeAt = null, int resizeWidth = 0, int resizeHeight = 0)
+            int? resizeAt = null, int resizeWidth = 0, int resizeHeight = 0,
+            int readbackStallDelayMs = 0, int readbackStallCount = 0)
         {
             _executable = executable;
             Role = role;
@@ -1318,6 +1827,8 @@ namespace ReTranHookAcceptance
             ResizeAt = resizeAt;
             ResizeWidth = resizeWidth;
             ResizeHeight = resizeHeight;
+            ReadbackStallDelayMs = readbackStallDelayMs;
+            ReadbackStallCount = readbackStallCount;
             Format = format;
             RequestedWidth = width;
             RequestedHeight = height;
@@ -1336,6 +1847,8 @@ namespace ReTranHookAcceptance
                 ["resize_at"] = resizeAt,
                 ["resize_width"] = resizeAt is null ? 0 : resizeWidth,
                 ["resize_height"] = resizeAt is null ? 0 : resizeHeight,
+                ["readback_stall_delay_ms"] = readbackStallDelayMs,
+                ["readback_stall_count"] = readbackStallCount,
                 ["pid"] = null
             };
         }
@@ -1348,6 +1861,8 @@ namespace ReTranHookAcceptance
         public int? ResizeAt { get; }
         public int ResizeWidth { get; }
         public int ResizeHeight { get; }
+        public int ReadbackStallDelayMs { get; }
+        public int ReadbackStallCount { get; }
         public string Format { get; private set; }
         public int RequestedWidth { get; }
         public int RequestedHeight { get; }
@@ -1381,6 +1896,15 @@ namespace ReTranHookAcceptance
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            if (ReadbackStallDelayMs > 0)
+            {
+                if (ReadbackStallCount <= 0)
+                    throw new InvalidDataException("Readback stall count must be positive when delay is set.");
+                start.EnvironmentVariables["RETRAN_HOOK_TEST_MAP_DELAY_MS"] =
+                    ReadbackStallDelayMs.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                start.EnvironmentVariables["RETRAN_HOOK_TEST_MAP_DELAY_COUNT"] =
+                    ReadbackStallCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
             foreach (string argument in BuildArguments())
                 start.ArgumentList.Add(argument);
             Process = new Process { StartInfo = start };
@@ -1933,8 +2457,13 @@ try {
     if (-not $IsWindows) {
         throw 'This explicit live D3D11 fixture harness runs only on Windows.'
     }
-    $fixture = [IO.Path]::GetFullPath((Join-Path $repoRoot 'ReTran.OCR\hook\target\release\d3d11_fixture.exe'))
-    $coreDirectory = [IO.Path]::GetFullPath((Join-Path $repoRoot 'ReTran.Core\bin\Debug\net10.0-windows'))
+    if ($Mode -eq 'CoreHost') {
+        $fixture = [IO.Path]::GetFullPath($CoreHostFixture)
+        $coreDirectory = [IO.Path]::GetFullPath($CoreHostCoreDirectory)
+    } else {
+        $fixture = [IO.Path]::GetFullPath((Join-Path $repoRoot 'ReTran.OCR\hook\target\release\d3d11_fixture.exe'))
+        $coreDirectory = [IO.Path]::GetFullPath((Join-Path $repoRoot 'ReTran.Core\bin\Debug\net10.0-windows'))
+    }
     $coreAssembly = Join-Path $coreDirectory 'ReTran.Core.dll'
     $nativeDll = Join-Path $coreDirectory 'native\retran_hook.dll'
     foreach ($required in @($fixture, $coreAssembly, $nativeDll)) {
@@ -1950,8 +2479,14 @@ try {
         Add-Type -TypeDefinition $source -Language CSharp -ReferencedAssemblies $references
     }
 
+    if ($Mode -eq 'CoreHost') {
+        $coreHostExitCode = [ReTranHookAcceptance.Driver]::RunCoreHostAsync(
+            $fixture, $coreDirectory, $runDirectory, $CoreHostProcessId, $CoreHostHwnd).GetAwaiter().GetResult()
+        exit $coreHostExitCode
+    }
+
     $json = [ReTranHookAcceptance.Driver]::RunAsync(
-        $fixture, $coreDirectory, $runDirectory, $Mode, $RestartCycles, $SwapEffect).GetAwaiter().GetResult()
+        $fixture, $coreDirectory, $runDirectory, $Mode, $RestartCycles, $SwapEffect, $PSCommandPath).GetAwaiter().GetResult()
     [IO.File]::WriteAllText($summaryPath, $json)
     $summary = $json | ConvertFrom-Json
     Write-Host "D3D11 acceptance ($Mode): $($summary.status)"
