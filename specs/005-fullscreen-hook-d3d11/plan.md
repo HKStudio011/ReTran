@@ -159,6 +159,114 @@ ReTran.Core/ReTran.Core.csproj         # Copy staged native DLL on publish
 4. Update public docs and contracts if behavior changed, run `git diff --cached --check`, and commit only named files.
 5. Do not start dependent work when RED was caused by a broken fixture or when a test remains unrun/skipped silently.
 
+## T031 Sandbox Harness Extension (proposed 2026-12-19)
+
+**Intent:** Make T031 runnable in Windows Sandbox without weakening the acceptance claim. The current harness proves windowed capture and basic exclusive setup, but it does not implement `-RestartCycles`, does not select a swap effect, and does not create the exclusive swapchain windowed-before-transition as T019/T031 require.
+
+**Goals:**
+- Keep `Tools/Hook/Test-D3D11Fixture.ps1` as the single explicit live-fixture harness; add no parallel acceptance system.
+- Add `-RestartCycles` (default and minimum 10 for Exclusive) and an explicit `-SwapEffect` value recorded in every summary. Never fall back silently between swap effects.
+- Make Exclusive selected-fixture startup use the existing `--set-fullscreen` diagnostic path: windowed swapchain + `ALLOW_MODE_SWITCH`, then `SetFullscreenState(TRUE)`, then `GetFullscreenState` readback.
+- Report the fixture's actual creation/transition state and effective swap effect; keep the decoy windowed and prove selected-HWND isolation.
+- Add live T031 evidence for Stop→Start generations, no post-Stop frames, no stacked hooks, bounded fixture resources, resize/Alt-Tab stimuli, and game exit where the environment can exercise them.
+- Run in Windows Sandbox with mapped host .NET/PowerShell/runtime artifacts and copy evidence to the host before disposal.
+
+**Non-goals:** No production hook behavior change, no D3D12/HDR/x86, no automatic swap-effect fallback, no silent skip, no game/anti-cheat injection, and no T032 game+streaming claim.
+
+**Constraints and observed environment:** Windows Sandbox GPU reports a 1536×832 desktop. Direct exclusive `FLIP_DISCARD` can report `GetFullscreenState=false` when a decoy exists; after windowed transition, `FLIP_DISCARD` Present returned `0x887A0001`, while `DISCARD` and `SEQUENTIAL` reached real fullscreen with exact BGRA/sequence self-checks. The clean Sandbox image also lacks `VCRUNTIME140.dll`, so the runner must stage it beside the fixture. These are environment limits to record, not reasons to relax assertions.
+
+**Approaches considered:**
+1. Extend the existing harness and fixture reporting (chosen): smallest change that keeps SpecKit as the sole source and produces reusable evidence.
+2. Keep a temporary probe-only result: fastest, but cannot prove the required lifecycle and would leave T031 open.
+3. Wait for a physical compatible desktop: avoids sandbox swap-effect limits but does not use the approved sandbox and leaves the work blocked.
+
+**Design decisions left to the builder:** exact Win32 stimulus for Alt-Tab and the bounded resource threshold, provided the summary records measured values and any scenario that cannot be exercised remains explicitly unrun rather than passing. Core-loss and readback-stall coverage must reuse the existing typed failure surfaces; if a faithful live stimulus is not available in Sandbox, record the limitation and keep the corresponding T031 requirement open.
+
+### T031 implementation plan
+
+#### Task 1: Report the fixture's real exclusive transition
+
+**Files:**
+- Modify: `ReTran.OCR/hook/src/bin/d3d11_fixture.rs` (existing uncommitted `--set-fullscreen` diagnostic)
+
+**Interfaces:**
+- Produces: `fn initially_windowed(config: &Config) -> bool`; ready/report JSON `windowed_at_creation` reflects the actual swapchain descriptor, not only the requested mode.
+
+- [ ] Add failing Rust test `initially_windowed_reflects_set_fullscreen_transition`: windowed=true; exclusive direct=false; exclusive with `--set-fullscreen`=true.
+- [ ] Run `cargo test --manifest-path "ReTran.OCR/hook/Cargo.toml" --locked initially_windowed_reflects_set_fullscreen_transition` and confirm RED because the helper does not exist.
+- [ ] Implement `initially_windowed` and use it in `FIXTURE_READY` and report JSON. Keep direct-exclusive behavior unchanged.
+- [ ] Run the focused test, then `cargo test --manifest-path "ReTran.OCR/hook/Cargo.toml" --locked`.
+- [ ] Commit the diagnostic and reporting fix separately, with no exclusive acceptance claim.
+
+#### Task 2: Add explicit harness controls and exclusive transition arguments
+
+**Files:**
+- Modify: `Tools/Hook/Test-D3D11Fixture.ps1`
+- Test: same script, argument-validation runs before artifact/injection work
+
+**Interfaces:**
+- Consumes: Task 1's honest `windowed_at_creation`.
+- Produces: `-RestartCycles [int]` default 10; `-SwapEffect { flip-discard | discard | sequential }` default `flip-discard`; selected exclusive fixture arguments include `--set-fullscreen --swap-effect <value>`.
+
+- [ ] Add failing validation checks: `-Mode Exclusive -RestartCycles 9` must name `RestartCycles` and require at least 10; `-Mode Windowed -SwapEffect discard` must reject a non-flip effect. Run both with `pwsh -File ...` and confirm current failure is an unknown-parameter/binding error rather than the intended validation.
+- [ ] Add the parameters and top-level validation before evidence/artifact/injection work.
+- [ ] Pass `--set-fullscreen` and the selected swap effect only to the exclusive selected fixture; keep decoy and unsupported-format fixtures windowed with their current defaults.
+- [ ] Parse/record `swap_effect` from `FIXTURE_READY`; update the pre-existing-swapchain assertion to require actual windowed creation plus mode switch for the exclusive transition, and require effective swap effect equality.
+- [ ] Add `requested_restart_cycles`, `requested_swap_effect`, and environment/fixture hash to the summary. No fallback or retry with another effect.
+- [ ] Re-run both validation commands and confirm the intended messages. Run `-Mode Windowed` only if a live windowed rerun is approved; otherwise record it unrun.
+- [ ] Commit harness controls separately.
+
+#### Task 3: Add ten Stop→Start lifecycle cycles
+
+**Files:**
+- Modify: `Tools/Hook/Test-D3D11Fixture.ps1`
+
+**Interfaces:**
+- Consumes: Task 2 parameters and `HookSharedMemory` control layout (generation at offset 32, requested state at 20, backend state at 64, terminal status at 68, frame generation at 80, latest sequence at 112).
+- Produces: assertion `lifecycle.stop_start_cycles` and per-cycle evidence: generation, nonce change, frame generation, latest sequence, backend/terminal state, fixture PID/HWND, module presence, handle count and working set.
+
+- [ ] Refactor the existing authorized start/stop path into reusable private helpers without changing production code: create manager/host/permits per cycle, wait for at least three exact fake-OCR frames, stop, and return a cycle evidence object.
+- [ ] Run ten cycles against the same exclusive selected fixture. Assert PID/HWND remain unchanged, generation strictly increases, nonce changes, each cycle reaches active backend state with terminal status 0, stop reaches dormant/error/terminal state, and `retran_hook.dll` remains loaded as the only hook module while the control mapping remains valid for the same PID.
+- [ ] After each stop, record the fake-OCR frame count, wait one second, and assert no new frame/notification is delivered.
+- [ ] Sample fixture handles/working set before and after cycles; record every sample. Fail on monotonic growth beyond a fixed tolerance (initially 32 handles or 16 MiB); do not raise the tolerance silently after a failure.
+- [ ] Add `lifecycle.no_post_stop_frames` and `lifecycle.bounded_resources` assertion names/results. Run the harness in Sandbox with `-SwapEffect discard`; keep `flip-discard` results as recorded environment evidence, not silent fallback.
+- [ ] Commit lifecycle harness changes separately.
+
+#### Task 4: Add live resize/Alt-Tab/game-exit stimuli where faithfully possible
+
+**Files:**
+- Modify: `Tools/Hook/Test-D3D11Fixture.ps1`
+- Test: Sandbox run evidence
+
+**Interfaces:**
+- Consumes: Task 3 session helpers and existing Win32 P/Invoke patterns in the harness.
+- Produces: assertions `stimulus.resize`, `stimulus.alt_tab`, `lifecycle.game_exit`, plus explicit `unrun` reasons for Core-loss/readback-stall if no faithful live stimulus exists.
+
+- [ ] Add a controlled resize path using the fixture's existing `--resize-at` controls or `SetWindowPos` on the selected HWND, resizing from the current desktop mode to 1280×720. Assert the fixture does not crash and frames are either exact at the new size or replaced by an existing typed recovery/failure; never accept a generic timeout as success.
+- [ ] Add Alt-Tab stimulus by foregrounding the decoy HWND with `SetForegroundWindow`. Assert the selected fixture remains alive, capture continues or recovers through the existing typed path, and no second hook session appears.
+- [ ] Add game-exit stimulus by closing the selected fixture while its session is active and asserting the existing process-exit/heartbeat path reports a typed reason and does not re-inject.
+- [ ] If Core-loss or readback-stall cannot be stimulated faithfully without changing production behavior or writing control status by hand, record both as unrun with the exact reason. Do not mark T031 complete while any required item is unrun.
+- [ ] Commit stimulus changes separately.
+
+#### Task 5: Sandbox execution, evidence copy and convergence
+
+**Files:**
+- Modify only if needed: `Tools/Hook/Test-D3D11Fixture.ps1`, `specs/005-fullscreen-hook-d3d11/tasks.md`, `Docs/performance.md`
+- Temporary host-only runner: `%LOCALAPPDATA%\Temp\opencode\retran-sandbox\` (not committed)
+
+- [ ] Build Rust release fixture/DLL, stage `ReTran.Core/native/retran_hook.dll`, and build `ReTran.Core` Debug output.
+- [ ] Run the mapped-folder Sandbox runner with `-Mode Exclusive -RestartCycles 10 -SwapEffect discard`; capture console, summary, assertions, processes, frames, notifications and core stderr on the host before disposal.
+- [ ] If `discard` exposes a production failure, stop and diagnose it; do not switch to `sequential` or edit production hook behavior merely to obtain a pass.
+- [ ] Record exact Sandbox GPU/display/swap-effect limits and any unrun scenario in the task evidence. Update `tasks.md`/`Docs/performance.md` only from measured results.
+- [ ] Run focused Rust tests and the relevant C# hook test classes. Full-suite/Release verification remains subject to the existing project gates.
+- [ ] Review the diff, then mark T031 complete only if every required assertion passed; otherwise keep it open with precise remaining gaps.
+
+**Task 5 execution result (2026-12-20):** The authoritative Windows Sandbox run completed with `INCOMPLETE`, exit 1 by design: 17 assertions, 15 pass, 0 fail, 2 unrun (`lifecycle.core_loss`, `lifecycle.readback_stall`), and `t031_complete=false`. The run used `-Mode Exclusive -RestartCycles 10 -SwapEffect discard` on Windows 10.0.26100 x64 with a 1520×823×32 desktop at 32 Hz; the selected pre-existing swapchain transitioned from windowed creation to real `DISCARD` fullscreen. Evidence: `C:\Users\trucn\AppData\Local\Temp\opencode\retran-sandbox-evidence\harness-evidence` (summary SHA-256 `8ecfee79dc969ca382ce198627d86ea52c1fb2770387314d9faa642fc1498a1f`; fixture SHA-256 `c419175c45acdd1569ad1fa05a5c1a30c7b28e67995308c700d0280691719ce2`, matching the current rebuilt fixture). The host-only Sandbox runner/evidence remains outside the repository.
+
+T031 remains open. `lifecycle.core_loss` is unrun because the harness hosts Core in-process (`core_process_started=false`) and no existing surface stops only the Core peer/heartbeat while keeping the harness and hook alive. `lifecycle.readback_stall` is unrun because `--device-error-at` simulates device-removal HRESULTs, not a real blocked/delayed GPU readback or `Map`. The smallest next decision is either to approve a production/test-seam change that provides faithful Core-loss and readback-stall stimuli, or to record an explicit spec/plan tradeoff accepting these two requirements as unverified; do not substitute manual control writes, device-error simulation, or a different swap effect.
+
+Focused verification after the run: locked Rust tests passed 61/61; Core Debug build passed with 0 warnings/0 errors; the seven relevant C# hook classes passed 102 tests with 2 explicit live-fixture tests not run under `-parallelMode none`. The first parallel focused invocation exposed two timing-sensitive `HookCaptureSourceTests` assertions; the isolated class and final serial invocation passed, so the failures were not counted as passes and no production/hook source was changed for this task.
+
 ## Complexity Tracking
 
 No constitution violations. Dynamic frame-map generation is retained instead of preallocating 4K buffers because it bounds memory to the current swapchain size. D3D12 is deliberately excluded rather than hiding an untested second backend behind the same delivery.

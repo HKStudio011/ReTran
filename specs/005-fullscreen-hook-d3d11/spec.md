@@ -4,9 +4,11 @@
 
 **Created**: 2026-12-15
 
-**Status**: Implemented — awaiting exclusive and real-game acceptance evidence (T031/T032)
+**Status**: Implemented — awaiting remaining T031 lifecycle evidence and T032 real-game acceptance
 
-**Latest verification (2026-12-19)**: Rust 60/60; full parallel C# suite 1845 total, 0 errors, 0 failed, 2 OCR environment skips, 2 explicit not-run; frontend and Release builds pass; security and whole-branch fix waves re-reviewed clean. Skipped/not-run items are not counted as passes. T019/T027 remain open because the available desktop does not enter actual exclusive fullscreen; game + streaming, real sidecar, OBS raster, hosted CI/Azure signing and full budgets remain open.
+**Latest verification (2026-12-20)**: Windows Sandbox Exclusive/discard evidence is `INCOMPLETE`: 17 assertions, 15 pass, 0 fail, 2 unrun (`lifecycle.core_loss`, `lifecycle.readback_stall`), `t031_complete=false`. The run proved real exclusive transition, exact BGRA/sequence capture, selected-HWND isolation, fake OCR/translation delivery, typed unsupported-format handling, 10 Stop→Start cycles, no post-Stop frames, bounded fixture resources, resize, Alt-Tab continuation and typed game exit. Locked Rust tests passed 61/61; the seven relevant C# hook classes passed 102 tests with 2 explicit live-fixture tests not run. T019/T027/T031 remain open; game + streaming, real sidecar, OBS raster, hosted CI/Azure signing and full budgets also remain open. Skipped/not-run items are not counted as passes.
+
+**Previous verification (2026-12-19)**: Rust 60/60; full parallel C# suite 1845 total, 0 errors, 0 failed, 2 OCR environment skips, 2 explicit not-run; frontend and Release builds pass; security and whole-branch fix waves re-reviewed clean.
 
 **Input**: Cho phép người dùng chủ động cấp quyền capture một game D3D11 đang chạy, kể cả exclusive fullscreen, rồi đưa frame vào pipeline OCR/dịch hiện có. Consent phải theo từng executable, có allowlist/revoke; stop/restart phải an toàn. Thiết kế đã duyệt tại `Docs/superpowers/specs/2026-12-15-exclusive-fullscreen-hook-design.md`.
 
