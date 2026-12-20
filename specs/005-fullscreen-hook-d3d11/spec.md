@@ -4,9 +4,9 @@
 
 **Created**: 2026-12-15
 
-**Status**: Implemented — awaiting remaining T031 lifecycle evidence and T032 real-game acceptance
+**Status**: Implemented — T031 exclusive lifecycle evidence complete; awaiting T032 real-game acceptance
 
-**Latest verification (2026-12-20)**: Windows Sandbox Exclusive/discard evidence is `INCOMPLETE`: 17 assertions, 15 pass, 0 fail, 2 unrun (`lifecycle.core_loss`, `lifecycle.readback_stall`), `t031_complete=false`. The run proved real exclusive transition, exact BGRA/sequence capture, selected-HWND isolation, fake OCR/translation delivery, typed unsupported-format handling, 10 Stop→Start cycles, no post-Stop frames, bounded fixture resources, resize, Alt-Tab continuation and typed game exit. Locked Rust tests passed 61/61; the seven relevant C# hook classes passed 102 tests with 2 explicit live-fixture tests not run. T019/T027/T031 remain open; game + streaming, real sidecar, OBS raster, hosted CI/Azure signing and full budgets also remain open. Skipped/not-run items are not counted as passes.
+**Latest verification (2026-12-20)**: Windows Sandbox Exclusive/discard evidence is `PASS`: 17 assertions, 17 pass, 0 fail, 0 unrun, `t031_complete=true`, harness exit 0. The run proved real windowed-created `DISCARD` exclusive transition, exact BGRA/sequence capture, selected-HWND isolation, fake OCR/translation delivery, typed unsupported-format handling, 10 Stop→Start cycles with monotonic generations and no post-Stop frames, bounded fixture resources, exact resize, Alt-Tab continuation, typed game exit, faithful separate-Core-process loss to dormant, and bounded real-`Map` readback-stall recovery (573.4186 ms observed completion latency). Locked Rust tests passed 65/65; the seven relevant C# hook classes passed 105 total with 0 failed/skipped and the same 2 explicit live-fixture tests not run. T032 game + streaming, real sidecar, OBS raster, hosted CI/Azure signing and full budgets remain open. Skipped/not-run items are not counted as passes.
 
 **Previous verification (2026-12-19)**: Rust 60/60; full parallel C# suite 1845 total, 0 errors, 0 failed, 2 OCR environment skips, 2 explicit not-run; frontend and Release builds pass; security and whole-branch fix waves re-reviewed clean.
 

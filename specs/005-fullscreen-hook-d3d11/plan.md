@@ -267,6 +267,16 @@ T031 remains open. `lifecycle.core_loss` is unrun because the harness hosts Core
 
 Focused verification after the run: locked Rust tests passed 61/61; Core Debug build passed with 0 warnings/0 errors; the seven relevant C# hook classes passed 102 tests with 2 explicit live-fixture tests not run under `-parallelMode none`. The first parallel focused invocation exposed two timing-sensitive `HookCaptureSourceTests` assertions; the isolated class and final serial invocation passed, so the failures were not counted as passes and no production/hook source was changed for this task.
 
+### Final-review fix wave result (2026-12-20)
+
+The approved race + T031 stimulus wave is complete. C# now revalidates the stable control handshake immediately before frame-map publication and disposes an unpublished replacement; Rust classifies a smaller published map as `FrameMapCapacity` and re-enters `ResizeRequired` instead of treating it as terminal. The harness now runs a separate Core host for faithful Core loss and uses a bounded, inert, test-covered delay immediately before the real `Map` for readback stall. No manual control write, device-error substitution, swap-effect switch, remote unload, stdio pixel path, or scope expansion was used.
+
+The authoritative Windows Sandbox run is `PASS`, exit 0: 17/17 assertions passed, `t031_complete=true`, with `-Mode Exclusive -RestartCycles 10 -SwapEffect discard`. Evidence summary SHA-256 is `DB6AC14B734268EF0696A0E5C4CC10D9A9D45A3571E04771507EE4D7AEC48487`; fixture SHA-256 is `21A1C3D9B73103850420AC56DB9D397D50D2F907FBCF37213081970C6349A1A3`. Measured highlights: 10 cycles with generations 1–10 and distinct nonces; no post-Stop frames; −7 handles/+1,646,592 bytes; exact 1536×832→1280×720 resize; separate-Core loss remained in the same session, dormant without terminal status, with no new frames and one hook module; readback stall measured 573.4186 ms and recovered with exact frames.
+
+The installed Windows Sandbox app 0.8.114.0 did not execute `.wsb` `LogonCommand`; a minimal mapped-folder probe proved the same environment-level failure while mapped folders and RDP logon worked. The unchanged official runner was launched from the mapped guest Startup folder, preserving `C:\Evidence` and the exact arguments. This workaround is recorded as an environment limitation, not acceptance evidence by itself.
+
+Fresh focused verification after the wave: locked Rust 65/65; Debug builds 0 errors; seven relevant C# hook classes 105 total, 0 failed/skipped, and 2 explicit live-fixture tests not run. The first serial invocation exposed a cleanup-test synchronization race; the test now waits for the final released/disposed state, after which the targeted test passed 5/5 and the seven-class run passed four consecutive times. Existing `NU1903` warnings remain. T032 remains open.
+
 ## Complexity Tracking
 
 No constitution violations. Dynamic frame-map generation is retained instead of preallocating 4K buffers because it bounds memory to the current swapchain size. D3D12 is deliberately excluded rather than hiding an untested second backend behind the same delivery.
