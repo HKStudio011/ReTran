@@ -3,6 +3,7 @@ namespace ReTran.Core.Serve;
 using System.Globalization;
 using System.Text.Json.Nodes;
 using ReTran.Core.Capture;
+using ReTran.Core.Capture.Hook;
 using ReTran.Core.Cli;
 using ReTran.Core.Config;
 using ReTran.Core.JsonRpc;
@@ -42,6 +43,7 @@ public sealed class PipelineHost : IAsyncDisposable
     private readonly JsonRpcServer _server;
     private readonly TextWriter _stderr;
     private readonly Func<OcrLoopOptions, ICaptureSource>? _sourceFactory;
+    private readonly Func<HookTarget, Guid, int, CancellationToken, Task<ICaptureSource>>? _preparedHookFactory;
     private readonly IFrameAnnotator? _annotator;
 
     /// <summary>Annotation loop rate in fps (≤ capture fps). Tốc độ vòng ghi chú theo fps (≤ capture fps).</summary>
@@ -53,6 +55,7 @@ public sealed class PipelineHost : IAsyncDisposable
     /// <see langword="null"/> nghĩa là <see cref="PreviewProtocol.MapName"/>.
     /// </summary>
     private readonly string? _previewMapName;
+    private readonly string? _ocrShmName;
 
     private Session? _session;
 
@@ -87,6 +90,16 @@ public sealed class PipelineHost : IAsyncDisposable
     /// provider <c>llm</c> từ cài đặt <c>translate.llm</c> đã parse; <see langword="null"/> biến
     /// <c>translate.provider = "llm"</c> thành -32602.
     /// </param>
+    /// <param name="preparedHookFactory">
+    /// Optional factory that binds a permit and returns its prepared hook source without injection or
+    /// nested App RPC; <see langword="null"/> keeps hook Start fail-closed until production wiring is supplied.
+    /// Factory tùy chọn bind permit và trả prepared hook source, không injection hoặc RPC lồng về App;
+    /// <see langword="null"/> giữ hook Start fail-closed cho tới khi có production wiring.
+    /// </param>
+    /// <param name="ocrShmName">
+    /// Optional OCR frame shared-memory name; <see langword="null"/> uses <see cref="OcrShm.Name"/>.
+    /// Tên shared memory khung OCR tùy chọn; <see langword="null"/> dùng <see cref="OcrShm.Name"/>.
+    /// </param>
     /// <exception cref="ArgumentNullException">Thrown when a non-nullable reference parameter is null. Ném khi tham số tham chiếu bắt buộc nào đó là null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="annotatorFps"/> is outside 1..60. Khi <paramref name="annotatorFps"/> ngoài khoảng 1..60.</exception>
     public PipelineHost(
@@ -98,7 +111,9 @@ public sealed class PipelineHost : IAsyncDisposable
         IFrameAnnotator? annotator = null,
         int annotatorFps = 10,
         string? previewMapName = null,
-        Func<LlmSettings, ITranslator>? llmFactory = null)
+        Func<LlmSettings, ITranslator>? llmFactory = null,
+        Func<HookTarget, Guid, int, CancellationToken, Task<ICaptureSource>>? preparedHookFactory = null,
+        string? ocrShmName = null)
     {
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(server);
@@ -111,22 +126,24 @@ public sealed class PipelineHost : IAsyncDisposable
         _server = server;
         _stderr = stderr;
         _sourceFactory = sourceFactory;
+        _preparedHookFactory = preparedHookFactory;
         _annotator = annotator;
         _annotatorFps = annotatorFps;
         _previewMapName = previewMapName;
+        _ocrShmName = ocrShmName;
     }
 
     /// <summary>
-    /// Starts one pipeline session (<c>core.start</c>): validates params, applies the
-    /// requested OCR engine params (schema-filtered) and switches the OCR model pair when
-    /// <c>ocr:{det,rec}</c> is given, opens the capture source, launches the loop in the
-    /// background, then fires one fire-and-forget warmup spot.
-    /// Khởi động một phiên pipeline (<c>core.start</c>): kiểm tra tham số, áp tham số engine
-    /// OCR yêu cầu (lọc theo schema) và chuyển cặp model OCR khi có <c>ocr:{det,rec}</c>, mở
-    /// capture source, chạy loop ở chế độ nền, rồi bắn một lượt warmup spot kiểu fire-and-forget.
+    /// Starts one pipeline session (<c>core.start</c>): validates params, binds/prepares an
+    /// authorized hook source before OCR mutation when requested, applies the requested OCR engine
+    /// params (schema-filtered) and model pair, opens the capture source, launches the loops, then
+    /// fires one fire-and-forget warmup spot.
+    /// Khởi động một phiên pipeline (<c>core.start</c>): kiểm tra tham số, bind/prepare hook source
+    /// được cấp phép trước OCR mutation khi được yêu cầu, áp tham số engine (lọc theo schema) và cặp
+    /// model OCR, mở capture source, chạy các loop, rồi bắn một warmup spot fire-and-forget.
     /// </summary>
     /// <param name="@params">
-    /// <c>{source:{kind:"screen",monitor}|"window",hwnd}, translate:{provider,src,dst},
+    /// <c>{source:{kind:"screen",monitor}|{kind:"window",hwnd}|{kind:"hook",processId,hwnd,permit}, translate:{provider,src,dst},
     /// ocr?:{det,rec,params,mergeLines?,mergeGapRatio?,mergeHeightRatio?,mergeOverlapRatio?},
     /// ocrFps?, captureFps?, overlay?:{cornerTicks?}}</c> — missing fps values fall
     /// back to <see cref="CoreConfig"/> defaults; a missing <c>ocr</c> keeps the sidecar's
@@ -145,12 +162,12 @@ public sealed class PipelineHost : IAsyncDisposable
     /// -32602 on malformed params or unknown provider, including an
     /// <c>ocr.merge*Ratio</c> that is not a number or sits outside its spec-K2 range; -32600 when
     /// a session is already running;
-    /// -32603 when the sidecar is unavailable, the capture source cannot be opened, or a
-    /// requested OCR model is not installed (<c>ocr-model-missing</c>).
+    /// -32603 when the sidecar is unavailable, hook consent/preparation is denied, the capture
+    /// source cannot be opened, or a requested OCR model is not installed (<c>ocr-model-missing</c>).
     /// -32602 khi tham số sai hoặc provider lạ, kể cả <c>ocr.merge*Ratio</c> không phải số hoặc
     /// ngoài dải spec K2; -32600 khi phiên đang chạy;
-    /// -32603 khi sidecar không sẵn sàng, không mở được capture source, hoặc model OCR
-    /// yêu cầu chưa được cài (<c>ocr-model-missing</c>).
+    /// -32603 khi sidecar không sẵn sàng, hook consent/preparation bị từ chối, không mở được
+    /// capture source, hoặc model OCR yêu cầu chưa được cài (<c>ocr-model-missing</c>).
     /// </exception>
     public async Task<JsonNode?> StartAsync(JsonNode? @params, CancellationToken ct)
     {
@@ -173,124 +190,198 @@ public sealed class PipelineHost : IAsyncDisposable
             ?? throw new RpcMethodException(RpcErrorCodes.InternalError,
                 "sidecar not available (python/venv missing or spawn failed).");
 
-        // core.start ocr.params: filter the requested engine params against the sidecar
-        // schema — unknown keys are dropped with a warning (a hand-edited settings.json must
-        // not break Start) — and apply them before the model pair is switched, so the session
-        // this core.start launches runs with exactly the requested configuration.
-        // core.start ocr.params: lọc tham số engine yêu cầu theo schema sidecar — key lạ bị bỏ
-        // kèm cảnh báo (settings.json sửa tay không được làm hỏng lần Start) — và áp chúng
-        // trước khi chuyển cặp model, để phiên mà core.start này chạy đúng cấu hình yêu cầu.
-        if (spec.OcrParams is JsonObject requested)
+        ICaptureSource? preparedHook = null;
+        Session? startingSession = null;
+        try
         {
-            HashSet<string> allowed = await LoadOcrSchemaKeysAsync(rpc, ct);
-            var filtered = new JsonObject();
-            foreach (KeyValuePair<string, JsonNode?> kv in requested)
+            if (spec.Hook is { } hook)
             {
-                if (allowed.Contains(kv.Key)) filtered[kv.Key] = kv.Value?.DeepClone();
-                else _stderr.WriteLine($"warn: ocr.params: dropping unknown key '{kv.Key}'.");
-            }
-            await rpc.CallAsync("ocr.config.set",
-                new JsonObject { ["params"] = filtered, ["deferReload"] = false }, ct);
-        }
+                if (_preparedHookFactory is null)
+                {
+                    throw new RpcMethodException(RpcErrorCodes.InternalError,
+                        "capture-error:consent-denied: prepared hook capture is unavailable.");
+                }
 
-        // core.start ocr:{det,rec}: verify both models against the sidecar catalog and
-        // switch the pair BEFORE any loop (or warmup) can touch the engine — the sidecar's
-        // ocr.models.set deliberately skips the installed check.
-        // core.start ocr:{det,rec}: kiểm tra cả hai model với catalog sidecar và chuyển
-        // cặp TRƯỚC khi bất kỳ loop (hoặc warmup) nào chạm engine — ocr.models.set của
-        // sidecar cố ý bỏ qua bước kiểm tra installed.
-        if (spec.DetModel is string det && spec.RecModel is string rec)
-            await EnsureOcrPairInstalledAsync(rpc, det, rec, ct);
-
-        OverlayAppearance appearance = (spec.Appearance ?? OverlayAppearance.Off)
-            .ValidateWallpaper(spec.WallpaperPath, _stderr);
-
-        lock (_sync)
-        {
-            // Re-check: another core.start could have claimed the slot while the pair
-            // RPC was in flight (the serve loop serializes requests; this guards direct
-            // callers).
-            // Kiểm tra lại: một core.start khác có thể đã chiếm slot khi RPC cặp model
-            // đang bay (vòng serve tuần tự hoá request; phần này giữ cho caller trực
-            // tiếp như test).
-            if (_session is not null)
-                throw new RpcMethodException(RpcErrorCodes.InvalidRequest,
-                    "pipeline already running (core.stop first).");
-
-            ICaptureSource source;
-            try
-            {
-                Func<OcrLoopOptions, ICaptureSource> factory = _sourceFactory ?? OcrLoop.CreateSource;
-                source = factory(spec.ToOptions());
-            }
-            catch (ArgumentOutOfRangeException ex)
-            {
-                throw new RpcMethodException(RpcErrorCodes.InternalError,
-                    $"capture source unavailable: {ex.Message}");
+                try
+                {
+                    preparedHook = await _preparedHookFactory(hook, spec.HookPermit!.Value, spec.CaptureFps, ct);
+                }
+                catch (HookCaptureException ex)
+                {
+                    throw new RpcMethodException(RpcErrorCodes.InternalError,
+                        $"capture-error:{ex.Reason}: {ex.Message}");
+                }
+                if (preparedHook is null)
+                {
+                    throw new RpcMethodException(RpcErrorCodes.InternalError,
+                        "capture source unavailable: prepared hook factory returned null.");
+                }
             }
 
-            string context = spec.UseWindow
-                ? ContextKey.FromHwnd(spec.Hwnd)
-                : ContextKey.FromMonitor(spec.Monitor);
-            var pipeline = new OcrPipeline(rpc, new OcrDiff(), spec.MergeLines, spec.Merge);
-            var snapshot = new AnnotationSnapshot();
-            var sink = new TranslateCycleSink(context, spec.Src, spec.Dst, spec.Translator,
-                new JsonRpcCacheChannel(_server), _server, _stderr, snapshot, spec.CornerTicks, appearance);
-
-            var session = new Session(source, snapshot, trackAnnotatedFrames: _annotator is not null);
-            _session = session;
-
-            // Subscribe the annotation handler BEFORE the OcrLoop starts (Task.Run below) so it
-            // always runs first on FrameArrived and copies the frame into a pooled buffer before
-            // OcrLoop can dispose the source frame. LatestFrameBuffer.Push (drop old) and
-            // AnnotateLoopAsync (finally) both dispose the pooled frame, so buffers return to the
-            // session pool exactly once.
-            // Đăng handler ghi chú TRƯỚC khi OcrLoop chạy (Task.Run bên dưới) để nó luôn chạy đầu
-            // trên FrameArrived và sao chép khung vào buffer từ pool trước khi OcrLoop có thể
-            // dispose khung nguồn. LatestFrameBuffer.Push (drop cũ) và AnnotateLoopAsync (finally)
-            // đều dispose frame từ pool nên buffer được trả về pool phiên đúng một lần.
-            if (_annotator is not null)
+            // core.start ocr.params: filter the requested engine params against the sidecar
+            // schema — unknown keys are dropped with a warning (a hand-edited settings.json must
+            // not break Start) — and apply them before the model pair is switched, so the session
+            // this core.start launches runs with exactly the requested configuration.
+            // core.start ocr.params: lọc tham số engine yêu cầu theo schema sidecar — key lạ bị bỏ
+            // kèm cảnh báo (settings.json sửa tay không được làm hỏng lần Start) — và áp chúng
+            // trước khi chuyển cặp model, để phiên mà core.start này chạy đúng cấu hình yêu cầu.
+            if (spec.OcrParams is JsonObject requested)
             {
-                IFrameAnnotator annotator = _annotator;
-                // Created before the annotation loop starts; a creation failure only turns the
-                // preview channel off (the loop then emits nothing), never the rest of the pipeline.
-                // Tạo trước khi vòng ghi chú chạy; tạo lỗi chỉ tắt channel preview (loop không emit
-                // gì), không ảnh hưởng phần còn lại của pipeline.
-                session.PreviewWriter = TryCreatePreviewWriter();
-                IPixelPool pixelPool = session.PixelPool!;
-                EventHandler<FrameArrivedEventArgs> onAnnotFrame = (_, e) =>
+                HashSet<string> allowed = await LoadOcrSchemaKeysAsync(rpc, ct);
+                var filtered = new JsonObject();
+                foreach (KeyValuePair<string, JsonNode?> kv in requested)
+                {
+                    if (allowed.Contains(kv.Key)) filtered[kv.Key] = kv.Value?.DeepClone();
+                    else _stderr.WriteLine($"warn: ocr.params: dropping unknown key '{kv.Key}'.");
+                }
+                await rpc.CallAsync("ocr.config.set",
+                    new JsonObject { ["params"] = filtered, ["deferReload"] = false }, ct);
+            }
+
+            // core.start ocr:{det,rec}: verify both models against the sidecar catalog and
+            // switch the pair BEFORE any loop (or warmup) can touch the engine — the sidecar's
+            // ocr.models.set deliberately skips the installed check.
+            // core.start ocr:{det,rec}: kiểm tra cả hai model với catalog sidecar và chuyển
+            // cặp TRƯỚC khi bất kỳ loop (hoặc warmup) nào chạm engine — ocr.models.set của
+            // sidecar cố ý bỏ qua bước kiểm tra installed.
+            if (spec.DetModel is string det && spec.RecModel is string rec)
+                await EnsureOcrPairInstalledAsync(rpc, det, rec, ct);
+
+            OverlayAppearance appearance = (spec.Appearance ?? OverlayAppearance.Off)
+                .ValidateWallpaper(spec.WallpaperPath, _stderr);
+
+            lock (_sync)
+            {
+                // Re-check: another core.start could have claimed the slot while the pair
+                // RPC was in flight (the serve loop serializes requests; this guards direct
+                // callers).
+                // Kiểm tra lại: một core.start khác có thể đã chiếm slot khi RPC cặp model
+                // đang bay (vòng serve tuần tự hoá request; phần này giữ cho caller trực
+                // tiếp như test).
+                if (_session is not null)
+                    throw new RpcMethodException(RpcErrorCodes.InvalidRequest,
+                        "pipeline already running (core.stop first).");
+
+                ICaptureSource source;
+                if (preparedHook is not null)
+                {
+                    source = preparedHook;
+                }
+                else
                 {
                     try
                     {
-                        byte[] source = e.Frame.Pixels;
-                        byte[] buffer = pixelPool.Rent(source.Length);
-                        Array.Copy(source, buffer, source.Length);
-                        session.AnnotBuffer!.Push(Frame.FromBgra(
-                            e.Frame.Width, e.Frame.Height, buffer, pixelPool));
+                        Func<OcrLoopOptions, ICaptureSource> factory = _sourceFactory ?? OcrLoop.CreateSource;
+                        source = factory(spec.ToOptions());
                     }
-                    catch (Exception ex)
+                    catch (ArgumentOutOfRangeException ex)
                     {
-                        // Annotation is best-effort and must never break capture. Ghi chú là best-effort, không bao giờ được làm hỏng capture.
-                        _stderr.WriteLine($"warn: annotation frame copy failed: {ex.Message}");
+                        throw new RpcMethodException(RpcErrorCodes.InternalError,
+                            $"capture source unavailable: {ex.Message}");
                     }
-                };
-                session.AnnotHandler = onAnnotFrame;
-                source.FrameArrived += onAnnotFrame;
-                CancellationToken annotToken = session.Cts.Token;
-                session.AnnotLoop = Task.Run(() => AnnotateLoopAsync(session, annotator, annotToken));
+                }
+
+                string context = spec.Hook is { } hookTarget
+                    ? ContextKey.FromProcess(hookTarget.ProcessId)
+                    : spec.UseWindow
+                        ? ContextKey.FromHwnd(spec.Hwnd)
+                        : ContextKey.FromMonitor(spec.Monitor);
+                var pipeline = new OcrPipeline(rpc, new OcrDiff(), spec.MergeLines, spec.Merge);
+                var snapshot = new AnnotationSnapshot();
+                var sink = new TranslateCycleSink(context, spec.Src, spec.Dst, spec.Translator,
+                    new JsonRpcCacheChannel(_server), _server, _stderr, snapshot, spec.CornerTicks, appearance);
+
+                var session = new Session(source, snapshot, trackAnnotatedFrames: _annotator is not null);
+                startingSession = session;
+                _session = session;
+
+                if (source is ICaptureFailureSource failureSource)
+                {
+                    EventHandler<CaptureFailedEventArgs> onFailure = (_, e) => OnCaptureFailed(session, e);
+                    session.FailureHandler = onFailure;
+                    failureSource.Failed += onFailure;
+                }
+
+                // Subscribe the annotation handler BEFORE the OcrLoop starts (Task.Run below) so it
+                // always runs first on FrameArrived and copies the frame into a pooled buffer before
+                // OcrLoop can dispose the source frame. LatestFrameBuffer.Push (drop old) and
+                // AnnotateLoopAsync (finally) both dispose the pooled frame, so buffers return to the
+                // session pool exactly once.
+                // Đăng handler ghi chú TRƯỚC khi OcrLoop chạy (Task.Run bên dưới) để nó luôn chạy đầu
+                // trên FrameArrived và sao chép khung vào buffer từ pool trước khi OcrLoop có thể
+                // dispose khung nguồn. LatestFrameBuffer.Push (drop cũ) và AnnotateLoopAsync (finally)
+                // đều dispose frame từ pool nên buffer được trả về pool phiên đúng một lần.
+                if (_annotator is not null)
+                {
+                    IFrameAnnotator annotator = _annotator;
+                    // Created before the annotation loop starts; a creation failure only turns the
+                    // preview channel off (the loop then emits nothing), never the rest of the pipeline.
+                    // Tạo trước khi vòng ghi chú chạy; tạo lỗi chỉ tắt channel preview (loop không emit
+                    // gì), không ảnh hưởng phần còn lại của pipeline.
+                    session.PreviewWriter = TryCreatePreviewWriter();
+                    IPixelPool pixelPool = session.PixelPool!;
+                    EventHandler<FrameArrivedEventArgs> onAnnotFrame = (_, e) =>
+                    {
+                        try
+                        {
+                            byte[] source = e.Frame.Pixels;
+                            byte[] buffer = pixelPool.Rent(source.Length);
+                            Array.Copy(source, buffer, source.Length);
+                            session.AnnotBuffer!.Push(Frame.FromBgra(
+                                e.Frame.Width, e.Frame.Height, buffer, pixelPool));
+                        }
+                        catch (Exception ex)
+                        {
+                            // Annotation is best-effort and must never break capture. Ghi chú là best-effort, không bao giờ được làm hỏng capture.
+                            _stderr.WriteLine($"warn: annotation frame copy failed: {ex.Message}");
+                        }
+                    };
+                    session.AnnotHandler = onAnnotFrame;
+                    source.FrameArrived += onAnnotFrame;
+                    CancellationToken annotToken = session.Cts.Token;
+                    session.AnnotLoop = Task.Run(() => AnnotateLoopAsync(session, annotator, annotToken));
+                }
+
+                session.Loop = Task.Run(() => RunSessionAsync(session, spec.ToOptions(), pipeline, sink));
             }
 
-            session.Loop = Task.Run(() => RunSessionAsync(session, spec.ToOptions(), pipeline, sink));
+            // Fire-and-forget warmup AFTER the loops start (and after ocr.models.set when a
+            // pair was provided): the first real frame then pays only inference time, not the
+            // one-time model load. Never blocks core.start, never crashes the process.
+            // Warmup fire-and-forget SAU khi các loop chạy (và sau ocr.models.set khi có
+            // cặp model): khung thật đầu tiên khi đó chỉ trả thởi gian suy luận, không phải
+            // lần nạp model. Không bao giờ chặn core.start, không làm crash tiến trình.
+            WarmUpSidecar(rpc);
+            return new JsonObject { ["running"] = true };
         }
-
-        // Fire-and-forget warmup AFTER the loops start (and after ocr.models.set when a
-        // pair was provided): the first real frame then pays only inference time, not the
-        // one-time model load. Never blocks core.start, never crashes the process.
-        // Warmup fire-and-forget SAU khi các loop chạy (và sau ocr.models.set khi có
-        // cặp model): khung thật đầu tiên khi đó chỉ trả thời gian suy luận, không phải
-        // lần nạp model. Không bao giờ chặn core.start, không làm crash tiến trình.
-        WarmUpSidecar(rpc);
-        return new JsonObject { ["running"] = true };
+        catch
+        {
+            if (startingSession is not null)
+            {
+                startingSession.StopRequested = true;
+                try
+                {
+                    startingSession.Cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // A loop may already have completed during rollback. Loop có thể đã kết thúc trong rollback.
+                }
+                EndSession(startingSession);
+            }
+            else if (preparedHook is not null)
+            {
+                try
+                {
+                    preparedHook.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    _stderr.WriteLine($"warn: prepared hook dispose failed: {ex.Message}");
+                }
+            }
+            throw;
+        }
     }
 
     /// <summary>
@@ -696,12 +787,14 @@ public sealed class PipelineHost : IAsyncDisposable
 
         if (p["source"] is not JsonObject source)
             throw new RpcMethodException(RpcErrorCodes.InvalidParams,
-                "missing 'source' object ({kind: \"screen\"|\"window\", ...}).");
+                "missing 'source' object ({kind: \"screen\"|\"window\"|\"hook\", ...}).");
 
         string kind = RequiredString(source, "source", "kind");
         bool useWindow;
         int monitor = 0;
         nint hwnd = 0;
+        HookTarget? hook = null;
+        Guid? hookPermit = null;
         switch (kind)
         {
             case "screen":
@@ -714,6 +807,7 @@ public sealed class PipelineHost : IAsyncDisposable
                 }
                 break;
             case "window":
+            case "hook":
                 useWindow = true;
                 string? hwndText = ReadString(source, "hwnd");
                 if (string.IsNullOrWhiteSpace(hwndText))
@@ -727,10 +821,33 @@ public sealed class PipelineHost : IAsyncDisposable
                 {
                     throw new RpcMethodException(RpcErrorCodes.InvalidParams, ex.Message);
                 }
+                if (kind == "hook")
+                {
+                    if (hwnd == 0)
+                        throw new RpcMethodException(RpcErrorCodes.InvalidParams,
+                            "'source.hwnd' must be nonzero for hook capture.");
+                    if (source["processId"] is not JsonValue processIdValue
+                        || !processIdValue.TryGetValue<int>(out int processId)
+                        || processId <= 0)
+                    {
+                        throw new RpcMethodException(RpcErrorCodes.InvalidParams,
+                            "'source.processId' must be an integer greater than zero.");
+                    }
+                    string? permitText = ReadString(source, "permit");
+                    if (string.IsNullOrWhiteSpace(permitText)
+                        || !Guid.TryParse(permitText, out Guid permit)
+                        || permit == Guid.Empty)
+                    {
+                        throw new RpcMethodException(RpcErrorCodes.InvalidParams,
+                            "'source.permit' must be a nonzero GUID string.");
+                    }
+                    hook = new HookTarget(processId, hwnd);
+                    hookPermit = permit;
+                }
                 break;
             default:
                 throw new RpcMethodException(RpcErrorCodes.InvalidParams,
-                    $"unknown 'source.kind' \"{kind}\" (expected \"screen\" or \"window\").");
+                    $"unknown 'source.kind' \"{kind}\" (expected \"screen\", \"window\" or \"hook\").");
         }
 
         if (p["translate"] is not JsonObject translate)
@@ -849,7 +966,7 @@ public sealed class PipelineHost : IAsyncDisposable
 
         return new StartSpec(useWindow, monitor, hwnd, provider, src, dst, translator, ocrFps,
             captureFps, detModel, recModel, ocrParams, mergeLines, merge, cornerTicks,
-            appearanceRequest.Appearance, appearanceRequest.WallpaperPath);
+            appearanceRequest.Appearance, appearanceRequest.WallpaperPath, hook, hookPermit);
     }
 
     /// <summary>
@@ -963,7 +1080,7 @@ public sealed class PipelineHost : IAsyncDisposable
         try
         {
             await OcrLoop.RunAsync(options, session.Source, pipeline, sink, _stderr, session.Cts.Token,
-                reason => NotifyStateOnce(session, reason));
+                reason => NotifyStateOnce(session, reason), shmName: _ocrShmName ?? OcrShm.Name);
             if (!session.StopRequested)
                 NotifyStateOnce(session, "capture-error"); // no onFatal: first call wins (a fatal reason was already sent, if any)
         }
@@ -1110,6 +1227,24 @@ public sealed class PipelineHost : IAsyncDisposable
     }
 
     /// <summary>
+    /// Publishes a terminal source failure once and cancels both session loops; disposal races are benign.
+    /// Publish lỗi terminal của source đúng một lần và hủy cả hai loop phiên; race lúc dispose không gây lỗi.
+    /// </summary>
+    private void OnCaptureFailed(Session session, CaptureFailedEventArgs e)
+    {
+        _stderr.WriteLine($"warn: capture source failed ({e.Reason}): {e.Message}");
+        if (!session.StopRequested) NotifyStateOnce(session, "capture-error:" + e.Reason);
+        try
+        {
+            session.Cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The session completed between the event and cancellation. Phiên đã kết thúc giữa event và lúc hủy.
+        }
+    }
+
+    /// <summary>
     /// Sends <c>pipeline.state {running:false, reason}</c> exactly once per session; suppressed
     /// when the session is stopping normally. Gửi <c>pipeline.state {running:false, reason}</c>
     /// đúng một lần mỗi phiên; bị chặn khi phiên đang dừng bình thường.
@@ -1175,12 +1310,26 @@ public sealed class PipelineHost : IAsyncDisposable
     }
 
     /// <summary>
-    /// Disposes the session's capture source exactly once (stop, loop end, and timeout may race).
-    /// Dispose capture source của phiên đúng một lần (stop, loop kết thúc và timeout có thể đua nhau).
+    /// Unsubscribes terminal failure and disposes the session's capture source exactly once
+    /// (stop, loop end, and timeout may race). Gỡ đăng ký lỗi terminal và dispose capture source
+    /// của phiên đúng một lần (stop, loop kết thúc và timeout có thể đua nhau).
     /// </summary>
     private void DisposeSourceOnce(Session session)
     {
         if (Interlocked.Exchange(ref session.SourceDisposed, 1) != 0) return;
+        if (session.Source is ICaptureFailureSource failureSource
+            && session.FailureHandler is { } failureHandler)
+        {
+            try
+            {
+                failureSource.Failed -= failureHandler;
+            }
+            catch (Exception ex)
+            {
+                _stderr.WriteLine($"warn: capture failure unsubscribe failed: {ex.Message}");
+            }
+            session.FailureHandler = null;
+        }
         try
         {
             session.Source.Dispose();
@@ -1267,6 +1416,8 @@ public sealed class PipelineHost : IAsyncDisposable
     /// </param>
     /// <param name="Appearance">Parsed immutable appearance metadata, or <see langword="null"/> for compatibility defaults. Metadata appearance bất biến đã parse, hoặc <see langword="null"/> cho default tương thích.</param>
     /// <param name="WallpaperPath">Read-only App session-copy input used only for pre-loop decode validation. Input session-copy read-only của App, chỉ dùng để validate decode trước loop.</param>
+    /// <param name="Hook">Authorized process/window target, or <see langword="null"/> for Screen/Window. Target process/cửa sổ được cấp phép, hoặc <see langword="null"/> cho Screen/Window.</param>
+    /// <param name="HookPermit">Single-use permit bound before OCR mutation. Permit dùng một lần được bind trước OCR mutation.</param>
     private sealed record StartSpec(
         bool UseWindow,
         int Monitor,
@@ -1284,7 +1435,9 @@ public sealed class PipelineHost : IAsyncDisposable
         MergeThresholds Merge,
         bool CornerTicks = true,
         OverlayAppearance? Appearance = null,
-        string? WallpaperPath = null)
+        string? WallpaperPath = null,
+        HookTarget? Hook = null,
+        Guid? HookPermit = null)
     {
         /// <summary>
         /// Builds the loop options; <see cref="StartSpec.CaptureFps"/> only cadences the capture
@@ -1332,6 +1485,9 @@ public sealed class PipelineHost : IAsyncDisposable
 
         /// <summary>FrameArrived handler to unsubscribe when the loop ends. Handler FrameArrived cần hủy đăng khi loop kết thúc.</summary>
         public EventHandler<FrameArrivedEventArgs>? AnnotHandler { get; set; }
+
+        /// <summary>Terminal-failure handler removed by the single source-disposal path. Handler lỗi terminal được gỡ ở đường dispose source duy nhất.</summary>
+        public EventHandler<CaptureFailedEventArgs>? FailureHandler { get; set; }
 
         public Task? Loop { get; set; }
         public volatile bool StopRequested;

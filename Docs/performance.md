@@ -1555,3 +1555,175 @@ Tất cả đều `allPassed=true`, full-alpha/style đạt và p95 dưới ngư
 - Các failed samples trước đây và failed orchestration T022 được giữ nguyên trong `.superpowers/sdd/tasks/task-22-fix-report.md`. Release offline tái vào Setup vì thiếu OCR artifacts; **không tạo `.venv` giả** để che exclusion. Native-menu/modal evidence dùng Debug runtime-smoke control với `setup=complete`, còn OBS correctness dùng Release thật.
 
 Evidence T022 nằm dưới `%LOCALAPPDATA%\Temp\opencode\retran-task22-c9cc6c8188be40b5ad49ded4475ed578\` và report tại `.superpowers/sdd/tasks/task-22-fix-report.md`. Các gate **blur 8 quiet-Sandbox/fixture** đã chấp nhận trước đây giữ nguyên phạm vi; wave này không nâng chúng thành game + streaming pass, tổng **RAM <500 MB**, real OCR sidecar pass hay GPU paint/raster end-to-end pass. Vẫn chưa có pristine Setup/UpdateModal acceptance; hai OCR skips không được tính là real-sidecar coverage.
+
+---
+
+## T029 — D3D11 hook, repository fixture 60 giây (2026-12-18)
+
+> **SUPERSEDED / REJECTED TIMING EVIDENCE:** phần gốc này chỉ còn giá trị audit lịch sử. Detour p50/p95 **0,0005 / 0,5979 ms** và readback p50/p95 **16,1004 / 18,7575 ms** từ run `063826` không còn được chấp nhận vì sampler cũ ghép duration/completion theo thứ tự poll và thiếu coherent multi-field publication. Kết quả và methodology được thay thế bằng **T029 fix round 1** ngay bên dưới; không dùng các timing cũ cho acceptance hay percentile.
+
+### Phạm vi, máy và cấu hình
+
+- Driver: `Tools/Perf/Hook/Measure-Hook.ps1 -Mode Windowed -Seconds 60`. Run lịch sử `063826` có status `MEASURED`, window **60,0243077 s**, nhưng timing đã bị supersede như cảnh báo trên. Chỉ `d3d11_fixture.exe` windowed **640×360 BGRA8**, swapchain tạo trước injection, capture **10 fps** được inject bằng hook thật; không chạy exclusive.
+- Fixture chạy bản **Release**; Core chạy bản **Debug**. SHA-256 của `retran_hook.dll` là `9AA7A7B7C61FE6C1F25F1BBE8F50B49F26061C43471BAAED852D5A3F229FA0D9`, khớp Cargo output, Core output và bản harness inject.
+- Máy: **13th Gen Intel Core i5-13400F, 16 logical processors**, RAM 68.475.105.280 B; **NVIDIA GeForce RTX 5060 Ti**, driver `32.0.16.2147`; Windows 11 Pro for Workstations. Tải nền không được cô lập hay chuẩn hoá thành quiet machine.
+- “Core” dưới đây là **process harness .NET tạm riêng** chạy thật `ReTran.Core.HookSessionManager` + `HookCaptureSource`, dispose mọi frame nhận được. Nó **không phải `ReTran.Core.exe`**, không có OCR/annotation/translation/App/WebView. Không App hoặc real OCR sidecar nào được start; vì vậy tổng CPU chỉ là **subset fixture + Core harness**, không phải tổng budget App + Core + sidecar.
+- Baseline FPS dùng một process fixture riêng, **1.200 frame không hook**, cùng kích thước; elapsed bắt đầu sau `FIXTURE_READY` và gồm report/close cuối. Đây không phải phép đo before/after đồng thời trên cùng process.
+
+### CPU, latency, drops và FPS
+
+CPU là `Process.TotalProcessorTime` delta chia window thực; cột “% 1 logical” là một logical processor, cột “% 16 logical” là chuẩn hoá toàn máy bằng cách chia 16. Controller, build, baseline và resource sampler bị loại khỏi attribution.
+
+| Process / tổng được đo | CPU-s | % 1 logical | % 16 logical |
+| --- | ---: | ---: | ---: |
+| Fixture + native detour | 8,46875 | 14,1089% | **0,881804%** |
+| Core capture harness | 1,31250 | 2,18661% | **0,136663%** |
+| **Subset fixture + Core** | 9,78125 | 16,2955% | **1,018468%** |
+| App / real sidecar | không có | không đo | **OPEN** |
+
+| Metric | Kết quả | Phương pháp / giới hạn |
+| --- | ---: | --- |
+| Detour duration p50 / p95 | **0,0005 / 0,5979 ms** | QPC 10 MHz, nearest-rank; **3.841/3.842 samples (99,973972%), 1 missed** |
+| Readback latency p50 / p95 | **16,1004 / 18,7575 ms** | **551/551 completions**, 0 missed, 0 pair error |
+| Dropped capture ticks | **0** | control delta 0 → 0 |
+| Fixture FPS baseline → hooked | **64,082434 → 64,024062** | delta **−0,091088%**; detour-call delta / 60,0243077 s cho hooked FPS |
+| Core frames nhận và dispose | **555** | 0 frame validation error; không dùng số này làm FPS chuẩn vì elapsed harness gồm start/stop |
+
+Detour duration là **wall time QPC của capture work trước original `Present`**, không phải CPU time và không gồm thời gian original `Present`. Sampler chỉ lấy duration của detour đã hoàn tất và có một `Present` start tiếp theo trong window; các eligible call bị miss được giữ trong sổ sách và coverage phải ≥99%. Readback latency đi từ submission QPC trong slot tới completion QPC sau native Map/copy/publication, nên gồm cả chờ tới lần poll `Present` tiếp theo; không phải thời gian GPU copy thuần. Percentile dùng nearest-rank trên actual control data, không suy từ model.
+
+### RAM, VRAM và mapping sizes
+
+Resource sampler ghi **28 samples** trong window; counter GPU là `\GPU Process Memory(*)\Local Usage`, `Dedicated Usage` và `Shared Usage`, cộng theo PID/LUID. Không có PID instance nghĩa là **unavailable**, không phải 0.
+
+| Process | Working set mean / max | PeakWorkingSet max | GPU local mean / max | GPU dedicated max | GPU shared max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixture | **49.622.893,7 / 49.717.248 B** (47,32 / 47,41 MiB) | 51.560.448 B (49,17 MiB) | **13.459.309,7 / 13.459.456 B** (12,84 MiB) | 13.459.456 B | 4.567.040 B |
+| Core capture harness | **40.107.008 / 42.893.312 B** (38,25 / 40,91 MiB) | 42.913.792 B (40,93 MiB) | **unavailable** — không có PID instance | unavailable | unavailable |
+
+| Mapping | Kích thước |
+| --- | ---: |
+| Control | **256 B** |
+| Frame header / mỗi slot header | **128 B / 64 B** |
+| Stride 640×360 BGRA | **2.560 B** |
+| Slot stride | **921.664 B** |
+| Frame mapping, 3 slots | **2.765.120 B** (2,64 MiB) |
+
+### Budget và mọi mục chưa đo
+
+- Gate dừng của driver dùng `% 16 logical`: Core-harness capture-path proxy **0,136663% < 2%**, subset fixture+Core **1,018468% < 8%**, nên run này không phát sinh `BREACH`. Driver sẽ trả status `BREACH` và exit 2 nếu proxy ≥2% hoặc subset ≥8%.
+- **Capture <2% vẫn OPEN**, không phải PASS: CPU native detour nằm trong fixture không thể tách khỏi renderer bằng process counter; 0,136663% chỉ là proxy toàn Core harness. Tổng **App + Core + sidecar <8% cũng OPEN** vì App và sidecar vắng mặt.
+- **Tổng RAM <500 MB: OPEN** — chỉ có hai process ở bảng, không App/real sidecar; không cộng peak rồi gọi là total RAM acceptance.
+- **Game + streaming: OPEN** — user chưa chỉ định offline game; không real game, streaming hoặc external provider. **Real sidecar: OPEN** — không start/đo. **OBS GPU raster: OPEN** — không OBS, không screenshot/raster probe.
+- **Exclusive acceptance T019/T027: OPEN** — không chạy exclusive và không suy ra kết quả từ windowed run này.
+- FPS delta −0,09% là hai process khác nhau trên máy có tải nền không kiểm soát, không phải bằng chứng “hook không ảnh hưởng FPS”. Các số trên chỉ mô tả fixture/cấu hình/window này.
+
+### Raw evidence và reproduce
+
+Thư mục run hợp lệ: `%LOCALAPPDATA%\Temp\opencode\retran-hook\perf-windowed-20261218-063826-01044189e3e246b69be0f85ae1c577b9\`.
+
+- `summary.json`: toàn bộ summary, budget/open statuses và 11 measurement assertions pass.
+- `machine.json`, `baseline.json`, `baseline-fixture-report.json`, `measured-fixture-report.json`.
+- `sampler-result.json`, `detour-timings.json`, `readback-timings.json`, `control-snapshots.json`: actual control/slot timing evidence.
+- `process-samples.json`: hai CPU boundaries phủ window; `resource-samples.json`: 28 RAM/GPU samples.
+- `harness-ready.json`, `harness-final.json`, `harness-build.log`, `harness-stdout.log`, `harness-stderr.log`: process ownership, frame counts và cleanup.
+
+```powershell
+pwsh -NoLogo -NoProfile -File "Tools/Perf/Hook/Measure-Hook.ps1" -Mode Windowed -Seconds 60
+# Deterministic checks, không injection:
+pwsh -NoLogo -NoProfile -File "Tools/Perf/Hook/Measure-Hook.ps1" -SelfTest
+```
+
+Hai driver iterations trước run hợp lệ bị loại, không dùng làm số: run `060812` có GPU sampler timeout và 46 missed detours; run `062828` có 4 missed detours và bị oracle 100% ban đầu loại. Oracle hiện tại yêu cầu coverage ≥99%, đối soát `samples + missed = eligible` và luôn công bố missed/coverage. Run chính ở trên có 1 missed được công bố và toàn bộ output/raw files đã được driver đọc lại, kiểm schema, percentile, mapping, tổng CPU và trạng thái OPEN.
+
+---
+
+## T029 fix round 1 — coherent completed-call timing (2026-12-18)
+
+> **SUPERSEDED BY FIX ROUND 2:** run `092710` trong section này không còn là accepted timing evidence. Oracle của nó vẫn chấp nhận snapshot có `Calls > Completed` hoặc `Latest > CompletedReadbacks`, nên có thể ghép timing N+1 vào completion N trong paused-writer window. Chỉ giữ section làm audit; methodology và số accepted mới nằm ở **T029 fix round 2**.
+
+### Protocol và oracle thay thế
+
+- `LastPresentCompletedSequence` ở **offset 168** là sequence của detour call đã hoàn tất. Native tăng `detour_calls` khi vào detour, nhưng chỉ store duration ở 144 trước rồi **release-store** sequence 168 sau capture. Sampler acquire-read sequence trước/sau duration, yêu cầu duration/calls/session ổn định qua hai lần đọc; thay đổi bị discard/retry và sequence gap thành `missed`.
+- `LastReadbackSequence` ở **offset 176** bằng frame sequence. Sau frame publication, native store completion QPC ở 152 → release sequence 176 → release-increment `completed_readbacks` 136. Chỉ `publish` trả sequence thật mới ghi metrics. Sampler yêu cầu `completed_readbacks == LastReadbackSequence == slot.Sequence`, timestamp/counter/sequence/session và slot sequence ổn định qua hai lần đọc. Counter/sequence/timestamp thay đổi, duplicate completion hoặc generation change không được ghép thành sample.
+- Initial timing counters cũng được acquire bằng stable readers, không còn snapshot 256-byte không đồng nhất ở boundary. Final drain chỉ chấp nhận stable counters. Không còn ngưỡng coverage 99% che drops: **detour `samples + misses + in_flight = final_call_delta`**, **readback `samples + misses = final_completion_delta`**; nearest-rank chỉ chạy trên samples đã chứng minh thuộc một completed call. Bytes **184–255** vẫn reserved-zero.
+- Deterministic regressions cover pre/during/post capture, payload/counter/sequence/timestamp/session changes, duplicate completion, sequence gaps và tail in-flight/final accounting. Rust layout và managed reattach tests xác nhận metrics extension được chấp nhận còn reserved tail nonzero bị reject.
+
+### Run lịch sử `092710` — superseded, chỉ giữ audit
+
+- Command: `pwsh -NoLogo -NoProfile -File Tools/Perf/Hook/Measure-Hook.ps1 -Mode Windowed -Seconds 60`; kết quả **`MEASURED`**, exit 0, **11/11 assertions pass**, window **60,0812172 s**.
+- Cùng máy i5-13400F 16 logical / RTX 5060 Ti như phần T029 gốc. Fixture Release windowed 640×360 BGRA8, capture 10 fps; Core harness Debug. Hook SHA-256 mới **`90758BE5D257051B5A10CEF7288D861B2A0E8680AD7726B54318ED110C33FE6F`**, khớp Cargo/staged/Core output.
+- Không game thật, exclusive, App, real OCR sidecar, external provider, OBS, streaming hoặc screenshots. Background không được quiet-window chuẩn hoá.
+
+| Process / subset | CPU-s | % 1 logical | % 16 logical |
+| --- | ---: | ---: | ---: |
+| Fixture + native detour | 9,12500 | 15,187775% | **0,949236%** |
+| Core capture harness | 1,25000 | 2,080517% | **0,130032%** |
+| **Fixture + Core subset** | 10,37500 | 17,268292% | **1,079268%** |
+
+| Metric | Kết quả accepted | Accounting / methodology |
+| --- | ---: | --- |
+| Detour p50 / p95 | **0,0005 / 0,6251 ms** | 3.705 coherent samples, nearest-rank |
+| Detour misses / in-flight / discarded reads | **16 / 0 / 0** | **3.705 + 16 + 0 = 3.721 final call delta** |
+| Readback p50 / p95 | **16,1793 / 25,1699 ms** | 551 coherent samples, nearest-rank |
+| Readback misses / protocol errors / discarded reads | **0 / 0 / 0** | **551 + 0 = 551 final completion delta** |
+| Dropped capture ticks | **0** | control delta 0 → 0 |
+| Fixture FPS baseline → hooked | **63,335920 → 61,932833** | delta **−2,215310%**, vẫn là hai process riêng, không claim zero-overhead |
+| Core frames nhận/dispose | **557** | 0 validation errors |
+
+Detour duration vẫn là QPC wall time của capture work trước original Present, không phải CPU time. Readback latency gồm submission→native Map/copy/publication completion và có thể gồm chờ tới Present poll tiếp theo. Các timing cũ `063826` và run protocol-correct nhưng initial-boundary chưa stable `091947` đều **không** được trộn hay dùng để làm trung bình với bảng này.
+
+### RAM/VRAM/mapping và OPEN gates
+
+Resource sampler có **26 samples**. Fixture WorkingSet mean/max **49.481.500,4 / 50.438.144 B**, PeakWorkingSet max **50.991.104 B**. Core harness WorkingSet mean/max **40.237.890,4 / 41.930.752 B**, peak **43.024.384 B**. Fixture GPU Local/Dedicated mean=max **13.455.360 B**, Shared max **3.649.536 B**; Core không có PID GPU instance nên VRAM **unavailable**, không phải 0.
+
+Mapping giữ nguyên: control **256 B**, frame header **128 B**, slot header **64 B**, stride **2.560 B**, slot stride **921.664 B**, frame mapping 3 slots **2.765.120 B**.
+
+- Core-harness capture proxy **0,130032% < 2%** và measured fixture+Core subset **1,079268% < 8%**, nên không có `BREACH`. **Capture <2% vẫn OPEN** vì native in-fixture CPU không tách khỏi renderer; **full App+Core+sidecar <8% và total RAM <500 MB vẫn OPEN** vì thiếu App/sidecar.
+- **Game + streaming, real sidecar, OBS GPU raster và exclusive T019/T027: OPEN.** Số này chỉ áp cho repository windowed fixture/run nêu trên.
+
+### Raw evidence và rejected audit
+
+Superseded raw directory (audit only): `%LOCALAPPDATA%\Temp\opencode\retran-hook\perf-windowed-20261218-092710-fc5f041ca6a54faf94f981c012d19f67\`.
+
+- `summary.json`, `sampler-result.json`, `detour-timings.json`, `readback-timings.json`, `control-snapshots.json` chứa coherent samples và final accounting.
+- `machine.json`, `baseline.json`, hai fixture reports, `process-samples.json`, `resource-samples.json` và harness logs giữ nguyên machine/process evidence.
+
+Các thư mục trước **chỉ là rejected audit, không phải accepted evidence**: `060812` (sampler timeout/46 misses), `062828` (4 misses/oracle cũ), `063826` (race trong timing oracle), `091947` (initial control boundary chưa dùng stable reader). Không xoá raw runs và không dùng lại timing của chúng.
+
+---
+
+## T029 fix round 2 — reject in-flight timing snapshots (2026-12-18)
+
+### Paused-writer oracle
+
+- Detour chỉ được sample khi **`DetourCalls == LastPresentCompletedSequence`**. Nếu completion N chưa được account và call N+1 đã store duration nhưng chưa release sequence, snapshot `Calls=N+1 / Completed=N / Duration=N+1` bị reject. Nó không bao giờ được gán cho N; sau release, N+1 được sample đúng một lần và N trở thành explicit miss nếu sampler đã bỏ lỡ nó.
+- Readback yêu cầu **`LatestPublishedSequence == CompletedReadbacks == LastReadbackSequence == slot.Sequence`**. Native `SharedFrameMap.publish` release Latest trước khi `complete_readback` store completion QPC; debug assertion kiểm tra precondition này. Snapshot `Latest=N+1 / Counter=Sequence=N / CompletionQPC=N+1` bị reject ngay cả khi mọi field đứng yên qua cả hai lần đọc.
+- Cả `ReadStable*` lẫn `Observe` đều có in-flight guards. Regression đúng paused-writer state không mutate field nào giữa reads, sau đó release N+1 và chứng minh sample đúng một lần. Final reconciliation giữ detour `samples + misses + in_flight = call_delta`, readback `samples + misses = completion_delta` và `samples + misses + in_flight = latest_delta`.
+- Run `092710` bị **supersede** vì oracle vẫn chấp nhận in-flight snapshots; timing `0,0005 / 0,6251 ms` và `16,1793 / 25,1699 ms` của nó không còn được dùng cho acceptance.
+
+### Accepted run — `111702`
+
+- Command: `pwsh -NoLogo -NoProfile -File Tools/Perf/Hook/Measure-Hook.ps1 -Mode Windowed -Seconds 60`; **`MEASURED`**, exit 0, **11/11 assertions**, window **60,0241398 s**.
+- Fixture/window và máy giữ nguyên các run trước. Hook SHA-256 **`977BC67A1FF2185C49E19445CE93D2957DC4C56E4F6E601DC98AD72FB272EAA1`** khớp Cargo/staged/Core output. Không game thật, exclusive, App, real sidecar, external provider, OBS, streaming hoặc screenshots.
+
+| Process / subset | CPU-s | % 1 logical | % 16 logical |
+| --- | ---: | ---: | ---: |
+| Fixture + native detour | 11,109375 | 18,508179% | **1,156761%** |
+| Core capture harness | 1,281250 | 2,134558% | **0,133410%** |
+| **Fixture + Core subset** | 12,390625 | 20,642736% | **1,290171%** |
+
+| Metric | Accepted result | Accounting |
+| --- | ---: | --- |
+| Detour p50 / p95 | **0,0004 / 0,3900 ms** | 3.828 coherent completed samples, nearest-rank |
+| Detour misses / in-flight / discarded reads | **33 / 0 / 0** | **3.828 + 33 + 0 = 3.861 call delta** |
+| Readback p50 / p95 | **15,9188 / 18,2637 ms** | 552 coherent completed samples, nearest-rank |
+| Readback misses / in-flight / protocol errors / discarded | **0 / 0 / 0 / 0** | **552 + 0 = 552 completion delta; 552 + 0 + 0 = 552 latest delta** |
+| Dropped capture ticks | **0** | control delta 0 → 0 |
+| FPS baseline → hooked | **64,244362 → 64,324120** | delta **+0,124149%**, hai process riêng; không suy ra hook tăng FPS |
+| Core frames nhận/dispose | **557** | 0 validation errors |
+
+Resource sampler có **27 samples**. Fixture WorkingSet mean/max **49.617.481,1 / 50.540.544 B**, PeakWorkingSet max **51.261.440 B**. Core WorkingSet mean/max **40.073.947,4 / 41.791.488 B**, peak **42.946.560 B**. Fixture GPU Local/Dedicated mean=max **13.455.360 B**, Shared max **3.633.152 B**; Core VRAM **unavailable** vì không có PID instance.
+
+Mapping giữ nguyên: control **256 B**, frame mapping **2.765.120 B**, slot stride **921.664 B**, stride **2.560 B**, frame header **128 B**, slot header **64 B**. Core-harness capture proxy **0,133410% < 2%** và measured subset **1,290171% < 8%** không gây `BREACH`; capture/full App+Core+sidecar/total RAM vẫn **OPEN**. Game + streaming, real sidecar, OBS GPU raster và exclusive T019/T027 vẫn **OPEN**.
+
+Accepted raw directory: `%LOCALAPPDATA%\Temp\opencode\retran-hook\perf-windowed-20261218-111702-dc59c85acb8647d3a603b98bc65ea151\`. `summary.json`, `sampler-result.json`, `detour-timings.json`, `readback-timings.json`, `control-snapshots.json`, process/resource samples và harness logs là accepted evidence duy nhất cho timing hiện tại. Mọi raw run trước, gồm `092710`, chỉ còn là rejected/superseded audit và không được trộn với bảng này.

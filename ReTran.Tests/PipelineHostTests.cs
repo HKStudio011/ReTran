@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using ReTran.Core.Capture;
+using ReTran.Core.Capture.Hook;
 using ReTran.Core.Cli;
 using ReTran.Core.Config;
 using ReTran.Core.JsonRpc;
@@ -50,9 +51,12 @@ public class PipelineHostTests
         /// </summary>
         public ConcurrentQueue<(string Method, JsonNode? Params)> Calls { get; } = new();
 
+        public Action<string>? Called { get; set; }
+
         public Task<JsonNode?> CallAsync(string method, JsonNode? @params, CancellationToken ct)
         {
             Calls.Enqueue((method, @params));
+            Called?.Invoke(method);
             if (ThrowByMethod.TryGetValue(method, out Exception? perMethod)) throw perMethod;
             if (Throw is not null) throw Throw;
             return Task.FromResult(ResultsByMethod.TryGetValue(method, out JsonNode? result) ? result : NextResult);
@@ -78,19 +82,100 @@ public class PipelineHostTests
     /// <summary>Annotator stub returning fixed JPEG bytes so tests can assert the exact payload.</summary>
     private sealed class FakeAnnotator : IFrameAnnotator
     {
+        private int _calls;
+
         public byte[] Result { get; set; } = [1, 2, 3];
 
         /// <summary>Output size the fake reports; defaults to TinyFrame's 2×2. Kích thước fake báo ra; mặc định 2×2 như TinyFrame.</summary>
         public int Width { get; set; } = 2;
         public int Height { get; set; } = 2;
 
+        public int Calls => Volatile.Read(ref _calls);
         public ConcurrentQueue<AnnotSnapshot> Snapshots { get; } = new();
 
         public AnnotatedFrame Annotate(Frame frame, AnnotSnapshot? snapshot)
         {
+            Interlocked.Increment(ref _calls);
             if (snapshot is not null) Snapshots.Enqueue(snapshot);
             return new AnnotatedFrame(Result, Width, Height);
         }
+    }
+
+    private sealed class PreparedHookSource : ICaptureSource, ICaptureFailureSource
+    {
+        private readonly Queue<Frame> _pending = new();
+        private int _disposeCount;
+
+        public PreparedHookSource(HookTarget target, bool queueFirstFrame = true)
+        {
+            Target = target;
+            if (queueFirstFrame) _pending.Enqueue(TinyFrame());
+        }
+
+        public CaptureTarget Target { get; }
+        public event EventHandler<FrameArrivedEventArgs>? FrameArrived;
+        public event EventHandler<CaptureFailedEventArgs>? Failed;
+        public Exception? StartException { get; set; }
+        public int DisposeCount => Volatile.Read(ref _disposeCount);
+        public int ReleaseCount { get; private set; }
+        public int StartCount { get; private set; }
+        public bool IsRunning { get; private set; }
+        public bool HasFrameSubscribers => FrameArrived is not null;
+        public bool HasFailureSubscribers => Failed is not null;
+
+        public void Start()
+        {
+            StartCount++;
+            if (StartException is not null) throw StartException;
+            IsRunning = true;
+            while (_pending.Count > 0)
+                FrameArrived?.Invoke(this, new FrameArrivedEventArgs(_pending.Dequeue()));
+        }
+
+        public void Stop() => IsRunning = false;
+
+        public void Dispose()
+        {
+            if (Interlocked.Increment(ref _disposeCount) != 1) return;
+            IsRunning = false;
+            ReleaseCount++;
+            while (_pending.Count > 0) _pending.Dequeue().Dispose();
+        }
+
+        public void Raise(Frame frame)
+        {
+            if (IsRunning) FrameArrived?.Invoke(this, new FrameArrivedEventArgs(frame));
+            else _pending.Enqueue(frame);
+        }
+
+        public void Fail(string reason = "device-lost", string message = "device was lost") =>
+            Failed?.Invoke(this, new CaptureFailedEventArgs(reason, message));
+    }
+
+    private sealed class NoHeartbeatHookSource : ICaptureSource, ICaptureFailureSource, ICaptureFirstFrameTimeoutSource
+    {
+        public NoHeartbeatHookSource(HookTarget target) => Target = target;
+
+        public CaptureTarget Target { get; }
+        public TimeSpan FirstFrameTimeout => TimeSpan.FromSeconds(30);
+        public event EventHandler<FrameArrivedEventArgs>? FrameArrived { add { } remove { } }
+        public event EventHandler<CaptureFailedEventArgs>? Failed;
+        public bool IsRunning { get; private set; }
+
+        public void Start()
+        {
+            IsRunning = true;
+            var timeout = new Thread(() =>
+            {
+                Thread.Sleep(5500);
+                Failed?.Invoke(this, new CaptureFailedEventArgs(
+                    "hook-timeout", "native hook did not publish a heartbeat during bootstrap."));
+            }) { IsBackground = true };
+            timeout.Start();
+        }
+
+        public void Stop() => IsRunning = false;
+        public void Dispose() => IsRunning = false;
     }
 
     /// <summary>
@@ -189,6 +274,15 @@ public class PipelineHostTests
         };
     }
 
+    private static JsonObject HookStartParams(int processId = 123, nint hwnd = 0x123, Guid? permit = null)
+    {
+        JsonObject parameters = StartParams(kind: "hook", hwnd: $"0x{hwnd:X}");
+        JsonObject source = parameters["source"]!.AsObject();
+        source["processId"] = processId;
+        source["permit"] = (permit ?? Guid.NewGuid()).ToString();
+        return parameters;
+    }
+
     private static TranslatorRegistry RegistryWith(ITranslator translator)
     {
         var registry = new TranslatorRegistry();
@@ -265,7 +359,9 @@ public class PipelineHostTests
         Func<OcrLoopOptions, ICaptureSource>? sourceFactory = null,
         IFrameAnnotator? annotator = null,
         string? previewMapName = null,
-        Func<ReTran.Core.Llm.LlmSettings, ITranslator>? llmFactory = null)
+        Func<ReTran.Core.Llm.LlmSettings, ITranslator>? llmFactory = null,
+        Func<HookTarget, Guid, int, CancellationToken, Task<ICaptureSource>>? preparedHookFactory = null,
+        string? ocrShmName = null)
     {
         Func<OcrLoopOptions, ICaptureSource>? factory = sourceFactory;
         if (factory is null && sources is not null)
@@ -279,7 +375,8 @@ public class PipelineHostTests
             };
         }
         return new PipelineHost(rpc, registry, server, stderr ?? new StringWriter(), factory, annotator,
-            previewMapName: previewMapName, llmFactory: llmFactory);
+            previewMapName: previewMapName, llmFactory: llmFactory, preparedHookFactory: preparedHookFactory,
+            ocrShmName: ocrShmName ?? $@"Local\ReTran.Ocr.Test.{Guid.NewGuid():N}");
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition, string what, int timeoutMs = 10_000)
@@ -1650,5 +1747,379 @@ public class PipelineHostTests
             () => host.SidecarDeviceAsync(null, CancellationToken.None));
         Assert.Equal(RpcErrorCodes.InternalError, device.Code);
         Assert.Equal("sidecar not available (python/venv missing or spawn failed).", device.Message);
+    }
+
+    [Fact]
+    public async Task HookStart_BindsPermitBeforeOcrMutationWithoutNestedRpc()
+    {
+        await using var peer = new Peer();
+        var steps = new ConcurrentQueue<string>();
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult() };
+        rpc.Called = method => steps.Enqueue("rpc:" + method);
+        rpc.ResultsByMethod["ocr.config.schema"] = new JsonObject { ["params"] = new JsonArray() };
+        rpc.ResultsByMethod["ocr.models.list"] = CatalogResult(("detA", true), ("recA", true));
+        Guid permit = Guid.NewGuid();
+        var target = new HookTarget(123, 0x123);
+        var prepared = new PreparedHookSource(target);
+        HookTarget? boundTarget = null;
+        Guid boundPermit = Guid.Empty;
+        await using var host = CreateHost(
+            rpc, RegistryWith(new CountingTranslator()), peer.Server,
+            preparedHookFactory: (actualTarget, actualPermit, _, _) =>
+            {
+                steps.Enqueue("bind");
+                boundTarget = actualTarget;
+                boundPermit = actualPermit;
+                return Task.FromResult<ICaptureSource>(prepared);
+            });
+        JsonObject parameters = HookStartParams(target.ProcessId, target.Hwnd, permit);
+        parameters["ocr"] = new JsonObject
+        {
+            ["det"] = "detA", ["rec"] = "recA", ["params"] = new JsonObject(),
+        };
+
+        JsonNode? started = await host.StartAsync(parameters, CancellationToken.None);
+
+        Assert.True(started!["running"]!.GetValue<bool>());
+        Assert.Equal(target, boundTarget);
+        Assert.Equal(permit, boundPermit);
+        Assert.Equal(
+            ["bind", "rpc:ocr.config.schema", "rpc:ocr.config.set", "rpc:ocr.models.list", "rpc:ocr.models.set"],
+            steps.Take(5).ToArray());
+        Assert.DoesNotContain(peer.Transport.OutSnapshot(), line =>
+            JsonRpc.ParseLine(line)?["method"]?.GetValue<string>().StartsWith("hook.", StringComparison.Ordinal) == true);
+        await host.StopAsync(null, CancellationToken.None);
+        Assert.Equal(1, prepared.DisposeCount);
+        Assert.Equal(1, prepared.ReleaseCount);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("expired")]
+    [InlineData("used")]
+    [InlineData("revoked")]
+    public async Task HookStart_PermitDenied_DoesNotMutateOcrOrUseWindowFallback(string denial)
+    {
+        int fallbackCalls = 0;
+        var rpc = new FakeSidecarRpc();
+        await using var host = CreateHost(
+            rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: _ => { fallbackCalls++; return new FakeCaptureSource(); },
+            preparedHookFactory: (_, _, _, _) => throw new HookCaptureException(
+                "consent-denied", $"permit is {denial}."));
+        JsonObject parameters = HookStartParams();
+        parameters["ocr"] = new JsonObject { ["det"] = "detA", ["rec"] = "recA" };
+
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.StartAsync(parameters, CancellationToken.None));
+
+        Assert.Equal(RpcErrorCodes.InternalError, ex.Code);
+        Assert.Contains("capture-error:consent-denied", ex.Message, StringComparison.Ordinal);
+        Assert.Empty(rpc.Calls);
+        Assert.Equal(0, fallbackCalls);
+    }
+
+    [Fact]
+    public async Task HookStart_WithoutPreparedFactory_FailsClosed()
+    {
+        int fallbackCalls = 0;
+        var rpc = new FakeSidecarRpc();
+        await using var host = CreateHost(
+            rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: _ => { fallbackCalls++; return new FakeCaptureSource(); });
+        JsonObject parameters = HookStartParams();
+        parameters["ocr"] = new JsonObject { ["det"] = "detA", ["rec"] = "recA" };
+
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.StartAsync(parameters, CancellationToken.None));
+
+        Assert.Equal(RpcErrorCodes.InternalError, ex.Code);
+        Assert.Contains("capture-error:consent-denied", ex.Message, StringComparison.Ordinal);
+        Assert.Empty(rpc.Calls);
+        Assert.Equal(0, fallbackCalls);
+    }
+
+    [Fact]
+    public async Task HookStart_ValidPermit_HandsOffPreparedSourceWithoutWindowFallback()
+    {
+        int fallbackCalls = 0;
+        Guid permit = Guid.NewGuid();
+        var target = new HookTarget(123, 0x123);
+        var prepared = new PreparedHookSource(target);
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: _ => { fallbackCalls++; return new FakeCaptureSource(); },
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
+
+        JsonNode? started = await host.StartAsync(HookStartParams(target.ProcessId, target.Hwnd, permit), CancellationToken.None);
+
+        Assert.True(started!["running"]!.GetValue<bool>());
+        await WaitUntilAsync(() => prepared.StartCount == 1, "prepared hook source start");
+        Assert.Equal(0, fallbackCalls);
+        await host.StopAsync(null, CancellationToken.None);
+        Assert.Equal(1, prepared.DisposeCount);
+        Assert.Equal(1, prepared.ReleaseCount);
+    }
+
+    [Fact]
+    public async Task HookStart_NonDefaultCaptureFps_ReachesPreparedFactory()
+    {
+        int captureFps = 0;
+        var target = new HookTarget(123, 0x123);
+        var prepared = new PreparedHookSource(target);
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            preparedHookFactory: (_, _, fps, _) =>
+            {
+                captureFps = fps;
+                return Task.FromResult<ICaptureSource>(prepared);
+            });
+        JsonObject parameters = HookStartParams();
+        parameters["captureFps"] = 23;
+
+        await host.StartAsync(parameters, CancellationToken.None);
+
+        Assert.Equal(23, captureFps);
+        await host.StopAsync(null, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task HookStart_LaterOcrFailure_DisposesPreparedSourceAndReleasesPermit()
+    {
+        var rpc = new FakeSidecarRpc();
+        rpc.ResultsByMethod["ocr.models.list"] = CatalogResult(("detA", true), ("recA", false));
+        var target = new HookTarget(123, 0x123);
+        var prepared = new PreparedHookSource(target);
+        await using var host = CreateHost(
+            rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
+        JsonObject parameters = HookStartParams();
+        parameters["ocr"] = new JsonObject { ["det"] = "detA", ["rec"] = "recA" };
+
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.StartAsync(parameters, CancellationToken.None));
+
+        Assert.Contains("ocr-model-missing", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(1, prepared.DisposeCount);
+        Assert.Equal(1, prepared.ReleaseCount);
+        Assert.Equal(0, prepared.StartCount);
+    }
+
+    [Fact]
+    public async Task HookStart_SecondSessionSlotRace_DisposesPreparedSourceAndReleasesPermit()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var target = new HookTarget(123, 0x123);
+        var prepared = new PreparedHookSource(target);
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: _ =>
+            {
+                var source = new FakeCaptureSource();
+                source.Raise(TinyFrame());
+                return source;
+            },
+            preparedHookFactory: async (_, _, _, _) =>
+            {
+                entered.SetResult();
+                await release.Task;
+                return prepared;
+            });
+
+        Task<JsonNode?> hookStart = host.StartAsync(HookStartParams(), CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        JsonNode? screenStart = await host.StartAsync(StartParams(), CancellationToken.None);
+        Assert.True(screenStart!["running"]!.GetValue<bool>());
+        release.SetResult();
+
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(() => hookStart);
+        Assert.Equal(RpcErrorCodes.InvalidRequest, ex.Code);
+        Assert.Equal(1, prepared.DisposeCount);
+        Assert.Equal(1, prepared.ReleaseCount);
+        Assert.Equal(0, prepared.StartCount);
+        await host.StopAsync(null, CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-1")]
+    [InlineData("1.5")]
+    [InlineData("abc")]
+    public async Task HookStart_InvalidProcessId_InvalidParams(string processId)
+    {
+        JsonObject parameters = HookStartParams();
+        parameters["source"]!["processId"] = int.TryParse(processId, out int parsed)
+            ? JsonValue.Create(parsed)
+            : JsonValue.Create(processId);
+        await AssertHookStartInvalidAsync(parameters, "processId");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("0x0")]
+    [InlineData("not-a-hwnd")]
+    public async Task HookStart_InvalidHwnd_InvalidParams(string? hwnd)
+    {
+        JsonObject parameters = HookStartParams();
+        parameters["source"]!["hwnd"] = hwnd;
+        await AssertHookStartInvalidAsync(parameters, "hwnd");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("00000000-0000-0000-0000-000000000000")]
+    [InlineData("not-a-guid")]
+    public async Task HookStart_InvalidPermit_InvalidParams(string? permit)
+    {
+        JsonObject parameters = HookStartParams();
+        parameters["source"]!["permit"] = permit;
+        await AssertHookStartInvalidAsync(parameters, "permit");
+    }
+
+    [Fact]
+    public async Task HookStart_UsesProcessNameTranslationContext()
+    {
+        await using var peer = new Peer();
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        string expected = (process.ProcessName + ".exe").ToLowerInvariant();
+        var target = new HookTarget(process.Id, 1);
+        var prepared = new PreparedHookSource(target);
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult("HELLO") }, RegistryWith(new CountingTranslator()), peer.Server,
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
+
+        await host.StartAsync(HookStartParams(process.Id, 1), CancellationToken.None);
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        prepared.Raise(TinyFrame());
+        JsonNode? cacheParams = null;
+        await WaitUntilAsync(() =>
+        {
+            foreach (string line in peer.Transport.OutSnapshot())
+            {
+                JsonNode? node = JsonRpc.ParseLine(line);
+                if (node?["method"]?.GetValue<string>() == "translate.request_cache")
+                {
+                    cacheParams = node["params"];
+                    return true;
+                }
+            }
+            return false;
+        }, "hook translation cache context");
+
+        Assert.Equal(expected, cacheParams!["context"]!.GetValue<string>());
+        await host.StopAsync(null, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task HookStart_NoHeartbeatAfterFiveSeconds_PublishesTypedTimeout()
+    {
+        await using var peer = new Peer();
+        var target = new HookTarget(123, 0x123);
+        var prepared = new NoHeartbeatHookSource(target);
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), peer.Server,
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
+
+        await host.StartAsync(HookStartParams(), CancellationToken.None);
+        JsonNode? state = await WaitForNotificationAsync(peer, "pipeline.state");
+
+        Assert.Equal("capture-error:hook-timeout", state!["reason"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task HookStart_EarlyCaptureFailure_PublishesTypedReason()
+    {
+        await using var peer = new Peer();
+        var target = new HookTarget(123, 0x123);
+        var prepared = new PreparedHookSource(target)
+        {
+            StartException = new HookCaptureException("injection-failed", "injection fixture failed"),
+        };
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), peer.Server,
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
+
+        await host.StartAsync(HookStartParams(), CancellationToken.None);
+        JsonNode? state = await WaitForNotificationAsync(peer, "pipeline.state");
+
+        Assert.Equal("capture-error:injection-failed", state!["reason"]!.GetValue<string>());
+        await WaitUntilAsync(() => prepared.DisposeCount == 1, "early-failure source disposal");
+    }
+
+    [Fact]
+    public async Task LateHookFailure_PublishesTypedReasonAndCancelsLoops()
+    {
+        await using var peer = new Peer();
+        var stderr = new StringWriter();
+        var annotator = new FakeAnnotator();
+        var target = new HookTarget(123, 0x123);
+        var prepared = new PreparedHookSource(target);
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), peer.Server,
+            stderr: stderr, annotator: annotator, previewMapName: UniquePreviewMapName("late-hook"),
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
+        await host.StartAsync(HookStartParams(), CancellationToken.None);
+        await WaitUntilAsync(() => annotator.Calls > 0, "annotation loop active");
+
+        prepared.Fail();
+        prepared.Fail();
+        JsonNode? state = await WaitForNotificationAsync(peer, "pipeline.state");
+
+        Assert.Equal("capture-error:device-lost", state!["reason"]!.GetValue<string>());
+        Assert.Contains("device was lost", stderr.ToString(), StringComparison.Ordinal);
+        await WaitUntilAsync(
+            () => prepared.DisposeCount == 1 && !prepared.HasFrameSubscribers && !prepared.HasFailureSubscribers,
+            "both loops stopped and capture events unsubscribed");
+        await host.StopAsync(null, CancellationToken.None);
+        await Task.Delay(250, TestContext.Current.CancellationToken);
+        Assert.Single(NotificationsOf(peer, "pipeline.state"));
+        Assert.Equal(1, prepared.DisposeCount);
+        Assert.Equal(1, prepared.ReleaseCount);
+    }
+
+    [Fact]
+    public async Task LateHookFailure_AfterStop_DoesNotPublish()
+    {
+        await using var peer = new Peer();
+        var target = new HookTarget(123, 0x123);
+        var prepared = new PreparedHookSource(target);
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()), peer.Server,
+            preparedHookFactory: (_, _, _, _) => Task.FromResult<ICaptureSource>(prepared));
+        await host.StartAsync(HookStartParams(), CancellationToken.None);
+        await host.StopAsync(null, CancellationToken.None);
+
+        prepared.Fail();
+        await Task.Delay(250, TestContext.Current.CancellationToken);
+
+        Assert.Empty(NotificationsOf(peer, "pipeline.state"));
+        Assert.False(prepared.HasFailureSubscribers);
+    }
+
+    private static async Task AssertHookStartInvalidAsync(JsonObject parameters, string expectedField)
+    {
+        int preparedCalls = 0;
+        int fallbackCalls = 0;
+        var rpc = new FakeSidecarRpc();
+        await using var host = CreateHost(
+            rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: _ => { fallbackCalls++; return new FakeCaptureSource(); },
+            preparedHookFactory: (_, _, _, _) =>
+            {
+                preparedCalls++;
+                return Task.FromResult<ICaptureSource>(new PreparedHookSource(new HookTarget(1, 1)));
+            });
+
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.StartAsync(parameters, CancellationToken.None));
+
+        Assert.Equal(RpcErrorCodes.InvalidParams, ex.Code);
+        Assert.Contains(expectedField, ex.Message, StringComparison.Ordinal);
+        Assert.Equal(0, preparedCalls);
+        Assert.Equal(0, fallbackCalls);
+        Assert.Empty(rpc.Calls);
     }
 }

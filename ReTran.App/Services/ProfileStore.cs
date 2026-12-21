@@ -19,6 +19,7 @@ public sealed class ProfileStore(RetranDbContext db) : IProfileStore
     public const int FormatVersion = 1;
 
     private readonly RetranDbContext _db = db ?? throw new ArgumentNullException(nameof(db));
+    private readonly SemaphoreSlim _gate = db.OperationGate;
 
     /// <summary>
     /// Lists every cache context with its entry count, ordered by context name.
@@ -28,13 +29,21 @@ public sealed class ProfileStore(RetranDbContext db) : IProfileStore
     /// <returns>The contexts in ordinal order. Các ngữ cảnh theo thứ tự ordinal.</returns>
     public async Task<IReadOnlyList<ProfileContextInfo>> GetContextsAsync(CancellationToken ct)
     {
-        var rows = await _db.Translations
-            .AsNoTracking()
-            .GroupBy(e => e.Context)
-            .Select(g => new { Context = g.Key, Count = g.Count() })
-            .OrderBy(x => x.Context)
-            .ToListAsync(ct);
-        return rows.Select(x => new ProfileContextInfo(x.Context, x.Count)).ToList();
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var rows = await _db.Translations
+                .AsNoTracking()
+                .GroupBy(e => e.Context)
+                .Select(g => new { Context = g.Key, Count = g.Count() })
+                .OrderBy(x => x.Context)
+                .ToListAsync(ct);
+            return rows.Select(x => new ProfileContextInfo(x.Context, x.Count)).ToList();
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
@@ -50,22 +59,30 @@ public sealed class ProfileStore(RetranDbContext db) : IProfileStore
     public async Task<IReadOnlyList<ProfileEntryInfo>> GetEntriesAsync(
         string context, string? search, int limit, CancellationToken ct)
     {
-        IQueryable<TranslationEntry> query = _db.Translations
-            .AsNoTracking()
-            .Where(e => e.Context == context);
-        if (!string.IsNullOrEmpty(search))
+        await _gate.WaitAsync(ct);
+        try
         {
-            query = query.Where(e => e.Text.Contains(search) || e.Translated.Contains(search));
-        }
+            IQueryable<TranslationEntry> query = _db.Translations
+                .AsNoTracking()
+                .Where(e => e.Context == context);
+            if (!string.IsNullOrEmpty(search))
+            {
+                query = query.Where(e => e.Text.Contains(search) || e.Translated.Contains(search));
+            }
 
-        List<TranslationEntry> rows = await query
-            .OrderByDescending(e => e.CreatedAtUtc)
-            .ThenBy(e => e.Id)
-            .Take(Math.Max(1, limit))
-            .ToListAsync(ct);
-        return rows
-            .Select(e => new ProfileEntryInfo(e.Context, e.Text, e.Src, e.Dst, e.Translated, e.CreatedAtUtc))
-            .ToList();
+            List<TranslationEntry> rows = await query
+                .OrderByDescending(e => e.CreatedAtUtc)
+                .ThenBy(e => e.Id)
+                .Take(Math.Max(1, limit))
+                .ToListAsync(ct);
+            return rows
+                .Select(e => new ProfileEntryInfo(e.Context, e.Text, e.Src, e.Dst, e.Translated, e.CreatedAtUtc))
+                .ToList();
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
@@ -81,12 +98,20 @@ public sealed class ProfileStore(RetranDbContext db) : IProfileStore
     public async Task<bool> UpdateEntryAsync(
         string context, string text, string src, string dst, string translated, CancellationToken ct)
     {
-        TranslationEntry? row = await FindAsync(context, text, src, dst, ct);
-        if (row is null) return false;
-        row.Translated = translated;
-        await _db.SaveChangesAsync(ct);
-        _db.ChangeTracker.Clear();
-        return true;
+        await _gate.WaitAsync(ct);
+        try
+        {
+            TranslationEntry? row = await FindAsync(context, text, src, dst, ct);
+            if (row is null) return false;
+            row.Translated = translated;
+            await _db.SaveChangesAsync(ct);
+            _db.ChangeTracker.Clear();
+            return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
@@ -101,12 +126,20 @@ public sealed class ProfileStore(RetranDbContext db) : IProfileStore
     public async Task<bool> DeleteEntryAsync(
         string context, string text, string src, string dst, CancellationToken ct)
     {
-        TranslationEntry? row = await FindAsync(context, text, src, dst, ct);
-        if (row is null) return false;
-        _db.Translations.Remove(row);
-        await _db.SaveChangesAsync(ct);
-        _db.ChangeTracker.Clear();
-        return true;
+        await _gate.WaitAsync(ct);
+        try
+        {
+            TranslationEntry? row = await FindAsync(context, text, src, dst, ct);
+            if (row is null) return false;
+            _db.Translations.Remove(row);
+            await _db.SaveChangesAsync(ct);
+            _db.ChangeTracker.Clear();
+            return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
@@ -117,10 +150,18 @@ public sealed class ProfileStore(RetranDbContext db) : IProfileStore
     /// <returns>The number of deleted rows. Số dòng đã xoá.</returns>
     public async Task<int> DeleteContextAsync(string context, CancellationToken ct)
     {
-        _db.ChangeTracker.Clear();
-        return await _db.Translations
-            .Where(e => e.Context == context)
-            .ExecuteDeleteAsync(ct);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            _db.ChangeTracker.Clear();
+            return await _db.Translations
+                .Where(e => e.Context == context)
+                .ExecuteDeleteAsync(ct);
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
@@ -133,30 +174,38 @@ public sealed class ProfileStore(RetranDbContext db) : IProfileStore
     /// <param name="ct">Token used to cancel the export. Token dùng để hủy xuất.</param>
     public async Task ExportAsync(Stream output, string? context, CancellationToken ct)
     {
-        using var writer = new Utf8JsonWriter(output);
-        writer.WriteStartObject();
-        writer.WriteNumber("version", FormatVersion);
-        writer.WriteString("exportedAtUtc", DateTime.UtcNow.ToString("O"));
-        writer.WriteStartArray("entries");
-
-        IQueryable<TranslationEntry> query = _db.Translations.AsNoTracking();
-        if (context is not null) query = query.Where(e => e.Context == context);
-        await foreach (TranslationEntry e in query
-            .OrderBy(e => e.Context).ThenBy(e => e.Text)
-            .AsAsyncEnumerable().WithCancellation(ct))
+        await _gate.WaitAsync(ct);
+        try
         {
+            using var writer = new Utf8JsonWriter(output);
             writer.WriteStartObject();
-            writer.WriteString("context", e.Context);
-            writer.WriteString("src", e.Src);
-            writer.WriteString("dst", e.Dst);
-            writer.WriteString("text", e.Text);
-            writer.WriteString("translated", e.Translated);
-            writer.WriteEndObject();
-        }
+            writer.WriteNumber("version", FormatVersion);
+            writer.WriteString("exportedAtUtc", DateTime.UtcNow.ToString("O"));
+            writer.WriteStartArray("entries");
 
-        writer.WriteEndArray();
-        writer.WriteEndObject();
-        await writer.FlushAsync(ct);
+            IQueryable<TranslationEntry> query = _db.Translations.AsNoTracking();
+            if (context is not null) query = query.Where(e => e.Context == context);
+            await foreach (TranslationEntry e in query
+                .OrderBy(e => e.Context).ThenBy(e => e.Text)
+                .AsAsyncEnumerable().WithCancellation(ct))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("context", e.Context);
+                writer.WriteString("src", e.Src);
+                writer.WriteString("dst", e.Dst);
+                writer.WriteString("text", e.Text);
+                writer.WriteString("translated", e.Translated);
+                writer.WriteEndObject();
+            }
+
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+            await writer.FlushAsync(ct);
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
@@ -219,36 +268,44 @@ public sealed class ProfileStore(RetranDbContext db) : IProfileStore
                 }
             }
 
-            int added = 0, updated = 0;
-            await using Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction tx =
-                await _db.Database.BeginTransactionAsync(ct);
-            foreach (var entry in ordered)
+            await _gate.WaitAsync(ct);
+            try
             {
-                TranslationEntry? row = await FindAsync(entry.Context, entry.Text, entry.Src, entry.Dst, ct);
-                if (row is null)
+                int added = 0, updated = 0;
+                await using Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction tx =
+                    await _db.Database.BeginTransactionAsync(ct);
+                foreach (var entry in ordered)
                 {
-                    _db.Translations.Add(new TranslationEntry
+                    TranslationEntry? row = await FindAsync(entry.Context, entry.Text, entry.Src, entry.Dst, ct);
+                    if (row is null)
                     {
-                        Context = entry.Context,
-                        Text = entry.Text,
-                        Src = entry.Src,
-                        Dst = entry.Dst,
-                        Translated = entry.Translated,
-                        CreatedAtUtc = DateTime.UtcNow,
-                    });
-                    added++;
+                        _db.Translations.Add(new TranslationEntry
+                        {
+                            Context = entry.Context,
+                            Text = entry.Text,
+                            Src = entry.Src,
+                            Dst = entry.Dst,
+                            Translated = entry.Translated,
+                            CreatedAtUtc = DateTime.UtcNow,
+                        });
+                        added++;
+                    }
+                    else
+                    {
+                        row.Translated = entry.Translated;
+                        updated++;
+                    }
                 }
-                else
-                {
-                    row.Translated = entry.Translated;
-                    updated++;
-                }
-            }
 
-            await _db.SaveChangesAsync(ct);
-            await tx.CommitAsync(ct);
-            _db.ChangeTracker.Clear();
-            return new ProfileImportResult(added, updated, skipped);
+                await _db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
+                _db.ChangeTracker.Clear();
+                return new ProfileImportResult(added, updated, skipped);
+            }
+            finally
+            {
+                _gate.Release();
+            }
         }
     }
 

@@ -380,3 +380,7 @@ ReTran.OCR/models/
 
 # Generated perf-probe run outputs (keep only deliberate evidence in Tools/Perf/data/)
 Tools/Perf/probe_*.csv
+
+# Rust hook build outputs
+ReTran.OCR/hook/target/
+ReTran.Core/native/retran_hook.dll

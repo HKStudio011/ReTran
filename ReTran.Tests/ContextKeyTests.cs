@@ -20,4 +20,16 @@ public class ContextKeyTests
     }
 
     [Fact] public void FromHwnd_Zero_ReturnsUnknown() => Assert.Equal("unknown", ContextKey.FromHwnd(0));
+
+    [Fact]
+    public void FromProcess_CurrentProcess_ReturnsLowercaseProcessName()
+    {
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        string expected = (process.ProcessName + ".exe").ToLowerInvariant();
+
+        Assert.Equal(expected, ContextKey.FromProcess(process.Id));
+    }
+
+    [Fact]
+    public void FromProcess_InvalidId_ReturnsUnknown() => Assert.Equal("unknown", ContextKey.FromProcess(-1));
 }

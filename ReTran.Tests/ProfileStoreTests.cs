@@ -1,5 +1,7 @@
+using System.Data.Common;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using ReTran_App.Data;
 using ReTran_App.Services;
 using Xunit;
@@ -226,6 +228,36 @@ public class ProfileStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ProfileAllowlistAndCacheOperations_ShareTheDbContextGate()
+    {
+        var blocker = new BlockingCommandInterceptor();
+        string path = Path.Combine(Path.GetTempPath(), $"retran-profiles-{Guid.NewGuid():N}.db");
+        _tempFiles.Add(path);
+        var options = new DbContextOptionsBuilder<RetranDbContext>()
+            .UseSqlite($"Data Source={path};Pooling=False")
+            .AddInterceptors(blocker)
+            .Options;
+        await using var db = new RetranDbContext(options);
+        await db.Database.MigrateAsync();
+        var store = new ProfileStore(db);
+        var allowlist = new HookAllowlist(db);
+        var cache = new TranslationCache(db);
+        blocker.IsEnabled = true;
+
+        Task<IReadOnlyList<ProfileContextInfo>> read = store.GetContextsAsync(CancellationToken.None);
+        await blocker.FirstCommand.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Task grant = allowlist.GrantAsync(Path.Combine(Path.GetTempPath(), "Game.exe"),
+            new string('a', 64), "Game", CancellationToken.None);
+        Task<CacheLookupResult> lookup = cache.LookupAsync(
+            "game.exe", "en", "vi", new[] { "Play" }, CancellationToken.None);
+        blocker.Release();
+
+        await Task.WhenAll(read, grant, lookup);
+        Assert.True(await allowlist.IsAllowedAsync(Path.Combine(Path.GetTempPath(), "Game.exe"),
+            new string('a', 64), CancellationToken.None));
+    }
+
+    [Fact]
     public async Task UiContract_CompleteWorkflow_UsesPortableDtos()
     {
         DbContextOptions<RetranDbContext> options = NewOptions();
@@ -286,5 +318,30 @@ public class ProfileStoreTests : IDisposable
 
             Assert.Equal(3, (await store.GetEntriesAsync("x.exe", null, 10, CancellationToken.None)).Count);
         }
+    }
+
+    private sealed class BlockingCommandInterceptor : DbCommandInterceptor
+    {
+        private int _armed = 1;
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool IsEnabled { get; set; }
+        public TaskCompletionSource FirstCommand { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (IsEnabled && Interlocked.Exchange(ref _armed, 0) == 1)
+            {
+                FirstCommand.TrySetResult();
+                await _release.Task.WaitAsync(cancellationToken);
+            }
+            return result;
+        }
+
+        public void Release() => _release.TrySetResult();
     }
 }

@@ -4,6 +4,7 @@ using System.Runtime.ExceptionServices;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.RenderTree;
+using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ReTran_App;
@@ -20,6 +21,10 @@ using OcrModelInfo = ReTran_App.Core.OcrModelInfo;
 #pragma warning disable BL0006 // Test-only renderer lifecycle and display batch handling.
 public class UiHomeContractTests
 {
+    private const string HookDialogName = "ReTran_App.Components.Shared.HookConsentDialog";
+    private static readonly HookIdentityInfo OriginalIdentity = new(
+        42, "0x10", @"C:\Games\ReTran Fixture\game.exe", new string('a', 64), "game.exe");
+
     [Fact]
     public void HomeSlice_IsOwnedByUiWithPortableContractsAndAppImplementations()
     {
@@ -125,6 +130,7 @@ public class UiHomeContractTests
                 typeof(I18nService).FullName, typeof(IAppSettingsStore).FullName,
                 typeof(IFloatingMenuControl).FullName, typeof(IOverlayFeed).FullName,
                 typeof(IOverlayToggle).FullName, typeof(IPipelineUi).FullName,
+                typeof(IHookConsentService).FullName,
                 typeof(IPreviewState).FullName, typeof(IRunStats).FullName,
                 typeof(ISetupUi).FullName, typeof(JsInteropService).FullName, typeof(ToastService).FullName,
             }.Order().ToArray(),
@@ -166,6 +172,212 @@ public class UiHomeContractTests
             ServiceDescriptor descriptor = Assert.Single(services, item => item.ServiceType == contract);
             Assert.Equal(ServiceLifetime.Singleton, descriptor.Lifetime);
             Assert.NotNull(descriptor.ImplementationFactory);
+        }
+    }
+
+    [Fact]
+    public void SourceSelection_HookKeepsWindowAnchorAndThreeArgumentDefaults()
+    {
+        var legacy = new SourceSelection(true, 0, "0x42");
+        Assert.False(legacy.UseHook);
+        Assert.Equal(0, legacy.ProcessId);
+
+        var game = new SourceSelection(true, 0, "0x42", UseHook: true, ProcessId: 99);
+        Assert.True(game.UseWindow);
+        Assert.Equal("0x42", game.HwndHex);
+        Assert.True(game.UseHook);
+        Assert.Equal(99, game.ProcessId);
+
+        ParameterInfo[] parameters = typeof(SourceSelection).GetConstructors().Single().GetParameters();
+        Assert.Equal(
+            new[] { "UseWindow", "Monitor", "HwndHex", "UseHook", "ProcessId" },
+            parameters.Select(parameter => parameter.Name));
+        Assert.True(parameters[3].HasDefaultValue);
+        Assert.Equal(false, parameters[3].DefaultValue);
+        Assert.True(parameters[4].HasDefaultValue);
+        Assert.Equal(0, parameters[4].DefaultValue);
+    }
+
+    [Fact]
+    public async Task Home_GameOption_UsesExistingWindowListAndRequiresWindow()
+    {
+        await using var fx = new HomeTestHarness();
+        Home home = await fx.RenderHomeAsync();
+        await SelectGameAsync(fx, home);
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(home);
+        SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-source-kind"), "game"));
+        Assert.NotEmpty(SettingsModalContract.FindElements(frames,
+            attributes => Equals(attributes.GetValueOrDefault("value"), "0x10")));
+
+        await fx.SetFieldAsync(home, "_windowHwnd", string.Empty);
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+
+        Assert.Equal(fx.Localization["deck.error.pickWindow"],
+            SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError"));
+        Assert.Equal(0, fx.HookConsent.InspectCalls);
+        Assert.Equal(0, fx.Pipeline.StartCalls);
+    }
+
+    [Fact]
+    public async Task Home_GameAlreadyAllowed_InspectsThenStartsWithoutGrantingAgain()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.HookConsent.NextConsent = new HookConsentInfo(OriginalIdentity, IsAllowed: true);
+        Home home = await fx.RenderHomeAsync();
+        await SelectGameAsync(fx, home);
+
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+
+        Assert.Equal(1, fx.HookConsent.InspectCalls);
+        Assert.Empty(fx.HookConsent.Granted);
+        SourceSelection source = Assert.IsType<SourceSelection>(fx.Pipeline.LastSource);
+        Assert.True(source.UseWindow);
+        Assert.True(source.UseHook);
+        Assert.Equal("0x10", source.HwndHex);
+        Assert.Equal(42, source.ProcessId);
+        Assert.Equal(1, fx.Pipeline.StartCalls);
+    }
+
+    [Fact]
+    public async Task Home_GameConsentCancel_ClearsPendingWithoutGrantOrStart()
+    {
+        await using var fx = new HomeTestHarness();
+        Home home = await fx.RenderHomeAsync();
+        await SelectGameAsync(fx, home);
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+
+        HookConsentInfo? pending = SettingsModalContract.GetPrivateField<HookConsentInfo?>(
+            home, "_pendingHookConsent");
+        Assert.NotNull(pending);
+        Assert.Equal(OriginalIdentity.ExecutablePath, pending.Identity.ExecutablePath);
+        SettingsComponentFrame dialog = SettingsModalContract.FindComponent(
+            SettingsModalContract.RenderFrames(home), HookDialogName);
+        await fx.Renderer.Dispatcher.InvokeAsync(() => SettingsModalContract.InvokeHandlerAsync(
+            dialog.Attributes["Cancelled"], new MouseEventArgs()));
+
+        Assert.Null(SettingsModalContract.GetPrivateField<HookConsentInfo?>(home, "_pendingHookConsent"));
+        Assert.Empty(fx.HookConsent.Granted);
+        Assert.Equal(0, fx.Pipeline.StartCalls);
+    }
+
+    [Fact]
+    public async Task Home_GameConsentAllow_GrantsBeforeStartingInspectedIdentity()
+    {
+        await using var fx = new HomeTestHarness();
+        Home home = await fx.RenderHomeAsync();
+        await SelectGameAsync(fx, home);
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+        SettingsComponentFrame dialog = SettingsModalContract.FindComponent(
+            SettingsModalContract.RenderFrames(home), HookDialogName);
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() => SettingsModalContract.InvokeHandlerAsync(
+            dialog.Attributes["Allowed"], new MouseEventArgs()));
+
+        Assert.Equal(["inspect", "grant", "start"], fx.Pipeline.HookEvents);
+        HookIdentityInfo granted = Assert.Single(fx.HookConsent.Granted);
+        Assert.Equal(OriginalIdentity, granted);
+        SourceSelection source = Assert.IsType<SourceSelection>(fx.Pipeline.LastSource);
+        Assert.True(source.UseHook);
+        Assert.Equal(42, source.ProcessId);
+        Assert.Equal("0x10", source.HwndHex);
+        Assert.Null(SettingsModalContract.GetPrivateField<HookConsentInfo?>(home, "_pendingHookConsent"));
+    }
+
+    [Fact]
+    public async Task Home_GameChangedHash_PromptsAgainInsteadOfStarting()
+    {
+        await using var fx = new HomeTestHarness();
+        Home home = await fx.RenderHomeAsync();
+        await SelectGameAsync(fx, home);
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+        SettingsComponentFrame initialDialog = SettingsModalContract.FindComponent(
+            SettingsModalContract.RenderFrames(home), HookDialogName);
+        await fx.Renderer.Dispatcher.InvokeAsync(() => SettingsModalContract.InvokeHandlerAsync(
+            initialDialog.Attributes["Allowed"], new MouseEventArgs()));
+        await fx.InvokeHomeAsync(home, "StopPipelineAsync");
+
+        HookIdentityInfo changed = OriginalIdentity with { Sha256 = new string('b', 64) };
+        fx.HookConsent.NextConsent = new HookConsentInfo(changed, IsAllowed: false);
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+
+        HookConsentInfo? pending = SettingsModalContract.GetPrivateField<HookConsentInfo?>(
+            home, "_pendingHookConsent");
+        Assert.NotNull(pending);
+        Assert.Equal(changed.Sha256, pending.Identity.Sha256);
+        Assert.Single(fx.HookConsent.Granted);
+        Assert.Equal(1, fx.Pipeline.StartCalls);
+    }
+
+    [Fact]
+    public void HookConsentDialog_RendersFullPathWarningAndSafeCancelDefault()
+    {
+        Type dialogType = SettingsModalContract.RequireUiType(HookDialogName);
+        IComponent dialog = SettingsModalContract.CreateComponent(dialogType);
+        var localization = new I18nService();
+        localization.Set("en");
+        SettingsModalContract.SetInjected(dialog, localization);
+        dialogType.GetProperty("Identity")!.SetValue(dialog, OriginalIdentity);
+        var allowed = 0;
+        var cancelled = 0;
+        dialogType.GetProperty("Allowed")!.SetValue(dialog,
+            EventCallback.Factory.Create(new object(), () => allowed++));
+        dialogType.GetProperty("Cancelled")!.SetValue(dialog,
+            EventCallback.Factory.Create(new object(), () => cancelled++));
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(dialog);
+        string text = string.Join('\n', frames
+            .Where(frame => frame.FrameType == RenderTreeFrameType.Text)
+            .Select(frame => frame.TextContent));
+        Assert.Contains(OriginalIdentity.DisplayName, text, StringComparison.Ordinal);
+        Assert.Contains(OriginalIdentity.ExecutablePath, text, StringComparison.Ordinal);
+        Assert.Contains(localization["hook.consent.warning"], text, StringComparison.Ordinal);
+        Assert.Contains("inject", text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("anti-cheat", text, StringComparison.OrdinalIgnoreCase);
+        SettingsElementFrame path = SettingsModalContract.FindElement(frames,
+            attributes => attributes.ContainsKey("data-hook-consent-path"));
+        Assert.Contains("overflow-wrap:anywhere", path.Attributes["style"]?.ToString(), StringComparison.Ordinal);
+        Assert.Contains("user-select:text", path.Attributes["style"]?.ToString(), StringComparison.Ordinal);
+        SettingsModalContract.FindElement(frames, attributes =>
+            Equals(attributes.GetValueOrDefault("role"), "dialog") &&
+            Equals(attributes.GetValueOrDefault("aria-modal"), "true"));
+        SettingsElementFrame cancel = SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-hook-consent-action"), "cancel"));
+        Assert.True(cancel.Attributes.ContainsKey("autofocus"));
+
+        SettingsModalContract.InvokeHandlerAsync(cancel.Attributes["onclick"], new MouseEventArgs())
+            .GetAwaiter().GetResult();
+        Assert.Equal(1, cancelled);
+        Assert.Equal(0, allowed);
+        SettingsModalContract.InvokeMethodAsync(dialog, "OnDialogKeyDown",
+            new KeyboardEventArgs { Key = "Escape" }).GetAwaiter().GetResult();
+        Assert.Equal(2, cancelled);
+        Assert.Equal(0, allowed);
+    }
+
+    [Fact]
+    public void HookConsentLocalization_HasViAndEnSourceWarningScopeAndActions()
+    {
+        string[] keys =
+        [
+            "deck.source.game", "deck.capture.hook", "hook.consent.title", "hook.consent.path",
+            "hook.consent.warning", "hook.consent.scope", "hook.consent.cancel", "hook.consent.allow",
+        ];
+        foreach (string key in keys)
+        {
+            Assert.True(I18nStrings.Vi.TryGetValue(key, out string? vi) && !string.IsNullOrWhiteSpace(vi),
+                $"Missing vi key {key}");
+            Assert.True(I18nStrings.En.TryGetValue(key, out string? en) && !string.IsNullOrWhiteSpace(en),
+                $"Missing en key {key}");
+        }
+        Assert.Equal("Game", I18nStrings.En["deck.source.game"]);
+        Assert.Equal("Game", I18nStrings.Vi["deck.source.game"]);
+        foreach (IReadOnlyDictionary<string, string> strings in new[] { I18nStrings.Vi, I18nStrings.En })
+        {
+            Assert.Contains("inject", strings["hook.consent.warning"], StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("anti-cheat", strings["hook.consent.warning"], StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("SHA-256", strings["hook.consent.scope"], StringComparison.Ordinal);
         }
     }
 
@@ -231,6 +443,12 @@ public class UiHomeContractTests
             await fx.GetPropertyAsync<string>(second, "OverlayUrl"));
     }
 
+    private static async Task SelectGameAsync(HomeTestHarness fx, Home home)
+    {
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "game");
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+    }
+
     private static T AddUninitialized<T>(ServiceCollection services) where T : class
     {
         // DI identity is the behavior under test; constructors and native resources are deliberately outside this harness.
@@ -265,13 +483,16 @@ public class UiHomeContractTests
             _root = Path.Combine(Path.GetTempPath(), $"retran-home-ui-{Guid.NewGuid():N}");
             Directory.CreateDirectory(_root);
             Settings = new AppSettingsService(Path.Combine(_root, "settings.json"));
+            Localization = new I18nService();
+            HookConsent = new FakeHookConsent(Pipeline);
             var services = new ServiceCollection();
             services.AddLogging();
-            services.AddSingleton<I18nService>();
+            services.AddSingleton(Localization);
             services.AddSingleton<ToastService>();
             services.AddSingleton<JsInteropService>();
             services.AddSingleton<IAppSettingsStore>(Settings);
             services.AddSingleton<IPipelineUi>(Pipeline);
+            services.AddSingleton<IHookConsentService>(HookConsent);
             services.AddSingleton<IPreviewState>(Preview);
             services.AddSingleton<IRunStats>(Stats);
             services.AddSingleton<IOverlayFeed>(Feed);
@@ -285,7 +506,9 @@ public class UiHomeContractTests
         public ServiceProvider Provider { get; }
         public HomeTestRenderer Renderer { get; private set; }
         public AppSettingsService Settings { get; }
+        public I18nService Localization { get; }
         public FakePipeline Pipeline { get; } = new();
+        public FakeHookConsent HookConsent { get; }
         public FakePreview Preview { get; } = new();
         public FakeStats Stats { get; } = new();
         public FakeFeed Feed { get; } = new() { Started = true, Port = 17863 };
@@ -355,6 +578,7 @@ public class UiHomeContractTests
         public SourceSelection? LastSource { get; private set; }
         public int StartCalls { get; private set; }
         public int StopCalls { get; private set; }
+        public List<string> HookEvents { get; } = [];
         public LlmStartupInfo? LlmStartup => null;
         public event Action? StateChanged;
         public event Action<bool, string?>? PipelineStateChanged { add { } remove { } }
@@ -363,6 +587,7 @@ public class UiHomeContractTests
         public Task StartAsync(SourceSelection source, CancellationToken ct)
         {
             StartCalls++;
+            HookEvents.Add("start");
             LastSource = source;
             ActiveSource = source;
             IsRunning = true;
@@ -406,6 +631,33 @@ public class UiHomeContractTests
         public Task<LlmRuntimeCheckInfo> CheckLlmRuntimeAsync(string flavor, CancellationToken ct) => throw new NotSupportedException();
         public Task<long> DownloadLlmRuntimeAsync(string flavor, CancellationToken ct) => throw new NotSupportedException();
         public Task<LlmServerStatusInfo> GetLlmServerStatusAsync(CancellationToken ct) => throw new NotSupportedException();
+    }
+
+    private sealed class FakeHookConsent(FakePipeline pipeline) : IHookConsentService
+    {
+        public HookConsentInfo NextConsent { get; set; } = new(OriginalIdentity, IsAllowed: false);
+        public int InspectCalls { get; private set; }
+        public List<HookIdentityInfo> Granted { get; } = [];
+
+        public Task<HookConsentInfo> InspectAsync(SourceSelection source, CancellationToken ct)
+        {
+            InspectCalls++;
+            pipeline.HookEvents.Add("inspect");
+            return Task.FromResult(NextConsent);
+        }
+
+        public Task GrantAsync(HookIdentityInfo identity, CancellationToken ct)
+        {
+            Granted.Add(identity);
+            pipeline.HookEvents.Add("grant");
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<HookAllowlistInfo>> ListEnabledAsync(CancellationToken ct) =>
+            throw new NotSupportedException();
+
+        public Task RevokeAsync(string executablePath, CancellationToken ct) =>
+            throw new NotSupportedException();
     }
 
     private sealed class FakePreview : IPreviewState

@@ -28,6 +28,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     private readonly ICorePeer _peer;
     private readonly AppSettingsService _settings;
     private readonly TranslationCache _cache;
+    private readonly HookAllowlist? _hookAllowlist;
     private readonly OverlayState _overlay;
     private readonly PreviewState? _preview;
     private readonly ILogger<PipelineController> _log;
@@ -38,6 +39,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     private bool _appearanceMismatchLogged;
     private readonly SemaphoreSlim _cacheGate = new(1, 1);
     private readonly object _startupGate = new();
+    private readonly SemaphoreSlim _sessionGate = new(1, 1);
+    private readonly object _hookGate = new();
+    private HookStartState? _pendingHook;
+    private HookStartState? _activeHook;
     private CancellationTokenSource? _startupCts;
     private TaskCompletionSource<Exception?>? _startupCompletion;
     private LlmStartupInfo? _llmStartup;
@@ -79,6 +84,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     /// đụng nhau.
     /// </param>
     /// <param name="wallpaperStore">Optional App-owned immutable session-copy store; <see langword="null"/> disables wallpaper for legacy tests. Store session copy bất biến do App sở hữu; <see langword="null"/> tắt wallpaper cho test cũ.</param>
+    /// <param name="hookAllowlist">Optional durable hook consent store; <see langword="null"/> denies hook starts. Kho consent hook bền vững tùy chọn; <see langword="null"/> từ chối start hook.</param>
     /// <exception cref="ArgumentNullException">Thrown when any required reference parameter is null. Ném khi tham số tham chiếu bắt buộc nào đó là null.</exception>
     public PipelineController(
         ICorePeer peer,
@@ -88,11 +94,13 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         ILogger<PipelineController> log,
         PreviewState? preview = null,
         string previewMapName = PreviewProtocol.MapName,
-        AppWallpaperStore? wallpaperStore = null)
+        AppWallpaperStore? wallpaperStore = null,
+        HookAllowlist? hookAllowlist = null)
     {
         _peer = peer ?? throw new ArgumentNullException(nameof(peer));
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _cache = cache ?? throw new ArgumentNullException(nameof(cache));
+        _hookAllowlist = hookAllowlist;
         _overlay = overlay ?? throw new ArgumentNullException(nameof(overlay));
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _preview = preview;
@@ -193,6 +201,20 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     public async Task StartAsync(SourceSelection source, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(source);
+        if (!_sessionGate.Wait(0, ct))
+            throw new InvalidOperationException("pipeline start is already in progress");
+        try
+        {
+            await StartAcceptedAsync(source, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
+    private async Task StartAcceptedAsync(SourceSelection source, CancellationToken ct)
+    {
         AppSettings settings = _settings.Load();
         bool localLlm = string.Equals(settings.Provider, "llm", StringComparison.OrdinalIgnoreCase)
             && string.Equals(settings.LlmMode, "local", StringComparison.OrdinalIgnoreCase);
@@ -293,11 +315,108 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         }
     }
 
+    /// <summary>
+    /// Inspects a game identity without granting consent, issuing a permit, starting capture, or creating hook state.
+    /// Inspect danh tính game mà không grant consent, cấp permit, start capture hoặc tạo state hook.
+    /// </summary>
+    /// <param name="source">Selected hook source with a target HWND. Nguồn hook đã chọn có HWND đích.</param>
+    /// <param name="ct">Token used to cancel inspection. Token hủy inspect.</param>
+    /// <returns>The validated current process and executable identity. Danh tính process và executable hiện tại đã validate.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="source"/> is null. Ném khi <paramref name="source"/> là null.</exception>
+    /// <exception cref="RpcException">Thrown when inspection fails or returns an invalid identity. Ném khi inspect lỗi hoặc trả danh tính không hợp lệ.</exception>
+    public async Task<HookIdentityInfo> InspectHookAsync(SourceSelection source, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        HookInspection inspected = await InspectHookIdentityAsync(source, ct).ConfigureAwait(false);
+        return new HookIdentityInfo(
+            inspected.ProcessId, inspected.HwndHex, inspected.ExecutablePath,
+            inspected.Sha256, inspected.DisplayName);
+    }
+
+    /// <summary>
+    /// Revokes the permit and cancels or stops only the hook session matching the normalized executable path.
+    /// Thu hồi permit và hủy hoặc dừng chỉ session hook khớp path executable đã chuẩn hóa.
+    /// </summary>
+    /// <param name="executablePath">Executable path whose consent was durably revoked. Path executable có consent vừa bị thu hồi bền vững.</param>
+    /// <param name="ct">Token used to cancel waiting for cleanup, not permit revocation. Token hủy việc chờ cleanup, không hủy thu hồi permit.</param>
+    /// <returns>A task that completes after matching-session cleanup. Task hoàn tất sau cleanup của session khớp.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when permit revocation or matching-session cleanup fails. Ném khi thu hồi permit hoặc cleanup session khớp thất bại.</exception>
+    public async Task RevokeHookAsync(string executablePath, CancellationToken ct)
+    {
+        string pathKey = Path.GetFullPath(executablePath).ToUpperInvariant();
+        HookStartState? pending;
+        HookStartState? active;
+        Guid permit;
+        lock (_hookGate)
+        {
+            pending = _pendingHook is { } p && p.PathKey == pathKey ? p : null;
+            active = _activeHook is { } a && a.PathKey == pathKey ? a : null;
+            HookStartState? matching = pending ?? active;
+            if (matching is null) return;
+            matching.Revoked = true;
+            permit = matching.Permit;
+        }
+
+        var errors = new List<Exception>();
+        if (permit != Guid.Empty)
+        {
+            try
+            {
+                await _peer.CallAsync("hook.revoke",
+                    new JsonObject { ["permit"] = permit.ToString() }, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                errors.Add(ex);
+            }
+        }
+
+        try
+        {
+            if (pending is not null)
+                await CancelLlmStartupAsync(pending.Generation, ct).ConfigureAwait(false);
+            else if (active is not null)
+                await StopActiveHookAsync(active, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            errors.Add(ex);
+        }
+
+        if (errors.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"Hook cleanup failed ({string.Join("; ", errors.Select(ex => ex.Message))}).",
+                new AggregateException(errors));
+        }
+    }
+
+    private async Task StopActiveHookAsync(HookStartState expected, CancellationToken ct)
+    {
+        await _sessionGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            lock (_hookGate)
+            {
+                if (!ReferenceEquals(_activeHook, expected)) return;
+            }
+            // StartAsync uses this same gate through Core acknowledgement, so no replacement can
+            // commit between this identity check and the matching core.stop.
+            await StopAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
     private async Task StartFlowAsync(
         SourceSelection source, AppSettings settings, bool localLlm, CancellationToken ct, long generation)
     {
         bool llmStopNeeded = false;
         bool coreStartSent = false;
+        Guid hookPermit = Guid.Empty;
+        HookStartState? hookState = null;
         long attempt = 0;
         string model = settings.LlmActiveModel ?? string.Empty;
         AppSettings appearanceSettings = AppearanceRules.SanitizeAppearance(settings);
@@ -307,6 +426,21 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         {
             await EnsureCoreStartedAsync(ct).ConfigureAwait(false);
             EnsureHandlersWired();
+
+            if (source.UseHook)
+            {
+                HookInspection inspected = await InspectHookIdentityAsync(source, ct).ConfigureAwait(false);
+                await RequireHookAllowedAsync(inspected.ExecutablePath, inspected.Sha256, ct).ConfigureAwait(false);
+                source = source with
+                {
+                    UseWindow = true,
+                    HwndHex = inspected.HwndHex,
+                    ProcessId = inspected.ProcessId,
+                };
+                hookState = new HookStartState(
+                    inspected.ExecutablePath, inspected.Sha256, generation);
+                lock (_hookGate) _pendingHook = hookState;
+            }
 
             var ocr = new JsonObject { ["det"] = settings.OcrDet, ["rec"] = settings.OcrRec };
             ocr["mergeLines"] = settings.OcrMergeLines;
@@ -437,29 +571,72 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                 }
             }
 
+            if (hookState is not null)
+            {
+                await RequireHookAllowedAsync(hookState.ExecutablePath, hookState.Sha256, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                // Once sent, wait for the permit even after cancellation so rollback can revoke it.
+                JsonNode? authorized = await _peer.CallAsync("hook.authorize", new JsonObject
+                {
+                    ["processId"] = source.ProcessId,
+                    ["hwnd"] = source.HwndHex,
+                }, CancellationToken.None).ConfigureAwait(false);
+                hookPermit = ReadHookPermit(authorized);
+                lock (_hookGate) hookState.Permit = hookPermit;
+                @params["source"] = new JsonObject
+                {
+                    ["kind"] = "hook",
+                    ["processId"] = source.ProcessId,
+                    ["hwnd"] = source.HwndHex,
+                    ["permit"] = hookPermit.ToString(),
+                };
+            }
+
             // Once sent, wait for the sequential RPC even after cancellation; core.stop must run
             // afterwards so a session that just opened cannot survive the cancelled Start.
             ct.ThrowIfCancellationRequested();
             coreStartSent = true;
             await _peer.CallAsync("core.start", @params, CancellationToken.None).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            IsRunning = true;
-            ActiveSource = source;
-            StateChanged?.Invoke();
-            if (localLlm) PublishLlmStartup(generation, null);
-            // Commit last: any earlier Start failure leaves retention untouched and disposes the
-            // unowned copy. Commit cuối: mọi lỗi Start trước đó giữ nguyên retention và dọn copy unowned.
-            preparedWallpaper?.CompleteStart();
-            _sessionWallpaper = preparedWallpaper;
-            _sessionAppearance = sessionAppearance;
-            _appearanceMismatchLogged = false;
-            // The immutable session now owns the copy lease. Phiên bất biến giờ sở hữu copy lease.
-            preparedWallpaper = null;
+            if (hookState is not null)
+            {
+                lock (_hookGate)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (hookState.Revoked) throw new OperationCanceledException(ct);
+                    IsRunning = true;
+                    ActiveSource = source;
+                    _activeHook = hookState;
+                    if (ReferenceEquals(_pendingHook, hookState)) _pendingHook = null;
+                    preparedWallpaper?.CompleteStart();
+                    _sessionWallpaper = preparedWallpaper;
+                    _sessionAppearance = sessionAppearance;
+                    _appearanceMismatchLogged = false;
+                    preparedWallpaper = null;
+                }
+                StateChanged?.Invoke();
+                if (localLlm) PublishLlmStartup(generation, null);
+            }
+            else
+            {
+                IsRunning = true;
+                ActiveSource = source;
+                StateChanged?.Invoke();
+                if (localLlm) PublishLlmStartup(generation, null);
+                // Commit last: any earlier Start failure leaves retention untouched and disposes the
+                // unowned copy. Commit cuối: mọi lỗi Start trước đó giữ nguyên retention và dọn copy unowned.
+                preparedWallpaper?.CompleteStart();
+                _sessionWallpaper = preparedWallpaper;
+                _sessionAppearance = sessionAppearance;
+                _appearanceMismatchLogged = false;
+                // The immutable session now owns the copy lease. Phiên bất biến giờ sở hữu copy lease.
+                preparedWallpaper = null;
+            }
         }
         catch (OperationCanceledException)
         {
             InvalidOperationException? cleanupError = await RollbackStartAsync(
-                coreStartSent, llmStopNeeded).ConfigureAwait(false);
+                coreStartSent, llmStopNeeded, hookPermit, hookState).ConfigureAwait(false);
             if (cleanupError is not null)
             {
                 if (localLlm) PublishLlmStartupError(generation, attempt, model, cleanupError.Message);
@@ -470,14 +647,24 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         }
         catch (Exception ex) when (IsPipelineAlreadyRunning(ex))
         {
-            // The Core session belongs to somebody else. Never roll it back, including its LLM host.
+            // The other Core session and its LLM host stay untouched; only this attempt's permit is ours.
+            string? revokeFailure = await RevokeHookPermitAsync(hookPermit).ConfigureAwait(false);
+            ClearHookState(hookState);
+            if (revokeFailure is not null)
+            {
+                var combined = new InvalidOperationException(
+                    $"{ex.Message} {revokeFailure}", new AggregateException(ex,
+                        new InvalidOperationException(revokeFailure)));
+                if (localLlm) PublishLlmStartupError(generation, attempt, model, combined.Message);
+                throw combined;
+            }
             if (localLlm) PublishLlmStartupError(generation, attempt, model, ex.Message);
             throw;
         }
         catch (Exception ex)
         {
             InvalidOperationException? cleanupError = await RollbackStartAsync(
-                coreStartSent, llmStopNeeded).ConfigureAwait(false);
+                coreStartSent, llmStopNeeded, hookPermit, hookState).ConfigureAwait(false);
             if (cleanupError is not null)
             {
                 var combined = new InvalidOperationException(
@@ -496,7 +683,8 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         }
     }
 
-    private async Task<InvalidOperationException?> RollbackStartAsync(bool coreStartSent, bool llmStopNeeded)
+    private async Task<InvalidOperationException?> RollbackStartAsync(
+        bool coreStartSent, bool llmStopNeeded, Guid hookPermit, HookStartState? hookState)
     {
         var failures = new List<string>();
         if (coreStartSent)
@@ -508,6 +696,8 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                 _log.LogWarning(ex, "core.stop rollback after Start failure was not acknowledged.");
             }
         }
+        if (await RevokeHookPermitAsync(hookPermit).ConfigureAwait(false) is string revokeFailure)
+            failures.Add(revokeFailure);
         if (llmStopNeeded)
         {
             try { await _peer.CallAsync("llm.server.stop", null, CancellationToken.None).ConfigureAwait(false); }
@@ -524,10 +714,139 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                 "Pipeline state was preserved; retry Stop or cancel.");
         }
 
+        ClearHookState(hookState);
         IsRunning = false;
         ActiveSource = null;
         ClearOverlayFrames();
         return null;
+    }
+
+    private async Task<string?> RevokeHookPermitAsync(Guid permit)
+    {
+        if (permit == Guid.Empty) return null;
+        try
+        {
+            await _peer.CallAsync("hook.revoke",
+                new JsonObject { ["permit"] = permit.ToString() }, CancellationToken.None).ConfigureAwait(false);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "hook.revoke rollback after Start failure was not acknowledged.");
+            return $"hook.revoke: {ex.Message}";
+        }
+    }
+
+    private void ClearHookState(HookStartState? state)
+    {
+        if (state is null) return;
+        lock (_hookGate)
+        {
+            if (ReferenceEquals(_pendingHook, state)) _pendingHook = null;
+            if (ReferenceEquals(_activeHook, state)) _activeHook = null;
+        }
+    }
+
+    private async Task<HookInspection> InspectHookIdentityAsync(
+        SourceSelection source, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(source.HwndHex))
+            throw HookConsentDenied("a target HWND is required.");
+        nint requestedHwnd = ParseHookHwnd(source.HwndHex);
+        if (requestedHwnd == 0) throw HookConsentDenied("the target HWND must be nonzero.");
+        JsonNode? result = await _peer.CallAsync("hook.inspect",
+            new JsonObject { ["hwnd"] = source.HwndHex }, ct).ConfigureAwait(false);
+        if (result is not JsonObject identity)
+            throw HookConsentDenied("hook.inspect returned a malformed identity.");
+
+        int processId = ReadInt(identity, "processId");
+        string hwnd = ReadString(identity, "hwnd");
+        string path = ReadString(identity, "path");
+        string sha256 = ReadString(identity, "sha256");
+        string displayName = ReadString(identity, "displayName");
+        if (processId <= 0 || string.IsNullOrWhiteSpace(hwnd))
+            throw HookConsentDenied("hook.inspect returned an invalid PID/HWND.");
+        nint inspectedHwnd = ParseHookHwnd(hwnd);
+        if (inspectedHwnd == 0 || inspectedHwnd != requestedHwnd)
+            throw HookConsentDenied("hook.inspect returned a zero or mismatched HWND.");
+        if (sha256 is not { Length: 64 }
+            || sha256.Any(c => c is not ((>= '0' and <= '9') or (>= 'a' and <= 'f'))))
+        {
+            throw HookConsentDenied("hook.inspect returned an invalid executable hash.");
+        }
+
+        string fullPath;
+        try
+        {
+            if (!Path.IsPathFullyQualified(path))
+                throw HookConsentDenied("hook.inspect returned a relative executable path.");
+            fullPath = Path.GetFullPath(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            throw HookConsentDenied($"hook.inspect returned an invalid executable path: {ex.Message}");
+        }
+        if (string.IsNullOrWhiteSpace(displayName))
+            throw HookConsentDenied("hook.inspect returned an empty display name.");
+        return new HookInspection(processId, hwnd, fullPath, sha256, displayName);
+    }
+
+    private async Task RequireHookAllowedAsync(
+        string executablePath, string sha256, CancellationToken ct)
+    {
+        if (_hookAllowlist is null
+            || !await _hookAllowlist.IsAllowedAsync(executablePath, sha256, ct).ConfigureAwait(false))
+        {
+            throw HookConsentDenied("the current executable path/hash is not in the enabled allowlist.");
+        }
+    }
+
+    private static Guid ReadHookPermit(JsonNode? authorized)
+    {
+        if (authorized is JsonObject obj
+            && obj["permit"] is JsonValue value
+            && value.GetValueKind() == JsonValueKind.String
+            && value.TryGetValue(out string? text)
+            && Guid.TryParse(text, out Guid permit)
+            && permit != Guid.Empty)
+        {
+            return permit;
+        }
+        throw HookConsentDenied("hook.authorize returned a missing or malformed permit.");
+    }
+
+    private static nint ParseHookHwnd(string text)
+    {
+        string value = text.Trim();
+        if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            && long.TryParse(value.AsSpan(2), System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out long hex))
+        {
+            return (nint)hex;
+        }
+        if (!value.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            && long.TryParse(value, System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out long decimalValue))
+        {
+            return (nint)decimalValue;
+        }
+        throw HookConsentDenied($"invalid HWND value '{text}'. Expected 0xHEX or decimal.");
+    }
+
+    private static RpcException HookConsentDenied(string message) =>
+        new(-32603, $"capture-error:consent-denied: {message}");
+
+    private sealed record HookInspection(
+        int ProcessId, string HwndHex, string ExecutablePath, string Sha256, string DisplayName);
+
+    private sealed class HookStartState(string executablePath, string sha256, long generation)
+    {
+        public string ExecutablePath { get; } = executablePath;
+        public string Sha256 { get; } = sha256;
+        public string PathKey { get; } = Path.GetFullPath(executablePath).ToUpperInvariant();
+        public long Generation { get; } = generation;
+        public Guid Permit { get; set; }
+        public bool Revoked { get; set; }
     }
 
     private void PublishLlmStartupError(long generation, long attempt, string model, string error)
@@ -1151,6 +1470,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     // một payload rỗng. Không gọi khi Start — preview/overlay của phiên mới bắt đầu bằng khung mới.
     private void ClearOverlayFrames()
     {
+        lock (_hookGate) _activeHook = null;
         _sessionWallpaper?.Dispose();
         _sessionWallpaper = null;
         _sessionAppearance = null;

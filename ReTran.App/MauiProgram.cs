@@ -118,6 +118,7 @@ namespace ReTran_App
                 options => options.UseSqlite($"Data Source={dbPath}"),
                 ServiceLifetime.Singleton,
                 ServiceLifetime.Singleton);
+            builder.Services.AddSingleton<HookAllowlist>();
             builder.Services.AddSingleton<AppSettingsService>();
             builder.Services.AddSingleton<CoreProcessClient>();
             builder.Services.AddSingleton<ICorePeer>(sp => sp.GetRequiredService<CoreProcessClient>());
@@ -307,6 +308,8 @@ namespace ReTran_App
             // closed form would build a second controller (run state and active source would split in two).
             services.AddSingleton<IPipelineControl>(sp => sp.GetRequiredService<PipelineController>());
             services.AddSingleton<IPipelineUi>(sp => sp.GetRequiredService<PipelineController>());
+            services.AddSingleton<HookConsentService>();
+            services.AddSingleton<IHookConsentService>(sp => sp.GetRequiredService<HookConsentService>());
         }
 
         /// <summary>

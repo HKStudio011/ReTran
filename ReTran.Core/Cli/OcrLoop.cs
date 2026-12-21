@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 using ReTran.Core.Capture;
+using ReTran.Core.Capture.Hook;
 using ReTran.Core.Ocr;
 using ReTran.Core.OcrClient;
 
@@ -282,9 +283,10 @@ public static class OcrLoop
     /// <param name="stderr">Warnings/errors sink. Nơi ghi cảnh báo/lỗi.</param>
     /// <param name="ct">Cancellation (Ctrl+C). Token hủy (Ctrl+C).</param>
     /// <param name="onFatal">
-    /// Optional callback with the fatal reason ("capture-error" or "sidecar-exited"),
-    /// invoked right before returning 1. Callback tùy chọn nhận lý do lỗi nghiêm trọng
-    /// ("capture-error" hoặc "sidecar-exited"), gọi ngay trước khi return 1.
+    /// Optional callback with the fatal reason ("capture-error", a typed
+    /// "capture-error:{hook-reason}", or "sidecar-exited"), invoked right before returning 1.
+    /// Callback tùy chọn nhận lý do lỗi nghiêm trọng ("capture-error",
+    /// "capture-error:{hook-reason}" theo kiểu, hoặc "sidecar-exited"), gọi ngay trước khi return 1.
     /// </param>
     /// <param name="shmName">
     /// Name of the OCR shared-memory section the frames are published into; the default is
@@ -292,7 +294,7 @@ public static class OcrLoop
     /// Tên vùng shared memory OCR để ghi khung; mặc định là <see cref="OcrShm.Name"/>,
     /// test truyền tên riêng để không đụng nhau.
     /// </param>
-    /// <returns>0 = clean stop; 1 = first-frame timeout or sidecar lost. 0 = dừng sạch; 1 = hết chờ frame đầu hoặc mất sidecar.</returns>
+    /// <returns>0 = clean stop; 1 = first-frame timeout, sidecar lost, or fatal hook capture error. 0 = dừng sạch; 1 = hết chờ frame đầu, mất sidecar hoặc lỗi capture hook nghiêm trọng.</returns>
     /// <exception cref="ArgumentNullException">Thrown when any reference parameter is null.</exception>
     public static async Task<int> RunAsync(
         OcrLoopOptions options,
@@ -317,9 +319,12 @@ public static class OcrLoop
         {
             source.Start();
 
-            // First frame: same 5 s contract as the capture CLI.
+            // Native hook sources extend this wait beyond their own typed bootstrap budget.
+            TimeSpan firstFrameTimeout = source is ICaptureFirstFrameTimeoutSource timedSource
+                ? timedSource.FirstFrameTimeout
+                : TimeSpan.FromSeconds(CaptureCommands.FirstFrameTimeoutSeconds);
             bool gotFirst = false;
-            DateTime deadline = DateTime.UtcNow.AddSeconds(CaptureCommands.FirstFrameTimeoutSeconds);
+            DateTime deadline = DateTime.UtcNow + firstFrameTimeout;
             while (DateTime.UtcNow < deadline)
             {
                 if (ct.IsCancellationRequested)
@@ -335,7 +340,7 @@ public static class OcrLoop
             if (!gotFirst)
             {
                 stderr.WriteLine(
-                    $"timed out after {CaptureCommands.FirstFrameTimeoutSeconds}s waiting for first frame.");
+                    $"timed out after {firstFrameTimeout.TotalSeconds:0.###}s waiting for first frame.");
                 onFatal?.Invoke("capture-error");
                 return 1;
             }
@@ -375,6 +380,10 @@ public static class OcrLoop
                 {
                     throw; // fatal: sidecar lost
                 }
+                catch (HookCaptureException)
+                {
+                    throw; // fatal: preserve the typed hook reason
+                }
                 catch (OperationCanceledException)
                 {
                     throw; // Ctrl+C mid-call
@@ -395,6 +404,12 @@ public static class OcrLoop
         {
             stderr.WriteLine($"sidecar lost: {ex.Message}");
             onFatal?.Invoke("sidecar-exited");
+            return 1;
+        }
+        catch (HookCaptureException ex)
+        {
+            stderr.WriteLine($"hook capture failed: {ex.Message}");
+            onFatal?.Invoke("capture-error:" + ex.Reason);
             return 1;
         }
         finally

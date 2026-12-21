@@ -8,6 +8,7 @@
 @inject ReTran_App.Services.I18nService L
 @inject IAppSettingsStore SettingsStore
 @inject IPipelineUi Pipeline
+@inject IHookConsentService HookConsent
 @* Fully-qualified: the Setup namespace also defines OcrModelInfo, which would clash with
    ReTran_App.Core.OcrModelInfo used throughout this panel. *@
 @inject ReTran_App.Services.Setup.ISetupWizardUi Setup
@@ -462,6 +463,44 @@
         </div>
     }
     </div>
+    <div class="rt-settings-group" id="settings-capture-hook-allowlist">
+        <h4 class="rt-group-title">@(L["settings.hook.title"])</h4>
+        @if (_hookAllowlist is null)
+        {
+            <p class="rt-hint" role="@(_hookAllowlistLoadFailed ? "alert" : null)">
+                @(_hookAllowlistLoadFailed ? L["settings.hook.loadFailed"] : L["settings.hook.loading"])
+            </p>
+        }
+        else if (_hookAllowlist.Count == 0)
+        {
+            <p class="rt-hint">@(L["settings.hook.empty"])</p>
+        }
+        else
+        {
+            <ul style="display: grid; gap: 10px; margin: 0; padding: 0; list-style: none;">
+                @foreach (HookAllowlistInfo entry in _hookAllowlist)
+                {
+                    <li @key="entry.ExecutablePath">
+                        <div class="rt-mono" style="overflow-wrap: anywhere; user-select: text;">@entry.ExecutablePath</div>
+                        <div class="rt-hint">
+                            @entry.DisplayName · @(L.Fmt("settings.hook.consentedAt", FormatHookConsentDate(entry.ConsentedAtUtc)))
+                        </div>
+                        <button type="button" class="rt-btn rt-mini" style="margin-top: 5px;"
+                                data-hook-revoke="@entry.ExecutablePath"
+                                aria-label="@(L.Fmt("settings.hook.revokeFor", entry.DisplayName))"
+                                disabled="@_hookRevokeBusy"
+                                @onclick="() => RevokeHookAsync(entry.ExecutablePath)">
+                            @(L["settings.hook.revoke"])
+                        </button>
+                    </li>
+                }
+            </ul>
+        }
+        @if (_hookConsentError is not null)
+        {
+            <p class="rt-hint" role="alert" style="margin-top: 8px; color: var(--rt-danger); white-space: normal;">@_hookConsentError</p>
+        }
+    </div>
 </section>
 
 <section class="rt-sect" id="settings-panel-overlay" role="tabpanel"
@@ -611,6 +650,10 @@
     private string _mergeOverlapText = "0.5";
     private string _ocrStatusText = string.Empty;
     private bool _ocrStatusError;
+    private IReadOnlyList<HookAllowlistInfo>? _hookAllowlist;
+    private bool _hookAllowlistLoadFailed;
+    private bool _hookRevokeBusy;
+    private string? _hookConsentError;
 
     // LLM provider (plan 2026-11-14): mode + field API/local; prompt hiển thị mặc định Hy-MT2 khi
     // chưa ghi đè (null trong settings.json) — Lưu so lại với mặc định để giữ ngữ nghĩa "null = mặc định".
@@ -694,6 +737,7 @@
         _wasSetupComplete = Setup.IsComplete;
         _ = LoadOcrModelsAsync(syncFromActive: true); // lần đầu: hiển thị cặp sidecar đang dùng thật
         _ = LoadOcrSchemaAsync(); // nạp schema tham số engine từ Core (fire-and-forget)
+        _ = LoadHookAllowlistAsync();
         _ = LoadLlmModelsAsync(); // nạp catalog GGUF từ Core (fire-and-forget)
         _ = LoadLlmRuntimeAsync(); // nạp trạng thái runtime llama.cpp từ Core (fire-and-forget)
         _ = LoadLlmServerStatusAsync(); // trạng thái server local lazy (loading/ready/error/stopped)
@@ -785,6 +829,54 @@
             return;
         }
         Toast.Show(L["settings.status.saveFailed"], ToastSeverity.Error);
+    }
+
+    private string FormatHookConsentDate(DateTime consentedAtUtc) =>
+        consentedAtUtc.ToLocalTime().ToString("g", CultureInfo.GetCultureInfo(L.Lang));
+
+    private async Task LoadHookAllowlistAsync()
+    {
+        try
+        {
+            IReadOnlyList<HookAllowlistInfo> entries =
+                await HookConsent.ListEnabledAsync(CancellationToken.None);
+            if (_disposed) return;
+            _hookAllowlist = entries;
+            _hookAllowlistLoadFailed = false;
+        }
+        catch (Exception)
+        {
+            if (_disposed) return;
+            // Không giữ nút Revoke từ snapshot cũ khi không đọc được durable state mới.
+            _hookAllowlist = null;
+            _hookAllowlistLoadFailed = true;
+        }
+        await RequestRenderAsync();
+    }
+
+    private async Task RevokeHookAsync(string executablePath)
+    {
+        if (_hookRevokeBusy) return;
+        _hookRevokeBusy = true;
+        _hookConsentError = null;
+        try
+        {
+            await HookConsent.RevokeAsync(executablePath, CancellationToken.None);
+            Toast.Show(L["settings.hook.revoked"]);
+        }
+        catch (Exception ex)
+        {
+            // Service đã disable durable row trước cleanup; lỗi Core không được phép grant lại.
+            _hookConsentError = L.Fmt("settings.hook.revokeFailed", ex.Message);
+            Toast.Show(_hookConsentError, ToastSeverity.Error);
+        }
+        finally
+        {
+            // Chỉ mở lại actions sau khi snapshot mới đã render, tránh Revoke re-entry khi reload pending.
+            await LoadHookAllowlistAsync();
+            _hookRevokeBusy = false;
+            await RequestRenderAsync();
+        }
     }
 
     // Trùng mặc định (hoặc rỗng/toàn khoảng trắng = Core coi như không ghi đè) → lưu null để giữ
