@@ -44,12 +44,14 @@ public class PipelineHostTests
         public Dictionary<string, Exception> ThrowByMethod { get; } = new(StringComparer.Ordinal);
 
         /// <summary>
-        /// Optional gate an <c>ocr.spot</c> call must pass before answering; lets a test hold a
-        /// warmup in <c>loading</c> and observe its cancellation.
-        /// Kệ tùy chọn mà lời gọi <c>ocr.spot</c> phải đi qua trước khi trả lời; cho test giữ
-        /// warmup ở trạng thái <c>loading</c> và quan sát việc hủy của nó.
+        /// Optional per-method gates a call must pass before answering; lets a test hold a
+        /// warmup in <c>loading</c>, hold a validation call mid-flight, and observe
+        /// cancellations.
+        /// Kệ theo method mà lời gọi phải đi qua trước khi trả lời; cho test giữ warmup ở
+        /// trạng thái <c>loading</c>, giữ một lời gọi validation đang bay, và quan sát các
+        /// lệnh hủy.
         /// </summary>
-        public TaskCompletionSource? SpotGate { get; set; }
+        public Dictionary<string, TaskCompletionSource> GateByMethod { get; } = new(StringComparer.Ordinal);
 
         /// <summary>
         /// Every call in arrival order (method + params), written from the loop, the warmup and
@@ -65,7 +67,7 @@ public class PipelineHostTests
         {
             Calls.Enqueue((method, @params));
             Called?.Invoke(method);
-            if (method == "ocr.spot" && SpotGate is { } gate)
+            if (GateByMethod.TryGetValue(method, out TaskCompletionSource? gate))
             {
                 // Model the real transport faithfully: SidecarProcess.CallAsync throws on a
                 // pre-cancelled token (its _writeLock.WaitAsync(ct)) and cancels a waiting
@@ -1993,7 +1995,7 @@ public class PipelineHostTests
         var rpc = new FakeSidecarRpc { NextResult = SpotResult() };
         rpc.ResultsByMethod["ocr.models.list"] = CatalogResult(("detA", true), ("recA", true));
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        rpc.SpotGate = gate;
+        rpc.GateByMethod["ocr.spot"] = gate;
         await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
             sourceFactory: _ => new FakeCaptureSource());
 
@@ -2070,7 +2072,7 @@ public class PipelineHostTests
         var rpc2 = new FakeSidecarRpc { NextResult = SpotResult() };
         rpc2.ResultsByMethod["ocr.models.list"] = CatalogResult(("detA", true), ("recA", true));
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        rpc2.SpotGate = gate;
+        rpc2.GateByMethod["ocr.spot"] = gate;
         await using var host2 = CreateHost(rpc2, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
             sourceFactory: _ => new FakeCaptureSource());
         JsonNode? accepted2 = await host2.WarmupStartAsync(
@@ -2086,6 +2088,289 @@ public class PipelineHostTests
         // Quá muộn — task warmup đã thấy lệnh hủy
         await Task.Delay(300, TestContext.Current.CancellationToken);
         Assert.Equal("idle", (await host2.WarmupStatusAsync(CancellationToken.None))!["state"]?.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Warmup_StopDuringValidation_IsNotSupersededByLateStart()
+    {
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult() };
+        rpc.ResultsByMethod["ocr.models.list"] = CatalogResult(("detA", true), ("recA", true));
+        var validationGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rpc.GateByMethod["ocr.models.list"] = validationGate;
+        await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: _ => new FakeCaptureSource());
+
+        JsonObject pair = new() { ["det"] = "detA", ["rec"] = "recA" };
+        Task<JsonNode?> start = host.WarmupStartAsync(pair, CancellationToken.None);
+        // Let the start reach the gated models.list call (validation in flight).
+        // Để lần start đi tới lời gọi models.list bị chặn (validation đang bay).
+        await WaitUntilAsync(() => rpc.Calls.Any(c => c.Method == "ocr.models.list"),
+            "validation call reached the sidecar");
+
+        // core.stop lands while validation is still in flight.
+        // core.stop rơi xuống trong khi validation vẫn đang bay.
+        JsonNode? stopped = await host.StopAsync(null, CancellationToken.None);
+        Assert.False(stopped!["running"]?.GetValue<bool>());
+
+        // Release the validation: the late start must NOT create an attempt, must NOT reset
+        // the stop, and must report the request as not accepted.
+        // Nhả validation: lần start muộn KHÔNG được tạo attempt, KHÔNG được reset lệnh
+        // dừng, và phải báo yêu cầu chưa được chấp nhận.
+        validationGate.SetResult();
+        JsonNode? raced = await start;
+        Assert.False(raced!["accepted"]?.GetValue<bool>());
+
+        JsonNode? status = await host.WarmupStatusAsync(CancellationToken.None);
+        Assert.Equal("idle", status!["state"]?.GetValue<string>());
+        Assert.Equal(0, status["attempt"]?.GetValue<long>());
+        Assert.DoesNotContain(rpc.Calls, c => c.Method == "ocr.spot");
+
+        // Warmup still works afterwards: a fresh start is accepted and completes.
+        // Warmup vẫn chạy sau đó: một lần start mới được chấp nhận và hoàn tất.
+        JsonNode? fresh = await host.WarmupStartAsync(pair, CancellationToken.None);
+        Assert.True(fresh!["accepted"]?.GetValue<bool>());
+        Assert.Equal(1, fresh["attempt"]?.GetValue<long>());
+        JsonNode? ready = await WaitUntilWarmupStatusAsync(host, "ready");
+        Assert.Equal(1, ready["attempt"]?.GetValue<long>());
+    }
+
+    [Fact]
+    public async Task Replace_FailureAfterOcrMutation_RefusesUnreproducibleRollback()
+    {
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult() };
+        rpc.ResultsByMethod["ocr.models.list"] = CatalogResult(("detB", true), ("recB", true));
+        var created = new List<CountingCaptureSource>();
+        await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: opts =>
+            {
+                if (opts.Monitor != 0) throw new ArgumentOutOfRangeException("monitor", "no such display");
+                var source = new CountingCaptureSource();
+                source.Raise(TinyFrame());
+                created.Add(source);
+                return source;
+            });
+
+        // The previous session omitted the ocr block: its effective OCR state is the
+        // sidecar's current pair/config, which no saved spec can re-apply.
+        // Phiên cũ bỏ qua khối ocr: trạng thái OCR hiệu dụng của nó là cặp/cấu hình hiện
+        // tại của sidecar, không spec nào lưu sẵn có thể áp lại.
+        JsonNode? started = await host.StartAsync(StartParams(monitor: 0), CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        CountingCaptureSource first = Assert.Single(created);
+
+        // The replacement carries an ocr pair: models.set succeeds, then the source factory
+        // fails — the sidecar's active pair is now detB/recB.
+        // Replacement mang cặp ocr: models.set thành công, rồi source factory thất bại —
+        // cặp active của sidecar giờ là detB/recB.
+        var replacement = StartParams(monitor: 1);
+        replacement["ocr"] = new JsonObject { ["det"] = "detB", ["rec"] = "recB" };
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.ReplaceAsync(replacement, CancellationToken.None));
+        Assert.Equal(RpcErrorCodes.InternalError, ex.Code);
+        Assert.Contains("capture source unavailable", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("could not be restored", ex.Message, StringComparison.Ordinal);
+
+        // The mutation really happened and the rollback refused: no new source was created,
+        // the old source was disposed exactly once, and the slot is free again.
+        // Mutation đã thật sự xảy ra và rollback đã từ chối: không source mới được tạo,
+        // source cũ dispose đúng một lần, và slot lại tự do.
+        Assert.Equal(1, rpc.Calls.Count(c => c.Method == "ocr.models.set"));
+        Assert.Equal(1, first.DisposeCount);
+        Assert.Equal(1, created.Count);
+        JsonNode? restarted = await host.StartAsync(StartParams(monitor: 0), CancellationToken.None);
+        Assert.True(restarted!["running"]!.GetValue<bool>());
+        await host.StopAsync(null, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Replace_FailureWithExplicitOcrSpec_RestoresEffectiveOcrState()
+    {
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult() };
+        rpc.ResultsByMethod["ocr.models.list"] = CatalogResult(("detA", true), ("recA", true), ("detB", true), ("recB", true));
+        rpc.ResultsByMethod["ocr.config.schema"] = JsonNode.Parse("""{"params":[{"key":"device"}]}""")!;
+        var created = new List<CountingCaptureSource>();
+        await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: opts =>
+            {
+                if (opts.Monitor != 0) throw new ArgumentOutOfRangeException("monitor", "no such display");
+                var source = new CountingCaptureSource();
+                source.Raise(TinyFrame());
+                created.Add(source);
+                return source;
+            });
+
+        // The previous session pinned an explicit pair AND params: re-running its spec
+        // re-applies both (ocr.config.set replaces the whole override map), so the
+        // effective OCR state is reproducible.
+        // Phiên cũ ghim cặp model VÀ params tường minh: chạy lại spec của nó áp lại cả hai
+        // (ocr.config.set thay thế toàn bộ map override), nên trạng thái OCR hiệu dụng tái
+        // tạo được.
+        var oldParams = StartParams(monitor: 0);
+        oldParams["ocr"] = new JsonObject
+        {
+            ["det"] = "detA",
+            ["rec"] = "recA",
+            ["params"] = new JsonObject { ["device"] = "cpu" },
+        };
+        JsonNode? started = await host.StartAsync(oldParams, CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        CountingCaptureSource first = Assert.Single(created);
+
+        // The replacement pins a DIFFERENT pair/params and then fails at the source factory.
+        // Replacement ghim cặp/params KHÁC rồi thất bại ở source factory.
+        var replacement = StartParams(monitor: 1);
+        replacement["ocr"] = new JsonObject
+        {
+            ["det"] = "detB",
+            ["rec"] = "recB",
+            ["params"] = new JsonObject { ["device"] = "cuda" },
+        };
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.ReplaceAsync(replacement, CancellationToken.None));
+        Assert.Equal(RpcErrorCodes.InternalError, ex.Code);
+        Assert.Contains("capture source unavailable", ex.Message, StringComparison.Ordinal);
+        // The rollback reproduced the previous effective state, so it surfaces the original
+        // replacement error instead of a "could not be restored" failure.
+        // Rollback đã tái tạo trạng thái hiệu dụng cũ nên ném lỗi replacement gốc thay vì
+        // báo "could not be restored".
+        Assert.DoesNotContain("could not be restored", ex.Message, StringComparison.Ordinal);
+
+        // Three starts ran (old, replacement, rollback): the LAST config.set carries the old
+        // params and the LAST models.set carries the old pair — the effective OCR state is
+        // restored, not the replacement's.
+        // Ba lần start đã chạy (cũ, replacement, rollback): config.set CUỐI mang params cũ
+        // và models.set CUỐI mang cặp cũ — trạng thái OCR hiệu dụng được khôi phục, không
+        // phải của replacement.
+        Assert.Equal(3, rpc.Calls.Count(c => c.Method == "ocr.config.set"));
+        Assert.Equal(3, rpc.Calls.Count(c => c.Method == "ocr.models.set"));
+        JsonNode? lastConfig = rpc.Calls.Last(c => c.Method == "ocr.config.set").Params;
+        Assert.Equal("cpu", lastConfig!["params"]!["device"]?.GetValue<string>());
+        JsonNode? lastPair = rpc.Calls.Last(c => c.Method == "ocr.models.set").Params;
+        Assert.Equal("detA", lastPair!["det"]?.GetValue<string>());
+        Assert.Equal("recA", lastPair["rec"]?.GetValue<string>());
+
+        Assert.Equal(1, first.DisposeCount);
+        Assert.Equal(2, created.Count);
+        CountingCaptureSource restored = created[1];
+        await WaitUntilAsync(() => restored.IsRunning, "restored session source started");
+        await host.StopAsync(null, CancellationToken.None);
+        Assert.Equal(1, restored.DisposeCount);
+    }
+
+    [Fact]
+    public async Task Replace_FailedPreviewRollback_RestoresPreviewWithoutSidecarWork()
+    {
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult() };
+        rpc.ResultsByMethod["ocr.models.list"] = CatalogResult(("detB", true), ("recB", true));
+        var created = new List<CountingCaptureSource>();
+        await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: opts =>
+            {
+                if (opts.Monitor != 0) throw new ArgumentOutOfRangeException("monitor", "no such display");
+                var source = new CountingCaptureSource();
+                source.Raise(TinyFrame());
+                created.Add(source);
+                return source;
+            });
+
+        // The previous session is preview: it never depends on the sidecar's OCR state.
+        // Phiên cũ là preview: không bao giờ phụ thuộc trạng thái OCR của sidecar.
+        JsonObject previewParams = StartParams(monitor: 0);
+        previewParams["mode"] = "preview";
+        JsonNode? started = await host.StartAsync(previewParams, CancellationToken.None);
+        Assert.Equal("preview", started!["mode"]?.GetValue<string>());
+        Assert.Empty(rpc.Calls);
+        CountingCaptureSource first = Assert.Single(created);
+
+        // A full replacement with an ocr pair mutates the sidecar, then fails at the source
+        // factory. The preview rollback re-runs the old preview spec: no sidecar work.
+        // Một replacement full với cặp ocr mutate sidecar, rồi thất bại ở source factory.
+        // Rollback về preview chạy lại spec preview cũ: không việc gì với sidecar.
+        var replacement = StartParams(monitor: 1);
+        replacement["ocr"] = new JsonObject { ["det"] = "detB", ["rec"] = "recB" };
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.ReplaceAsync(replacement, CancellationToken.None));
+        Assert.Equal(RpcErrorCodes.InternalError, ex.Code);
+        Assert.Contains("capture source unavailable", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("could not be restored", ex.Message, StringComparison.Ordinal);
+
+        // Only the replacement's validation+set ran; the rollback added no sidecar calls.
+        // Chỉ validation+set của replacement chạy; rollback không thêm lời gọi sidecar nào.
+        Assert.Equal(1, rpc.Calls.Count(c => c.Method == "ocr.models.list"));
+        Assert.Equal(1, rpc.Calls.Count(c => c.Method == "ocr.models.set"));
+
+        Assert.Equal(1, first.DisposeCount);
+        Assert.Equal(2, created.Count);
+        CountingCaptureSource restored = created[1];
+        await WaitUntilAsync(() => restored.IsRunning, "restored preview source started");
+        await host.StopAsync(null, CancellationToken.None);
+        Assert.Equal(1, restored.DisposeCount);
+    }
+
+    /// <summary>
+    /// Capture source whose Stop() invokes a test hook, reproducing the race window where
+    /// the capture thread emits one last frame while the session is being stopped.
+    /// Capture source mà Stop() gọi một hook test, tái tạo cửa sổ đua khi luồng chụp phát
+    /// khung hình cuối trong lúc phiên đang bị dừng.
+    /// </summary>
+    private sealed class LateFrameOnStopSource : ICaptureSource
+    {
+        public CaptureTarget Target { get; } = new ScreenTarget(0);
+        public event EventHandler<FrameArrivedEventArgs>? FrameArrived;
+        public bool IsRunning { get; private set; }
+        public int DisposeCount { get; private set; }
+
+        /// <summary>Invoked synchronously inside Stop(); the test emits the late frame there.
+        /// Được gọi đồng bộ bên trong Stop(); test phát khung muộn tại đây.</summary>
+        public Action? OnStop { get; set; }
+
+        public void Start() => IsRunning = true;
+
+        public void Stop()
+        {
+            IsRunning = false;
+            OnStop?.Invoke();
+        }
+
+        public void Dispose()
+        {
+            DisposeCount++;
+            IsRunning = false;
+        }
+
+        /// <summary>Fires a frame regardless of IsRunning, like an in-flight capture-thread
+        /// iteration. Phát khung bất kể IsRunning, giống một vòng lặp luồng capture đang bay.</summary>
+        public void EmitLate(Frame frame) => FrameArrived?.Invoke(this, new FrameArrivedEventArgs(frame));
+    }
+
+    [Fact]
+    public async Task Preview_StopUnsubscribesDrainOnlyAfterSourceStopped()
+    {
+        var source = new LateFrameOnStopSource();
+        var lateFrame = Frame.FromBgra(2, 2, new byte[16]);
+        source.OnStop = () => source.EmitLate(lateFrame);
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() }, RegistryWith(new CountingTranslator()),
+            new JsonRpcServer(), sourceFactory: _ => source);
+
+        JsonObject parameters = StartParams();
+        parameters["mode"] = "preview";
+        JsonNode? started = await host.StartAsync(parameters, CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+
+        // Stop the host: the runner stops the source, whose Stop() hook emits one last frame.
+        // Frame ownership transfers to the handler, so the drain must still be subscribed at
+        // that moment — otherwise the frame leaks (never disposed).
+        // Dừng host: runner dừng source, hook Stop() của source phát một khung cuối.
+        // Quyền sở hữu frame chuyển cho handler, nên drain phải còn được đăng ký đúng lúc
+        // đó — nếu không, frame bị rò rỉ (không bao giờ được dispose).
+        JsonNode? stopped = await host.StopAsync(null, CancellationToken.None);
+        Assert.False(stopped!["running"]?.GetValue<bool>());
+
+        // Frame.Dispose clears Pixels; length 0 proves the drain handler took and disposed it.
+        // Frame.Dispose xóa Pixels; độ dài 0 chứng minh handler drain đã nhận và dispose nó.
+        Assert.Equal(0, lateFrame.Pixels.Length);
+        Assert.Equal(1, source.DisposeCount);
     }
 
     //

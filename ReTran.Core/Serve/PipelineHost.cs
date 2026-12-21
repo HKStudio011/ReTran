@@ -84,6 +84,16 @@ public sealed class PipelineHost : IAsyncDisposable
     private bool _warmupStopFlag;
 
     /// <summary>
+    /// Incremented by every <see cref="CancelWarmup"/> (core.stop). A warmup start captures it
+    /// before its sidecar validation and refuses to create an attempt if a stop completed in
+    /// between, so a late start can never reset the stop or supersede it.
+    /// Tăng bởi mọi <see cref="CancelWarmup"/> (core.stop). Một lần warmup start ghi nhận nó
+    /// trước khi validate với sidecar và từ chối tạo attempt nếu một lệnh dừng hoàn tất giữa
+    /// lúc đó, để lần start muộn không bao giờ reset hay thay thế lệnh dừng.
+    /// </summary>
+    private long _warmupStopGeneration;
+
+    /// <summary>
     /// Creates an orchestrator over the shared sidecar/registry/peer.
     /// Tạo điều phối viên trên sidecar/registry/peer dùng chung.
     /// </summary>
@@ -224,8 +234,12 @@ public sealed class PipelineHost : IAsyncDisposable
     /// <param name="spec">Parsed start spec. Start spec đã parse.</param>
     /// <param name="ct">Caller token, honored on the sidecar/hook preparation calls. Token của
     /// caller, được tôn trọng trên các lời gọi sidecar/hook preparation.</param>
+    /// <param name="ocrLog">Optional mutation log; when supplied, records every sidecar OCR
+    /// mutation this attempt applies so <c>core.session.replace</c> can judge rollback
+    /// reproducibility. Log tùy chọn; khi được cấp, ghi lại mọi mutation OCR sidecar mà lần
+    /// attempt này áp để <c>core.session.replace</c> đánh giá khả năng tái tạo khi rollback.</param>
     /// <returns><c>{"running": true, "mode": ...}</c> for the started session. Cho phiên đã start.</returns>
-    private async Task<JsonNode?> StartSessionAsync(StartSpec spec, CancellationToken ct)
+    private async Task<JsonNode?> StartSessionAsync(StartSpec spec, CancellationToken ct, OcrMutationLog? ocrLog = null)
     {
         bool full = spec.Mode == SessionMode.Full;
 
@@ -294,6 +308,7 @@ public sealed class PipelineHost : IAsyncDisposable
                 }
                 await rpc.CallAsync("ocr.config.set",
                     new JsonObject { ["params"] = filtered, ["deferReload"] = false }, ct);
+                ocrLog?.MarkConfigSet();
             }
 
             // core.start ocr:{det,rec}: verify both models against the sidecar catalog and
@@ -303,7 +318,7 @@ public sealed class PipelineHost : IAsyncDisposable
             // cặp TRƯỚC khi bất kỳ loop (hoặc warmup) nào chạm engine — ocr.models.set của
             // sidecar cố ý bỏ qua bước kiểm tra installed. Chỉ mode full.
             if (full && spec.DetModel is string det && spec.RecModel is string rec)
-                await EnsureOcrPairInstalledAsync(rpc, det, rec, ct);
+                await EnsureOcrPairInstalledAsync(rpc, det, rec, ct, ocrLog);
 
             OverlayAppearance appearance = (spec.Appearance ?? OverlayAppearance.Off)
                 .ValidateWallpaper(spec.WallpaperPath, _stderr);
@@ -574,15 +589,22 @@ public sealed class PipelineHost : IAsyncDisposable
     /// Replaces the running session in place (<c>core.session.replace</c>): acknowledges the old
     /// session's stop, then starts the replacement — the Core process, the sidecar and any loaded
     /// models stay alive. When the replacement fails, the previous session is recreated from its
-    /// saved start spec (a NEW source instance — the old one is disposed; a hook session cannot
-    /// be recreated because its permit is single-use). The original replacement error is rethrown
-    /// after a successful rollback; a failed rollback reports both errors in one clear message.
+    /// saved start spec (a NEW source instance — the old one is disposed) only when its effective
+    /// state is reproducible: preview sessions and explicit ocr specs always are, while a session
+    /// that relied on the sidecar's current OCR state is restored only if the failed replacement
+    /// changed nothing on the sidecar; a hook session can never be recreated (single-use permit).
+    /// Anything unrestorable is reported as one clear error. The original replacement error is
+    /// rethrown after a successful rollback; a failed rollback reports both errors in one
+    /// message.
     /// Thay phiên đang chạy tại chỗ (<c>core.session.replace</c>): xác nhận đã dừng phiên cũ,
     /// rồi chạy phiên thay thế — Core process, sidecar và model đã nạp vẫn sống. Khi replacement
     /// thất bại, phiên cũ được dựng lại từ start spec đã lưu (instance source MỚI — instance cũ
-    /// đã bị dispose; phiên hook không dựng lại được vì permit dùng một lần). Lỗi replacement
-    /// gốc được ném lại sau khi rollback thành công; rollback thất bại báo cả hai lỗi trong một
-    /// thông điệp rõ.
+    /// đã bị dispose) chỉ khi trạng thái hiệu dụng của nó tái tạo được: phiên preview và spec ocr
+    /// tường minh luôn tái tạo được, còn phiên dựa vào trạng thái OCR hiện tại của sidecar chỉ
+    /// khôi phục khi replacement thất bại không đổi gì trên sidecar; phiên hook không bao giờ
+    /// dựng lại được (permit dùng một lần). Thứ gì không tái tạo được đều báo trong một thông
+    /// điệp rõ. Lỗi replacement gốc được ném lại sau khi rollback thành công; rollback thất bại
+    /// báo cả hai lỗi trong một thông điệp.
     /// </summary>
     /// <param name="@params">The same object as <c>core.start</c> (including <c>mode</c>). Cùng
     /// object như <c>core.start</c> (kèm <c>mode</c>).</param>
@@ -606,39 +628,83 @@ public sealed class PipelineHost : IAsyncDisposable
                 "no pipeline session to replace (core.start first).");
         }
 
+        // Records the OCR mutations the replacement attempt applies, so the rollback below can
+        // judge whether the previous effective OCR state is still reproducible.
+        // Ghi lại các mutation OCR mà attempt replacement áp, để rollback bên dưới đánh giá
+        // trạng thái OCR hiệu dụng cũ còn tái tạo được hay không.
+        var mutations = new OcrMutationLog();
+
         try
         {
             await StopSessionAsync(previous, ct);
-            return await StartSessionAsync(spec, ct);
+            return await StartSessionAsync(spec, ct, mutations);
         }
         catch (Exception replaceEx)
         {
             // Rollback: recreate the previous session from its saved spec — never reuse the
-            // disposed source instance (pre-flight ruling). A hook session cannot be recreated
-            // without a fresh single-use permit, so restoration is impossible there.
+            // disposed source instance (pre-flight ruling). Restoration is only possible when
+            // the previous effective state is reproducible (OcrStateReproducible); a hook
+            // session cannot be recreated without a fresh single-use permit.
             // Rollback: dựng lại phiên cũ từ spec đã lưu — không bao giờ dùng lại instance
-            // source đã dispose (ruling pre-flight). Phiên hook không dựng lại được nếu không
-            // có permit mới dùng một lần, nên ở đó không thể khôi phục.
+            // source đã dispose (ruling pre-flight). Chỉ khôi phục được khi trạng thái hiệu
+            // dụng cũ tái tạo được (OcrStateReproducible); phiên hook không dựng lại được
+            // nếu không có permit mới dùng một lần.
             StartSpec? old = previous.Spec;
-            if (old is not null && old.Hook is null)
+            string? unrestorable = null;
+            if (old is null)
+                unrestorable = ".";
+            else if (old.Hook is not null)
+                unrestorable = " (a hook session needs a fresh permit).";
+            else if (!OcrStateReproducible(old, mutations))
+                unrestorable = " (the failed replacement changed the sidecar's OCR state, which the previous session's spec cannot reproduce).";
+
+            if (unrestorable is not null)
             {
-                try
-                {
-                    await StartSessionAsync(old, ct);
-                }
-                catch (Exception rollbackEx)
-                {
-                    throw new RpcMethodException(RpcErrorCodes.InternalError,
-                        $"session replace failed: {replaceEx.Message}; "
-                        + $"previous session could not be restored: {rollbackEx.Message}");
-                }
-                throw replaceEx; // Replacement failed, but the previous session runs again.
-                // Replacement thất bại, nhưng phiên cũ đã chạy lại.
+                throw new RpcMethodException(RpcErrorCodes.InternalError,
+                    $"session replace failed: {replaceEx.Message}; previous session could not be restored{unrestorable}");
             }
-            throw new RpcMethodException(RpcErrorCodes.InternalError,
-                $"session replace failed: {replaceEx.Message}; previous session could not be restored"
-                + (old?.Hook is not null ? " (a hook session needs a fresh permit)." : "."));
+
+            try
+            {
+                await StartSessionAsync(old, ct);
+            }
+            catch (Exception rollbackEx)
+            {
+                throw new RpcMethodException(RpcErrorCodes.InternalError,
+                    $"session replace failed: {replaceEx.Message}; "
+                    + $"previous session could not be restored: {rollbackEx.Message}");
+            }
+            throw replaceEx; // Replacement failed, but the previous session runs again.
+            // Replacement thất bại, nhưng phiên cũ đã chạy lại.
         }
+    }
+
+    /// <summary>
+    /// Tells whether re-running the previous session's saved spec reproduces its effective OCR
+    /// state after a failed replacement: a preview session never depends on the sidecar; an
+    /// explicit pair is re-set and explicit params re-replace the whole override map on re-run
+    /// (the sidecar's <c>ocr.config.set</c> replaces the entire map, it is not a patch); a spec
+    /// that relied on the sidecar's current state is only safe when the failed replacement
+    /// applied no OCR mutation at all.
+    /// Cho biết việc chạy lại spec đã lưu của phiên cũ tái tạo được trạng thái OCR hiệu dụng
+    /// sau một replacement thất bại hay không: phiên preview không phụ thuộc sidecar; cặp
+    /// tường minh được set lại và params tường minh thay thế lại toàn bộ map override khi chạy
+    /// lại (<c>ocr.config.set</c> của sidecar thay cả map, không phải vá từng key); spec dựa
+    /// vào trạng thái hiện tại của sidecar chỉ an toàn khi replacement thất bại không áp bất
+    /// kỳ mutation OCR nào.
+    /// </summary>
+    private static bool OcrStateReproducible(StartSpec old, OcrMutationLog mutations)
+    {
+        if (old.Mode == SessionMode.Preview) return true;
+        // Pair axis: an explicit pair is re-set by the re-run; otherwise the sidecar's active
+        // pair must be untouched by the failed replacement.
+        // Trục cặp: cặp tường minh được set lại khi chạy lại; nếu không, cặp active của
+        // sidecar không được replacement thất bại đụng tới.
+        bool pair = old.DetModel is not null || !mutations.PairSet;
+        // Config axis: explicit params re-replace the whole map; otherwise it must be untouched.
+        // Trục cấu hình: params tường minh thay lại toàn bộ map; nếu không, map không được đụng tới.
+        bool config = old.OcrParams is not null || !mutations.ConfigSet;
+        return pair && config;
     }
 
     /// <summary>
@@ -1174,6 +1240,9 @@ public sealed class PipelineHost : IAsyncDisposable
     /// <param name="det">Requested det model name. Tên model det được yêu cầu.</param>
     /// <param name="rec">Requested rec model name. Tên model rec được yêu cầu.</param>
     /// <param name="ct">Caller token, honored on both sidecar calls. Token của caller, được tôn trọng trên cả hai lời gọi sidecar.</param>
+    /// <param name="log">Optional mutation log; marks <see cref="OcrMutationLog.PairSet"/> once
+    /// <c>ocr.models.set</c> succeeded. Log mutation tùy chọn; đánh dấu
+    /// <see cref="OcrMutationLog.PairSet"/> khi <c>ocr.models.set</c> thành công.</param>
     /// <exception cref="RpcMethodException">
     /// -32603 (<c>ocr-model-missing: {det}/{rec}</c>) when either name is absent from the
     /// catalog or reported as not installed — thrown before any loop starts.
@@ -1181,13 +1250,14 @@ public sealed class PipelineHost : IAsyncDisposable
     /// hoặc được báo là chưa cài — ném trước khi loop nào chạy.
     /// </exception>
     private static async Task EnsureOcrPairInstalledAsync(
-        ISidecarRpc rpc, string det, string rec, CancellationToken ct)
+        ISidecarRpc rpc, string det, string rec, CancellationToken ct, OcrMutationLog? log = null)
     {
         JsonNode? listed = await rpc.CallAsync("ocr.models.list", null, ct);
         JsonNode? catalog = listed?["catalog"];
         if (!IsModelInstalledInCatalog(catalog, det) || !IsModelInstalledInCatalog(catalog, rec))
             throw new RpcMethodException(RpcErrorCodes.InternalError, $"ocr-model-missing: {det}/{rec}");
         await rpc.CallAsync("ocr.models.set", new JsonObject { ["det"] = det, ["rec"] = rec }, ct);
+        log?.MarkPairSet();
     }
 
     /// <summary>
@@ -1278,8 +1348,12 @@ public sealed class PipelineHost : IAsyncDisposable
     /// <c>{det, rec}</c> chứa hai tên model trong catalog.</param>
     /// <param name="ct">Caller token, honored on the validation calls. Token của caller, được
     /// tôn trọng trên các lời gọi kiểm tra.</param>
-    /// <returns><c>{"accepted": true, "attempt": N}</c> — N is the monotonic generation. Attempt
-    /// là generation tăng đơn điệu.</returns>
+    /// <returns><c>{"accepted": true, "attempt": N}</c> — N is the monotonic generation; a
+    /// <c>core.stop</c> that completed during the pair validation reports
+    /// <c>{"accepted": false, "attempt": N}</c> and starts nothing (the caller may retry).
+    /// Attempt là generation tăng đơn điệu; một <c>core.stop</c> hoàn tất trong lúc kiểm tra
+    /// cặp model báo <c>{"accepted": false, "attempt": N}</c> và không start gì (caller có
+    /// thể thử lại).</returns>
     /// <exception cref="RpcMethodException">
     /// -32602 on malformed params; -32603 when the sidecar is unavailable or the pair is not
     /// installed (<c>ocr-model-missing</c>).
@@ -1297,8 +1371,13 @@ public sealed class PipelineHost : IAsyncDisposable
             "sidecar not available (python/venv missing or spawn failed).");
 
         string pairKey = det + "|" + rec;
+        long stopGeneration;
         lock (_warmupSync)
         {
+            // Capture the stop generation before any sidecar I/O (see the post-validation
+            // check below). Ghi nhận generation lệnh dừng trước mọi I/O sidecar (xem phép
+            // kiểm tra sau validation bên dưới).
+            stopGeneration = _warmupStopGeneration;
             // Idempotent for the active (loading) pair: same attempt, no second spot.
             // Idempotent với cặp đang active (loading): cùng attempt, không spot lần hai.
             if (_warmupState == "loading" && string.Equals(_warmupPair, pairKey, StringComparison.Ordinal))
@@ -1319,6 +1398,15 @@ public sealed class PipelineHost : IAsyncDisposable
             // chiếm slot loading trong lúc lời gọi này chờ catalog.
             if (_warmupState == "loading" && string.Equals(_warmupPair, pairKey, StringComparison.Ordinal))
                 return new JsonObject { ["accepted"] = true, ["attempt"] = _warmupAttempt };
+
+            // A core.stop that completed during the validation above wins: do NOT reset the
+            // stop flag and do NOT start an attempt after the stop — report the request as
+            // not accepted so the caller can retry against the new runtime state.
+            // Một core.stop hoàn tất trong lúc validation ở trên đã thắng: KHÔNG reset cờ
+            // dừng và KHÔNG start attempt sau lệnh dừng — báo yêu cầu chưa được chấp nhận
+            // để caller thử lại theo trạng thái runtime mới.
+            if (_warmupStopGeneration != stopGeneration)
+                return new JsonObject { ["accepted"] = false, ["attempt"] = _warmupAttempt };
 
             // Supersede any previous attempt; its completion is ignored by generation.
             // Thay thế attempt trước đó; completion của nó bị bỏ qua theo generation.
@@ -1383,23 +1471,58 @@ public sealed class PipelineHost : IAsyncDisposable
     {
         try
         {
-            // Re-check cancellation around the call: a task that starts after core.stop, or a
-            // call whose response raced the cancellation, must never report ready over the
-            // idle state stop already wrote (Task.WaitAsync's completed-task fast path would
-            // otherwise mask the cancel).
-            // Kiểm tra lại lệnh hủy quanh lời gọi: task bắt đầu sau core.stop, hoặc lời gọi có
-            // phản hồi đua với lệnh hủy, không bao giờ được báo ready đè lên state idle mà stop
-            // đã ghi (đường tắt tác vụ đã hoàn của Task.WaitAsync sẽ che lệnh hủy).
+            // Skip the sidecar entirely when the cancellation already landed before this
+            // task started.
+            // Bỏ qua sidecar hoàn toàn khi lệnh hủy đã rơi xuống trước khi task bắt đầu.
             cts.Token.ThrowIfCancellationRequested();
             await rpc.CallAsync("ocr.spot", new JsonObject { ["image"] = WarmupImageBase64 }, cts.Token);
-            cts.Token.ThrowIfCancellationRequested();
-            CompleteWarmup(attempt, "ready", null);
+            // Publication goes through CompleteWarmup, which re-checks cancellation under the
+            // warmup lock: a completed spot can never report ready over the idle state that
+            // core.stop already wrote (Task.WaitAsync's completed-task fast path would
+            // otherwise mask a cancel landing between the call and the publication).
+            // Việc công bố đi qua CompleteWarmup, kiểm tra lại lệnh hủy dưới lock warmup:
+            // spot đã hoàn không bao giờ được báo ready đè lên state idle mà core.stop đã
+            // ghi (đường tắt tác vụ đã hoàn của Task.WaitAsync sẽ che lệnh hủy rơi xuống
+            // giữa lời gọi và lúc công bố).
+            CompleteWarmup(attempt, cts, "ready", null);
         }
         catch (OperationCanceledException)
         {
-            lock (_warmupSync)
+            CompleteWarmup(attempt, cts, "idle", null);
+        }
+        catch (Exception ex)
+        {
+            _stderr.WriteLine($"warn: sidecar warmup failed: {ex.Message}");
+            CompleteWarmup(attempt, cts, "error", ex.Message);
+        }
+        finally
+        {
+            cts.Dispose(); // The host catches ObjectDisposedException on later cancels.
+            // Host bắt ObjectDisposedException nếu hủy muộn hơn.
+        }
+    }
+
+    /// <summary>
+    /// Publishes one attempt's outcome under the warmup lock, re-checking cancellation right
+    /// there: publication is serialized with <see cref="CancelWarmup"/> and the supersede
+    /// path, so a stop (or the attempt's own timeout) that landed before the publication wins,
+    /// and a completed warmup can never write <c>ready</c> over the <c>idle</c> state
+    /// core.stop already wrote. Completions of a superseded attempt are ignored by generation.
+    /// Công bố kết quả một attempt dưới lock warmup, kiểm tra lại lệnh hủy ngay tại đó: việc
+    /// công bố được tuần tự hoá với <see cref="CancelWarmup"/> và đường thay thế, nên lệnh
+    /// dừng (hoặc timeout của chính attempt) rơi xuống trước lúc công bố sẽ thắng, và warmup
+    /// đã hoàn không bao giờ ghi <c>ready</c> đè lên state <c>idle</c> mà core.stop đã ghi.
+    /// Completion của attempt bị thay thế bị bỏ qua theo generation.
+    /// </summary>
+    private void CompleteWarmup(long attempt, CancellationTokenSource cts, string state, string? error)
+    {
+        lock (_warmupSync)
+        {
+            if (_warmupAttempt != attempt) return; // Superseded — ignore. / Bị thay thế — bỏ qua.
+            if (cts.IsCancellationRequested)
             {
-                if (_warmupAttempt != attempt) return; // Superseded — ignore. / Bị thay thế — bỏ qua.
+                // Cancellation won the race: core.stop → idle, the attempt's own timeout → error.
+                // Lệnh hủy thắng cuộc đua: core.stop → idle, timeout của chính attempt → error.
                 if (_warmupStopFlag)
                 {
                     _warmupState = "idle";
@@ -1410,29 +1533,8 @@ public sealed class PipelineHost : IAsyncDisposable
                     _warmupState = "error";
                     _warmupError = $"warmup timed out after {WarmupTimeout.TotalSeconds:0} seconds.";
                 }
+                return;
             }
-        }
-        catch (Exception ex)
-        {
-            _stderr.WriteLine($"warn: sidecar warmup failed: {ex.Message}");
-            CompleteWarmup(attempt, "error", ex.Message);
-        }
-        finally
-        {
-            cts.Dispose(); // The host catches ObjectDisposedException on later cancels.
-            // Host bắt ObjectDisposedException nếu hủy muộn hơn.
-        }
-    }
-
-    /// <summary>
-    /// Writes the warmup state for <paramref name="attempt"/> unless a newer attempt already
-    /// owns the state. Ghi state warmup cho attempt, trừ khi attempt mới hơn đã sở hữu state.
-    /// </summary>
-    private void CompleteWarmup(long attempt, string state, string? error)
-    {
-        lock (_warmupSync)
-        {
-            if (_warmupAttempt != attempt) return;
             _warmupState = state;
             _warmupError = error;
         }
@@ -1451,6 +1553,11 @@ public sealed class PipelineHost : IAsyncDisposable
         lock (_warmupSync)
         {
             _warmupStopFlag = true;
+            // Bump the stop generation so a warmup.start whose validation is still in flight
+            // refuses to create an attempt (see WarmupStartAsync).
+            // Tăng generation lệnh dừng để một warmup.start còn đang validation từ chối tạo
+            // attempt (xem WarmupStartAsync).
+            _warmupStopGeneration++;
             try
             {
                 _warmupCts?.Cancel();
@@ -1548,14 +1655,16 @@ public sealed class PipelineHost : IAsyncDisposable
         }
         finally
         {
-            try
-            {
-                session.Source.FrameArrived -= onPreviewFrame;
-            }
-            catch (Exception ex)
-            {
-                _stderr.WriteLine($"warn: preview frame unsubscribe failed: {ex.Message}");
-            }
+            // Stop the source BEFORE unsubscribing the drain: FrameArrived is raised from the
+            // capture thread and Stop() joins it, so once Stop returns no further frames can
+            // arrive. The old order (unsubscribe → stop) orphaned any frame the still-running
+            // thread emitted in between — ownership had already transferred to a handler that
+            // was gone, leaking the frame. Each cleanup step stays individually guarded.
+            // Dừng source TRƯỚC khi gỡ đăng ký drain: FrameArrived được phát từ luồng capture
+            // và Stop() chờ luồng đó thoát, nên khi Stop trả về không còn khung nào phát
+            // thêm. Thứ tự cũ (gỡ đăng ký → dừng) bỏ rơi mọi khung mà luồng vẫn đang chạy
+            // phát trong giữa — quyền sở hữu đã chuyển cho một handler không còn tồn tại,
+            // làm rò rỉ khung. Mỗi bước dọn vẫn được bảo vệ riêng lẻ.
             try
             {
                 session.Source.Stop();
@@ -1563,6 +1672,14 @@ public sealed class PipelineHost : IAsyncDisposable
             catch (InvalidOperationException)
             {
                 // never started / already stopped. chưa từng chạy / đã dừng
+            }
+            try
+            {
+                session.Source.FrameArrived -= onPreviewFrame;
+            }
+            catch (Exception ex)
+            {
+                _stderr.WriteLine($"warn: preview frame unsubscribe failed: {ex.Message}");
             }
             // Cancel so the annotation loop also ends when the preview session ends on its own.
             // Hủy để vòng ghi chú cũng kết thúc khi phiên preview tự kết thúc.
@@ -1868,6 +1985,32 @@ public sealed class PipelineHost : IAsyncDisposable
         if (value.TryGetValue(out long l)) { result = l; return true; }
         if (value.TryGetValue(out float f)) { result = f; return true; }
         return false;
+    }
+
+    /// <summary>
+    /// Records which sidecar OCR mutations a start attempt applied, so
+    /// <c>core.session.replace</c> can decide whether a failed replacement still lets the
+    /// previous session's effective OCR state be reproduced. Only ReplaceAsync supplies one;
+    /// it is written by the starting call before the failure surfaces and read right after.
+    /// Ghi lại những mutation OCR sidecar mà một lần start đã áp, để
+    /// <c>core.session.replace</c> quyết định replacement thất bại còn cho phép tái tạo
+    /// trạng thái OCR hiệu dụng của phiên cũ hay không. Chỉ ReplaceAsync cấp một log; nó được
+    /// phía lần start ghi trước khi lỗi xuất hiện và được đọc ngay sau đó.
+    /// </summary>
+    private sealed class OcrMutationLog
+    {
+        /// <summary>An <c>ocr.config.set</c> call succeeded — the sidecar's override map was
+        /// replaced. Một lời gọi <c>ocr.config.set</c> đã thành công — map override của
+        /// sidecar bị thay thế.</summary>
+        public bool ConfigSet { get; private set; }
+
+        /// <summary>An <c>ocr.models.set</c> call succeeded — the active pair changed.
+        /// Một lời gọi <c>ocr.models.set</c> đã thành công — cặp active đã đổi.</summary>
+        public bool PairSet { get; private set; }
+
+        public void MarkConfigSet() => ConfigSet = true;
+
+        public void MarkPairSet() => PairSet = true;
     }
 
     /// <summary>
