@@ -59,7 +59,7 @@ Stateless sampling logic plus a bounded per-track style cache:
 
 ## Tasks
 
-### T006 — Measurement baseline and threshold evidence
+### Task T006: Measurement baseline and threshold evidence
 
 **Files:**
 - Create: `ReTran.Tests/Perf/ResultStabilityHarness.cs`
@@ -84,7 +84,7 @@ Run the harness and record: per-axis box delta min/p50/p95/max, duplicate-text c
 
 Commit harness/evidence only, e.g. `test(results): measure OCR box jitter baseline`.
 
-### T007 — Stabilizer and Core composer seam
+### Task T007: Stabilizer and Core composer seam
 
 **Files:**
 - Create: `ReTran.Core/Serve/Results/ResultFrameComposer.cs`
@@ -128,7 +128,7 @@ Run the new tests plus `TranslateCycleSinkTests`, `OcrLoopCliTests` and `Pipelin
 
 Commit only T007 files, e.g. `feat(core): stabilize result boxes across frames`.
 
-### T008 — Game style sampling and setting
+### Task T008: Game style sampling and setting
 
 **Files:**
 - Create: `ReTran.Core/Serve/Results/GameResultStyleSampler.cs`
@@ -173,7 +173,7 @@ Run sampler, settings, sink and controller contract tests.
 
 Commit only T008 files, e.g. `feat(results): sample game-matched result colors`.
 
-### T009 — Full-cover rendering on all surfaces
+### Task T009: Full-cover rendering on all surfaces
 
 **Files:**
 - Modify: `ReTran.Core/Serve/FrameAnnotator.cs`
@@ -218,7 +218,7 @@ Run all listed .NET and Node renderer tests.
 
 Commit only T009 files, including regenerated `wwwroot/build`, e.g. `feat(results): cover source text with stable result boxes`.
 
-### T010 — Release 2 parity and performance gate
+### Task T010: Release 2 parity and performance gate
 
 **Files:**
 - Modify: `Docs/performance.md`

@@ -56,7 +56,7 @@ Existing `StartAsync(SourceSelection, ct)` remains as the compatibility full-ses
 
 ## Tasks
 
-### T001 — Core preview, warmup and replace session
+### Task T001: Core preview, warmup and replace session
 
 **Files:**
 - Modify: `ReTran.Core/Serve/PipelineHost.cs`
@@ -112,7 +112,7 @@ dotnet test --project "ReTran.Tests/ReTran.Tests.csproj" --filter-class "LlmStar
 
 Commit only T001 files with a message such as `feat(core): add preview sessions and runtime replacement`.
 
-### T002 — App runtime state owner and actions
+### Task T002: App runtime state owner and actions
 
 **Files:**
 - Create: `ReTran.UI/Contracts/PipelineRuntimeState.cs`
@@ -165,7 +165,7 @@ Run `PipelineControllerTests` plus existing overlay/update stopper tests that co
 
 Commit only T002 files, e.g. `feat(app): add shared runtime lifecycle state`.
 
-### T003 — Home controls and source replacement
+### Task T003: Home controls and source replacement
 
 **Files:**
 - Modify: `ReTran.UI/Components/Pages/Home.razor`
@@ -202,7 +202,7 @@ Run UI contract tests, then exercise Start → preview → Run → Pause → sou
 
 Commit only T003 files, e.g. `feat(ui): drive Home from shared runtime state`.
 
-### T004 — Floating menu and tray synchronization
+### Task T004: Floating menu and tray synchronization
 
 **Files:**
 - Modify: `ReTran.App/Services/FloatingMenu/FloatingMenuService.cs`
@@ -246,7 +246,7 @@ Run the four test classes, then verify menu and Home show the same phase after a
 
 Commit only T004 files, e.g. `feat(menu): share runtime controls across surfaces`.
 
-### T005 — Release 1 verification gate
+### Task T005: Release 1 verification gate
 
 **Files:**
 - Modify: `Docs/performance.md` only if a measured runtime change affects documented numbers

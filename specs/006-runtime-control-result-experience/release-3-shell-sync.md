@@ -8,7 +8,7 @@
 
 ## Tasks
 
-### T011 — Immediate quick settings and shared state
+### Task T011: Immediate quick settings and shared state
 
 **Files:**
 - Modify: `ReTran.App/Services/FloatingMenu/FloatingMenuService.cs`
@@ -50,7 +50,7 @@ Run the listed tests. Then change each quick setting while preview/full are runn
 
 Commit only T011 files, e.g. `feat(menu): apply quick settings in place`.
 
-### T012 — Root-level toast stacking
+### Task T012: Root-level toast stacking
 
 **Files:**
 - Modify: `ReTran.UI/Components/Layout/MainLayout.razor`
@@ -84,7 +84,7 @@ Open Settings and Profiles, trigger an error toast, then trigger LLM startup/set
 
 Commit only T012 files, e.g. `fix(ui): render toasts above shell modals`.
 
-### T013 — Translation cache/profiles UI synchronization
+### Task T013: Translation cache/profiles UI synchronization
 
 **Files:**
 - Modify: `ReTran.UI/Components/Shared/ProfilesPanel.razor`
@@ -120,7 +120,7 @@ Run profile tests and open Profiles from the topbar while Settings is closed/ope
 
 Commit only T013 files, e.g. `feat(ui): align cache profiles with current shell`.
 
-### T014 — Final verification and release readiness
+### Task T014: Final verification and release readiness
 
 **Files:**
 - Modify: `Docs/performance.md` only if Release 3 changes a measured path
