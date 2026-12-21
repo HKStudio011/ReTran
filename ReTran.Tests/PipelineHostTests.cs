@@ -44,6 +44,14 @@ public class PipelineHostTests
         public Dictionary<string, Exception> ThrowByMethod { get; } = new(StringComparer.Ordinal);
 
         /// <summary>
+        /// Optional gate an <c>ocr.spot</c> call must pass before answering; lets a test hold a
+        /// warmup in <c>loading</c> and observe its cancellation.
+        /// Kệ tùy chọn mà lời gọi <c>ocr.spot</c> phải đi qua trước khi trả lời; cho test giữ
+        /// warmup ở trạng thái <c>loading</c> và quan sát việc hủy của nó.
+        /// </summary>
+        public TaskCompletionSource? SpotGate { get; set; }
+
+        /// <summary>
         /// Every call in arrival order (method + params), written from the loop, the warmup and
         /// the test thread, read while they run.
         /// Mọi lời gọi theo thứ tự đến (method + params), ghi từ loop, warmup và luồng
@@ -53,13 +61,71 @@ public class PipelineHostTests
 
         public Action<string>? Called { get; set; }
 
-        public Task<JsonNode?> CallAsync(string method, JsonNode? @params, CancellationToken ct)
+        public async Task<JsonNode?> CallAsync(string method, JsonNode? @params, CancellationToken ct)
         {
             Calls.Enqueue((method, @params));
             Called?.Invoke(method);
+            if (method == "ocr.spot" && SpotGate is { } gate)
+            {
+                // Model the real transport faithfully: SidecarProcess.CallAsync throws on a
+                // pre-cancelled token (its _writeLock.WaitAsync(ct)) and cancels a waiting
+                // call — Task.WaitAsync's completed-task fast path must never mask a cancel.
+                // Mô phỏng trung thực transport thật: SidecarProcess.CallAsync ném với token
+                // đã hủy sẵn (qua _writeLock.WaitAsync(ct)) và hủy lời gọi đang chờ — đường
+                // tắt tác vụ đã hoàn của Task.WaitAsync không được che lệnh hủy.
+                ct.ThrowIfCancellationRequested();
+                await gate.Task.WaitAsync(ct);
+            }
             if (ThrowByMethod.TryGetValue(method, out Exception? perMethod)) throw perMethod;
             if (Throw is not null) throw Throw;
-            return Task.FromResult(ResultsByMethod.TryGetValue(method, out JsonNode? result) ? result : NextResult);
+            return ResultsByMethod.TryGetValue(method, out JsonNode? result) ? result : NextResult;
+        }
+    }
+
+    /// <summary>
+    /// Capture source with stop/dispose counters, so replace tests can assert the old session's
+    /// source was stopped and disposed exactly once (and that rollback builds a NEW instance
+    /// instead of reusing the disposed one).
+    /// Capture source kèm bộ đếm stop/dispose, để test replace assert được source của phiên cũ
+    /// đã dừng và dispose đúng một lần (và rollback phải dựng instance MỚI thay vì dùng lại
+    /// instance đã dispose).
+    /// </summary>
+    private sealed class CountingCaptureSource : ICaptureSource
+    {
+        private readonly Queue<Frame> _pending = new();
+        private int _disposeCount;
+
+        public CaptureTarget Target { get; } = new ScreenTarget(0);
+        public event EventHandler<FrameArrivedEventArgs>? FrameArrived;
+        public bool IsRunning { get; private set; }
+        public int DisposeCount => Volatile.Read(ref _disposeCount);
+        public int StopCount { get; private set; }
+
+        public void Start()
+        {
+            IsRunning = true;
+            while (_pending.Count > 0)
+                FrameArrived?.Invoke(this, new FrameArrivedEventArgs(_pending.Dequeue()));
+        }
+
+        public void Stop()
+        {
+            IsRunning = false;
+            StopCount++;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Increment(ref _disposeCount) != 1) return;
+            IsRunning = false;
+            while (_pending.Count > 0) _pending.Dequeue().Dispose();
+        }
+
+        /// <summary>Queues (pre-Start) or raises a frame. Xếp hàng (trước Start) hoặc phát frame.</summary>
+        public void Raise(Frame frame)
+        {
+            if (IsRunning) FrameArrived?.Invoke(this, new FrameArrivedEventArgs(frame));
+            else _pending.Enqueue(frame);
         }
     }
 
@@ -1528,6 +1594,498 @@ public class PipelineHostTests
 
         JsonNode? stopped = await host.StopAsync(null, CancellationToken.None);
         Assert.False(stopped!["running"]!.GetValue<bool>());
+    }
+
+    //
+    // core.start mode — "preview" captures + annotates without touching OCR; "full" (the
+    // default) keeps the legacy capture/OCR/translate behaviour and the response reports the
+    // effective mode. Spec 006 Release 1 (T001).
+    // core.start mode — "preview" chỉ capture + ghi chú, không đụng OCR; "full" (mặc định)
+    // giữ hành vi capture/OCR/dịch cũ và phản hồi báo mode hiệu dụng. Spec 006 Release 1 (T001).
+    //
+
+    [Fact]
+    public async Task Start_PreviewMode_CapturesAndAnnotates_WithoutOcrSpot()
+    {
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult() };
+        await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), peer.Server, sources,
+            annotator: new FakeAnnotator(), previewMapName: UniquePreviewMapName("preview"));
+
+        JsonObject parameters = StartParams();
+        parameters["mode"] = "preview";
+        JsonNode? started = await host.StartAsync(parameters, CancellationToken.None);
+
+        Assert.True(started!["running"]!.GetValue<bool>());
+        Assert.Equal("preview", started?["mode"]?.GetValue<string>());
+
+        // The queued frame flows through the annotation loop: frame.annotated must arrive.
+        // Khung xếp hàng đi qua vòng ghi chú: phải nhận được frame.annotated.
+        await WaitUntilAsync(() => NotificationsOf(peer, "frame.annotated").Count >= 1,
+            "preview frame.annotated");
+
+        // Preview never touches OCR: no spot, no model/catalog/config calls at all.
+        // Preview không đụng OCR: không spot, không gọi model/catalog/config gì cả.
+        Assert.DoesNotContain(rpc.Calls, c => c.Method == "ocr.spot");
+        Assert.DoesNotContain(rpc.Calls, c => c.Method.StartsWith("ocr.", StringComparison.Ordinal));
+        Assert.True(sources[^1].IsRunning);
+        await host.StopAsync(null, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Start_PreviewMode_EmitsNoFrameTranslated()
+    {
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        var translator = new CountingTranslator();
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult("HELLO") };
+        await using var host = CreateHost(rpc, RegistryWith(translator), peer.Server, sources,
+            annotator: new FakeAnnotator(), previewMapName: UniquePreviewMapName("preview-no-translate"));
+
+        JsonObject parameters = StartParams();
+        parameters["mode"] = "preview";
+        JsonNode? started = await host.StartAsync(parameters, CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+
+        // Keep the session alive with fresh frames so a buggy translation cycle would land.
+        // Giữ phiên sống với các khung mới để chu kỳ dịch lỗi (nếu có) sẽ kịp xuất hiện.
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+        await WaitUntilAsync(() => NotificationsOf(peer, "frame.annotated").Count >= 1,
+            "preview annotation activity");
+        await Task.Delay(500, TestContext.Current.CancellationToken);
+
+        Assert.Empty(NotificationsOf(peer, "frame.translated"));
+        Assert.Equal(0, translator.Calls);
+        Assert.DoesNotContain(peer.Transport.OutSnapshot(), line =>
+            JsonRpc.ParseLine(line)?["method"]?.GetValue<string>() == "translate.request_cache");
+        Assert.DoesNotContain(rpc.Calls, c => c.Method == "ocr.spot");
+        await host.StopAsync(null, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Start_FullModeRemainsDefaultAndCompatible()
+    {
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        var translator = new CountingTranslator();
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult("HELLO") };
+        await using var host = CreateHost(rpc, RegistryWith(translator), peer.Server, sources);
+
+        // No "mode" key at all: the legacy payload must keep working exactly as before,
+        // and the response now reports the effective mode.
+        // Không có key "mode": payload cũ phải chạy nguyên như trước, và phản hồi giờ báo
+        // mode hiệu dụng.
+        JsonNode? started = await host.StartAsync(StartParams(), CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        Assert.Equal("full", started?["mode"]?.GetValue<string>());
+
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+        await WaitUntilAsync(() => translator.Calls >= 1, "full-mode translation");
+        await WaitUntilAsync(() => NotificationsOf(peer, "frame.translated").Count >= 1,
+            "full-mode frame.translated");
+
+        // An explicit "full" behaves the same as the omitted default.
+        // "full" tường minh hành xử giống default khi bỏ trống.
+        await host.StopAsync(null, CancellationToken.None);
+        JsonObject explicitFull = StartParams();
+        explicitFull["mode"] = "full";
+        started = await host.StartAsync(explicitFull, CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        Assert.Equal("full", started["mode"]?.GetValue<string>());
+        await host.StopAsync(null, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Start_UnknownMode_InvalidParams()
+    {
+        var rpc = new FakeSidecarRpc();
+        await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: _ => new FakeCaptureSource());
+
+        JsonObject notAString = StartParams();
+        notAString["mode"] = 7;
+        var ex1 = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.StartAsync(notAString, CancellationToken.None));
+        Assert.Equal(RpcErrorCodes.InvalidParams, ex1.Code);
+        Assert.Contains("mode", ex1.Message, StringComparison.Ordinal);
+
+        JsonObject unknown = StartParams();
+        unknown["mode"] = "bogus";
+        var ex2 = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.StartAsync(unknown, CancellationToken.None));
+        Assert.Equal(RpcErrorCodes.InvalidParams, ex2.Code);
+        Assert.Contains("mode", ex2.Message, StringComparison.Ordinal);
+
+        // A rejected mode never touched the sidecar and left no session behind.
+        // Mode bị chặn không đụng sidecar và không để lại phiên nào.
+        Assert.Empty(rpc.Calls);
+        JsonNode? restarted = await host.StartAsync(StartParams(), CancellationToken.None);
+        Assert.True(restarted!["running"]!.GetValue<bool>());
+        await host.StopAsync(null, CancellationToken.None);
+    }
+
+    //
+    // core.session.replace — in-place session replacement (spec 006 Release 1): the Core
+    // process and the sidecar peer are kept; the old session is stopped and disposed, and a
+    // failed replacement rolls back by RECREATING the previous session (never reusing a
+    // disposed source); a hook session cannot be rolled back (single-use permit) and must
+    // report a clear error.
+    // core.session.replace — thay phiên tại chỗ (spec 006 Release 1): giữ Core process và
+    // sidecar peer; phiên cũ được dừng và dispose; replacement thất bại thì rollback bằng
+    // cách DỰNG LẠI phiên cũ (không bao giờ dùng lại source đã dispose); phiên hook không
+    // rollback được (permit dùng một lần) và phải báo lỗi rõ.
+    //
+
+    [Fact]
+    public async Task Replace_ModeFullToPreview_KeepsCoreProcessAndStopsOldSession()
+    {
+        await using var peer = new Peer();
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult("HELLO") };
+        var created = new List<CountingCaptureSource>();
+        await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), peer.Server,
+            sourceFactory: _ =>
+            {
+                var source = new CountingCaptureSource();
+                source.Raise(TinyFrame());
+                created.Add(source);
+                return source;
+            },
+            annotator: new FakeAnnotator(), previewMapName: UniquePreviewMapName("replace-full-preview"));
+
+        JsonNode? started = await host.StartAsync(StartParams(), CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        Assert.Equal("full", started["mode"]?.GetValue<string>());
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        await WaitUntilAsync(() => rpc.Calls.Any(c => c.Method == "ocr.spot"), "warmup spot");
+        CountingCaptureSource old = Assert.Single(created);
+        int sidecarCallsBefore = rpc.Calls.Count;
+
+        JsonObject replacement = StartParams();
+        replacement["mode"] = "preview";
+        JsonNode? replaced = await host.ReplaceAsync(replacement, CancellationToken.None);
+
+        Assert.True(replaced!["running"]!.GetValue<bool>());
+        Assert.Equal("preview", replaced["mode"]?.GetValue<string>());
+
+        // The old session was acknowledged-stopped: its source stopped and disposed exactly once.
+        // Phiên cũ đã được dừng: source của nó dừng và dispose đúng một lần.
+        Assert.Equal(1, old.DisposeCount);
+        Assert.False(old.IsRunning);
+        Assert.True(old.StopCount >= 1);
+
+        // Core process/sidecar identity kept: the same host object and the same sidecar peer
+        // served both sessions, and the preview replacement made no sidecar call at all.
+        // Giữ danh tính Core process/sidecar: cùng host và cùng sidecar peer phục vụ cả hai
+        // phiên, và lần thay sang preview không gọi sidecar gì cả.
+        Assert.Equal(sidecarCallsBefore, rpc.Calls.Count);
+
+        // The new preview session annotates fresh frames (its seq restarts at 1).
+        // Phiên preview mới ghi chú các khung mới (seq của nó bắt đầu lại từ 1).
+        Assert.Equal(2, created.Count);
+        CountingCaptureSource previewSource = created[^1];
+        int annotatedBefore = NotificationsOf(peer, "frame.annotated").Count;
+        previewSource.Raise(TinyFrame());
+        await WaitUntilAsync(() => NotificationsOf(peer, "frame.annotated").Count > annotatedBefore,
+            "replaced preview frame.annotated");
+        Assert.True(previewSource.IsRunning);
+        await host.StopAsync(null, CancellationToken.None);
+        Assert.Equal(1, previewSource.DisposeCount);
+    }
+
+    [Fact]
+    public async Task Replace_ModePreviewToFull_ReusesReadyLlmHost()
+    {
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult("HELLO") };
+        int llmBuilds = 0;
+        var llmTranslator = new CountingTranslator();
+        await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), peer.Server, sources,
+            llmFactory: _ =>
+            {
+                llmBuilds++;
+                return llmTranslator;
+            });
+
+        JsonObject LlmParams(string mode)
+        {
+            JsonObject p = StartParams(provider: "llm");
+            ((JsonObject)p["translate"]!)["llm"] = new JsonObject
+            {
+                ["mode"] = "api",
+                ["baseUrl"] = "http://llm.test/v1",
+            };
+            p["mode"] = mode;
+            return p;
+        }
+
+        // Preview parses the translate block (the factory builds the translator once) but the
+        // session itself never touches the sidecar.
+        // Preview parse khối translate (factory dựng translator một lần) nhưng bản thân phiên
+        // không đụng sidecar.
+        JsonNode? started = await host.StartAsync(LlmParams("preview"), CancellationToken.None);
+        Assert.Equal("preview", started!["mode"]?.GetValue<string>());
+        Assert.Equal(1, llmBuilds);
+        Assert.Empty(rpc.Calls);
+
+        // The replacement to full reuses the same Core process and sidecar peer. In production
+        // the shared llama-server host is resolved lazily inside the factory-built translator
+        // and only core.stop stops it — a replacement never signals that stop. What the host
+        // pins here: the factory is asked exactly once per session start (no extra resolution
+        // churn) and the full session serves translations through the LLM translator.
+        // Lần thay sang full dùng lại cùng Core process và sidecar peer. Trong production,
+        // host llama-server dùng chung được resolve lười bên trong translator do factory dựng
+        // và chỉ core.stop mới dừng nó — replacement không bao giờ ra tín hiệu dừng đó. Điều
+        // được ghim ở đây: factory được hỏi đúng một lần mỗi lần start phiên (không resolve
+        // thừa) và phiên full phục vụ bản dịch qua translator LLM.
+        JsonNode? replaced = await host.ReplaceAsync(LlmParams("full"), CancellationToken.None);
+        Assert.True(replaced!["running"]!.GetValue<bool>());
+        Assert.Equal("full", replaced["mode"]?.GetValue<string>());
+        Assert.Equal(2, llmBuilds);
+
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(TinyFrame());
+        await WaitUntilAsync(() => llmTranslator.Calls >= 1, "LLM translation after replace");
+        sources[^1].Raise(TinyFrame()); // next cycle re-emits boxes with the stored translation
+        // Chu kỳ kế tiếp emit lại box kèm bản dịch đã lưu
+        await WaitUntilAsync(() => NotificationsOf(peer, "frame.translated")
+                .Any(n => n?["boxes"] is JsonArray boxes && boxes.Count > 0
+                    && boxes[0]?["translated"]?.GetValue<string>() == "vi:HELLO"),
+            "translated box on the wire after replace");
+        await host.StopAsync(null, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Replace_Failure_DoesNotLeaveTwoSessions()
+    {
+        await using var peer = new Peer();
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult() };
+        var created = new List<CountingCaptureSource>();
+        await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), peer.Server,
+            sourceFactory: opts =>
+            {
+                if (opts.Monitor != 0) throw new ArgumentOutOfRangeException("monitor", "no such display");
+                var source = new CountingCaptureSource();
+                source.Raise(TinyFrame());
+                created.Add(source);
+                return source;
+            });
+
+        JsonNode? started = await host.StartAsync(StartParams(monitor: 0), CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        CountingCaptureSource first = Assert.Single(created);
+
+        // The replacement target cannot be opened: the start fails after the old session was
+        // already stopped.
+        // Đích thay thế không mở được: lần start thất bại sau khi phiên cũ đã dừng.
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.ReplaceAsync(StartParams(monitor: 1), CancellationToken.None));
+        Assert.Equal(RpcErrorCodes.InternalError, ex.Code);
+        Assert.Contains("capture source unavailable", ex.Message, StringComparison.Ordinal);
+        // Rollback succeeded, so the original replacement error surfaces verbatim.
+        // Rollback thành công nên lỗi replacement gốc được ném nguyên văn.
+        Assert.DoesNotContain("could not be restored", ex.Message, StringComparison.Ordinal);
+
+        // Rollback recreated the previous (monitor 0) session from its saved spec — a NEW
+        // source instance, never the disposed one — and the slot holds exactly one session.
+        // Rollback đã dựng lại phiên cũ (monitor 0) từ spec đã lưu — một instance source
+        // MỚI, không phải instance đã dispose — và slot chỉ giữ đúng một phiên.
+        Assert.Equal(1, first.DisposeCount);
+        Assert.Equal(2, created.Count);
+        CountingCaptureSource restored = created[1];
+        await WaitUntilAsync(() => restored.IsRunning, "restored session source started");
+
+        // Exactly one session: a fresh core.start is refused with "already running".
+        // Đúng một phiên: core.start mới bị chặn với "already running".
+        var slotEx = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.StartAsync(StartParams(monitor: 0), CancellationToken.None));
+        Assert.Equal(RpcErrorCodes.InvalidRequest, slotEx.Code);
+
+        // The restored session is fully usable: frames translate again.
+        // Phiên khôi phục dùng được hoàn toàn: khung hình lại được dịch.
+        restored.Raise(TinyFrame());
+        await WaitUntilAsync(() => NotificationsOf(peer, "frame.translated").Count >= 1,
+            "restored session translation cycle");
+        await host.StopAsync(null, CancellationToken.None);
+        Assert.Equal(1, restored.DisposeCount);
+    }
+
+    [Fact]
+    public async Task Replace_HookPreviousSession_RestoreImpossible_ReportsClearError()
+    {
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult() };
+        var target = new HookTarget(123, 0x123);
+        var prepared = new PreparedHookSource(target);
+        int preparedCalls = 0;
+        await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: opts =>
+            {
+                if (opts.Monitor != 0) throw new ArgumentOutOfRangeException("monitor", "no such display");
+                return new FakeCaptureSource();
+            },
+            preparedHookFactory: (_, _, _, _) =>
+            {
+                preparedCalls++;
+                return Task.FromResult<ICaptureSource>(prepared);
+            });
+
+        JsonNode? started = await host.StartAsync(
+            HookStartParams(target.ProcessId, target.Hwnd), CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        await WaitUntilAsync(() => prepared.StartCount == 1, "hook source start");
+        Assert.Equal(1, prepared.StartCount);
+
+        // A hook session cannot be recreated: its permit is single-use, so the rollback path
+        // must refuse and report a clear error instead of re-binding the consumed permit or
+        // reusing the disposed source.
+        // Phiên hook không thể dựng lại: permit dùng một lần, nên đường rollback phải từ chối
+        // và báo lỗi rõ thay vì bind lại permit đã tiêu thụ hay dùng source đã dispose.
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.ReplaceAsync(StartParams(monitor: 1), CancellationToken.None));
+        Assert.Equal(RpcErrorCodes.InternalError, ex.Code);
+        Assert.Contains("could not be restored", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("permit", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(1, preparedCalls); // rollback never re-bound the consumed permit
+        // Rollback không bao giờ bind lại permit đã tiêu thụ
+        Assert.Equal(1, prepared.DisposeCount);
+
+        // No session survives the failed replacement: a fresh start works again.
+        // Không còn phiên nào sống sót sau lần replace thất bại: start mới chạy lại được.
+        JsonNode? restarted = await host.StartAsync(StartParams(monitor: 0), CancellationToken.None);
+        Assert.True(restarted!["running"]!.GetValue<bool>());
+        await host.StopAsync(null, CancellationToken.None);
+    }
+
+    //
+    // core.warmup.start / core.warmup.status — explicit OCR warmup readiness with a monotonic
+    // generation, idempotent for the active (loading) pair, error reporting, and cancellation
+    // on core.stop (spec 006 Release 1).
+    // core.warmup.start / core.warmup.status — warmup OCR tường minh với generation tăng đơn
+    // điệu, idempotent với cặp đang load, báo lỗi, và bị hủy bởi core.stop (spec 006 Release 1).
+    //
+
+    /// <summary>
+    /// Polls <c>core.warmup.status</c> until its state matches, or fails after the deadline.
+    /// Poll <c>core.warmup.status</c> tới khi state khớp, hoặc thất bại sau khi hết hạn.
+    /// </summary>
+    private static async Task<JsonNode> WaitUntilWarmupStatusAsync(
+        PipelineHost host, string state, int timeoutMs = 10_000)
+    {
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        JsonNode? status = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            status = await host.WarmupStatusAsync(CancellationToken.None);
+            if (status?["state"]?.GetValue<string>() == state) return status;
+            await Task.Delay(50);
+        }
+        Assert.Fail($"timed out waiting for warmup state {state}");
+        return status!;
+    }
+
+    [Fact]
+    public async Task Warmup_StartIsIdempotentForActivePair_StatusBecomesReady()
+    {
+        var rpc = new FakeSidecarRpc { NextResult = SpotResult() };
+        rpc.ResultsByMethod["ocr.models.list"] = CatalogResult(("detA", true), ("recA", true));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rpc.SpotGate = gate;
+        await using var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: _ => new FakeCaptureSource());
+
+        // Before any start: idle with attempt 0.
+        // Trước mọi lần start: idle với attempt 0.
+        JsonNode? initial = await host.WarmupStatusAsync(CancellationToken.None);
+        Assert.Equal("idle", initial!["state"]?.GetValue<string>());
+        Assert.Equal(0, initial["attempt"]?.GetValue<long>());
+        Assert.Null(initial["error"]);
+
+        JsonNode? first = await host.WarmupStartAsync(
+            new JsonObject { ["det"] = "detA", ["rec"] = "recA" }, CancellationToken.None);
+        Assert.True(first!["accepted"]?.GetValue<bool>());
+        Assert.Equal(1, first["attempt"]?.GetValue<long>());
+
+        JsonNode? loading = await WaitUntilWarmupStatusAsync(host, "loading");
+        Assert.Equal(1, loading["attempt"]?.GetValue<long>());
+        Assert.Null(loading["error"]);
+
+        // The pair was validated against the catalog and set before the warmup spot.
+        // Cặp model đã được kiểm tra với catalog và set trước spot warmup.
+        Assert.Equal(1, rpc.Calls.Count(c => c.Method == "ocr.models.list"));
+        Assert.Equal(1, rpc.Calls.Count(c => c.Method == "ocr.models.set"));
+        // The spot itself is issued by the background warmup task: wait for the real call
+        // instead of assuming the synchronous "loading" state implies it started (full-suite
+        // CPU contention can delay the task).
+        // Bản thân spot do task warmup nền phát: chờ lời gọi thật thay vì giả định state
+        // "loading" (đặt đồng bộ) hàm ý task đã bắt đầu (CPU contention của full-suite có
+        // thể làm task chậm).
+        await WaitUntilAsync(() => rpc.Calls.Any(c => c.Method == "ocr.spot"), "warmup ocr.spot started");
+        Assert.Equal(1, rpc.Calls.Count(c => c.Method == "ocr.spot"));
+
+        // Second start for the same ACTIVE pair: idempotent — same attempt, no second spot.
+        // Lần start thứ hai cho cặp ĐANG active: idempotent — cùng attempt, không spot lần hai.
+        JsonNode? second = await host.WarmupStartAsync(
+            new JsonObject { ["det"] = "detA", ["rec"] = "recA" }, CancellationToken.None);
+        Assert.True(second!["accepted"]?.GetValue<bool>());
+        Assert.Equal(1, second["attempt"]?.GetValue<long>());
+        Assert.Equal(1, rpc.Calls.Count(c => c.Method == "ocr.spot"));
+
+        gate.SetResult();
+        JsonNode? ready = await WaitUntilWarmupStatusAsync(host, "ready");
+        Assert.Equal(1, ready["attempt"]?.GetValue<long>());
+        Assert.Null(ready["error"]);
+        Assert.Equal(1, rpc.Calls.Count(c => c.Method == "ocr.spot"));
+    }
+
+    [Fact]
+    public async Task Warmup_ErrorIsReportedAndStopCancelsIt()
+    {
+        // Part 1 — a failing spot is reported as state "error" with the message.
+        // Phần 1 — spot lỗi được báo thành state "error" kèm thông điệp.
+        var stderr = new StringWriter();
+        var rpc = new FakeSidecarRpc();
+        rpc.ResultsByMethod["ocr.models.list"] = CatalogResult(("detA", true), ("recA", true));
+        rpc.ThrowByMethod["ocr.spot"] = new InvalidOperationException("boom");
+        await using (var host = CreateHost(rpc, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            stderr: stderr, sourceFactory: _ => new FakeCaptureSource()))
+        {
+            JsonNode? accepted = await host.WarmupStartAsync(
+                new JsonObject { ["det"] = "detA", ["rec"] = "recA" }, CancellationToken.None);
+            Assert.True(accepted!["accepted"]?.GetValue<bool>());
+
+            JsonNode? errored = await WaitUntilWarmupStatusAsync(host, "error");
+            Assert.Equal(1, errored["attempt"]?.GetValue<long>());
+            Assert.Contains("boom", errored["error"]?.GetValue<string>(), StringComparison.Ordinal);
+            Assert.Contains("sidecar warmup failed", stderr.ToString(), StringComparison.Ordinal);
+        }
+
+        // Part 2 — core.stop cancels a warmup that is still loading; the state goes back to
+        // idle and the cancelled task never overwrites it afterwards.
+        // Phần 2 — core.stop hủy warmup còn đang loading; state về idle và task đã hủy không
+        // ghi đè lại sau đó.
+        var rpc2 = new FakeSidecarRpc { NextResult = SpotResult() };
+        rpc2.ResultsByMethod["ocr.models.list"] = CatalogResult(("detA", true), ("recA", true));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rpc2.SpotGate = gate;
+        await using var host2 = CreateHost(rpc2, RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: _ => new FakeCaptureSource());
+        JsonNode? accepted2 = await host2.WarmupStartAsync(
+            new JsonObject { ["det"] = "detA", ["rec"] = "recA" }, CancellationToken.None);
+        Assert.Equal(1, accepted2!["attempt"]?.GetValue<long>());
+        await WaitUntilWarmupStatusAsync(host2, "loading");
+
+        JsonNode? stopped = await host2.StopAsync(null, CancellationToken.None);
+        Assert.False(stopped!["running"]?.GetValue<bool>());
+        Assert.Equal("idle", (await host2.WarmupStatusAsync(CancellationToken.None))!["state"]?.GetValue<string>());
+
+        gate.SetResult(); // too late — the warmup task already observed cancellation
+        // Quá muộn — task warmup đã thấy lệnh hủy
+        await Task.Delay(300, TestContext.Current.CancellationToken);
+        Assert.Equal("idle", (await host2.WarmupStatusAsync(CancellationToken.None))!["state"]?.GetValue<string>());
     }
 
     //

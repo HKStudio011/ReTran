@@ -14,16 +14,20 @@ using ReTran.Core.Translate;
 
 /// <summary>
 /// Serve-mode orchestrator: implements the <c>core.start</c> / <c>core.stop</c> /
-/// <c>core.list_sources</c> contract (spec §3.1), runs one <see cref="OcrLoop"/> session at a
-/// time in the background, pushes <c>pipeline.state {running, reason}</c> notifications when the
+/// <c>core.list_sources</c> contract (spec §3.1) plus <c>core.session.replace</c> and
+/// <c>core.warmup.start</c>/<c>core.warmup.status</c> (spec 006 Release 1), runs one session at a
+/// time in the background — a full <see cref="OcrLoop"/> session or a capture+annotation-only
+/// <c>preview</c> session — pushes <c>pipeline.state {running, reason}</c> notifications when the
 /// loop dies on its own (spec §3.3), and — when a frame annotator is configured — publishes each
 /// annotated JPEG into the preview shared memory (<see cref="PreviewProtocol.MapName"/>) and emits
 /// the slim <c>frame.annotated {seq,w,h}</c> notification that tells the App to read it.
 /// Điều phối viên serve mode: cung cấp hợp đồng <c>core.start</c> / <c>core.stop</c> /
-/// <c>core.list_sources</c> (spec §3.1), chạy nền mỗi phiên <see cref="OcrLoop"/> một lần tại một
-/// thời điểm, đẩy thông báo <c>pipeline.state {running, reason}</c> khi loop tự chết (spec §3.3),
-/// và — khi có bộ ghi chú khung — xuất bản từng JPEG đã ghi chú vào shared memory preview
-/// (<see cref="PreviewProtocol.MapName"/>) rồi emit thông báo gọn <c>frame.annotated {seq,w,h}</c>
+/// <c>core.list_sources</c> (spec §3.1) cùng <c>core.session.replace</c> và
+/// <c>core.warmup.start</c>/<c>core.warmup.status</c> (spec 006 Release 1), chạy nền mỗi phiên
+/// một lần tại một thời điểm — phiên <see cref="OcrLoop"/> đầy đủ hoặc phiên <c>preview</c> chỉ
+/// capture + ghi chú — đẩy thông báo <c>pipeline.state {running, reason}</c> khi loop tự chết
+/// (spec §3.3), và — khi có bộ ghi chú khung — xuất bản từng JPEG đã ghi chú vào shared memory
+/// preview (<see cref="PreviewProtocol.MapName"/>) rồi emit thông báo gọn <c>frame.annotated {seq,w,h}</c>
 /// báo cho App đọc nó.
 /// </summary>
 /// <remarks>
@@ -58,6 +62,26 @@ public sealed class PipelineHost : IAsyncDisposable
     private readonly string? _ocrShmName;
 
     private Session? _session;
+
+    /// <summary>Upper bound for one explicit warmup attempt (the first spot also carries the
+    /// one-time model load). Giới hạn trên cho một attempt warmup tường minh (spot đầu còn gánh
+    /// lần nạp model một lần).</summary>
+    private static readonly TimeSpan WarmupTimeout = TimeSpan.FromMinutes(5);
+
+    // Explicit-warmup state machine (core.warmup.start/status), guarded by _warmupSync: a
+    // monotonic attempt generation, the last state, the pair key, the failure message, the
+    // cancellation source of the running attempt, and the stop flag that tells a cancellation
+    // caused by core.stop from the attempt's own timeout.
+    // Machine trạng thái warmup tường minh (core.warmup.start/status), bảo vệ bởi _warmupSync:
+    // generation attempt tăng đơn điệu, state cuối, key cặp model, thông điệp lỗi, token hủy
+    // của attempt đang chạy, và cờ stop phân biệt lệnh hủy do core.stop với timeout của attempt.
+    private readonly object _warmupSync = new();
+    private long _warmupAttempt;
+    private string _warmupState = "idle";
+    private string? _warmupPair;
+    private string? _warmupError;
+    private CancellationTokenSource? _warmupCts;
+    private bool _warmupStopFlag;
 
     /// <summary>
     /// Creates an orchestrator over the shared sidecar/registry/peer.
@@ -137,27 +161,35 @@ public sealed class PipelineHost : IAsyncDisposable
     /// Starts one pipeline session (<c>core.start</c>): validates params, binds/prepares an
     /// authorized hook source before OCR mutation when requested, applies the requested OCR engine
     /// params (schema-filtered) and model pair, opens the capture source, launches the loops, then
-    /// fires one fire-and-forget warmup spot.
+    /// fires one fire-and-forget warmup spot. <c>mode: "preview"</c> skips every OCR step (no
+    /// pipeline, no sink, no sidecar call, no warmup) and runs a capture+annotation-only session;
+    /// the default <c>"full"</c> keeps the legacy behaviour. The response reports the effective
+    /// mode (spec 006 Release 1).
     /// Khởi động một phiên pipeline (<c>core.start</c>): kiểm tra tham số, bind/prepare hook source
     /// được cấp phép trước OCR mutation khi được yêu cầu, áp tham số engine (lọc theo schema) và cặp
     /// model OCR, mở capture source, chạy các loop, rồi bắn một warmup spot fire-and-forget.
+    /// <c>mode: "preview"</c> bỏ qua mọi bước OCR (không pipeline, không sink, không gọi sidecar,
+    /// không warmup) và chạy phiên chỉ capture + ghi chú; mặc định <c>"full"</c> giữ hành vi cũ.
+    /// Phản hồi báo mode hiệu dụng (spec 006 Release 1).
     /// </summary>
     /// <param name="@params">
     /// <c>{source:{kind:"screen",monitor}|{kind:"window",hwnd}|{kind:"hook",processId,hwnd,permit}, translate:{provider,src,dst},
-    /// ocr?:{det,rec,params,mergeLines?,mergeGapRatio?,mergeHeightRatio?,mergeOverlapRatio?},
+    /// mode?, ocr?:{det,rec,params,mergeLines?,mergeGapRatio?,mergeHeightRatio?,mergeOverlapRatio?},
     /// ocrFps?, captureFps?, overlay?:{cornerTicks?}}</c> — missing fps values fall
     /// back to <see cref="CoreConfig"/> defaults; a missing <c>ocr</c> keeps the sidecar's
     /// current pair and engine config (no <c>ocr.models.*</c>/<c>ocr.config.set</c> call); a
     /// missing merge threshold keeps the shipped default (0.6 / 1.35 / 0.5). A missing overlay
     /// flag defaults to <see langword="true"/>; a present flag must be a JSON boolean.
+    /// <c>mode</c> is <c>"full"</c> (default) or <c>"preview"</c>; JSON null counts as absent.
     /// Tham số theo hợp đồng spec §3.1 — fps thiếu thì lấy default từ
     /// <see cref="CoreConfig"/>; thiếu <c>ocr</c> thì giữ cặp model và cấu hình engine hiện
     /// tại của sidecar (không gọi <c>ocr.models.*</c>/<c>ocr.config.set</c>); thiếu ngưỡng gộp
     /// thì giữ mặc định gốc (0.6 / 1.35 / 0.5). Cờ overlay thiếu mặc định là
     /// <see langword="true"/>; nếu có thì phải là boolean JSON.
+    /// <c>mode</c> là <c>"full"</c> (mặc định) hoặc <c>"preview"</c>; JSON null được tính là thiếu.
     /// </param>
     /// <param name="ct">Caller token; the session runs on its own token. Token của caller; phiên chạy bằng token riêng.</param>
-    /// <returns><c>{"running": true}</c>. Kết quả <c>{"running": true}</c>.</returns>
+    /// <returns><c>{"running": true, "mode": "full"|"preview"}</c>. Kết quả <c>{"running": true, "mode": "full"|"preview"}</c>.</returns>
     /// <exception cref="RpcMethodException">
     /// -32602 on malformed params or unknown provider, including an
     /// <c>ocr.merge*Ratio</c> that is not a number or sits outside its spec-K2 range; -32600 when
@@ -172,6 +204,30 @@ public sealed class PipelineHost : IAsyncDisposable
     public async Task<JsonNode?> StartAsync(JsonNode? @params, CancellationToken ct)
     {
         StartSpec spec = ParseStart(@params);
+        return await StartSessionAsync(spec, ct);
+    }
+
+    /// <summary>
+    /// Shared start body for <c>core.start</c> and <c>core.session.replace</c>: claims the slot,
+    /// prepares the source (hook permit binding included), applies OCR mutations in full mode
+    /// only, launches the session loops, and fires the legacy fire-and-forget warmup in full
+    /// mode. Preview mode creates no <see cref="OcrPipeline"/>/<see cref="TranslateCycleSink"/>
+    /// and touches no sidecar method at all. On any failure the half-started session (or the
+    /// prepared hook source) is torn down before the error surfaces.
+    /// Thân start dùng chung cho <c>core.start</c> và <c>core.session.replace</c>: chiếm slot,
+    /// chuẩn bị source (kèm bind permit hook), chỉ áp các mutation OCR ở mode full, chạy các
+    /// loop của phiên và bắn warmup fire-and-forget cũ ở mode full. Mode preview không tạo
+    /// <see cref="OcrPipeline"/>/<see cref="TranslateCycleSink"/> và không đụng method sidecar
+    /// nào. Khi thất bại, phiên nửa vời (hoặc hook source đã prepare) bị dỡ trước khi lỗi
+    /// được ném ra.
+    /// </summary>
+    /// <param name="spec">Parsed start spec. Start spec đã parse.</param>
+    /// <param name="ct">Caller token, honored on the sidecar/hook preparation calls. Token của
+    /// caller, được tôn trọng trên các lời gọi sidecar/hook preparation.</param>
+    /// <returns><c>{"running": true, "mode": ...}</c> for the started session. Cho phiên đã start.</returns>
+    private async Task<JsonNode?> StartSessionAsync(StartSpec spec, CancellationToken ct)
+    {
+        bool full = spec.Mode == SessionMode.Full;
 
         // Cheap state gates first, in the same order as before (-32600 running, then
         // -32603 sidecar); the lock is then dropped because the ocr.models.* calls below
@@ -222,10 +278,12 @@ public sealed class PipelineHost : IAsyncDisposable
             // schema — unknown keys are dropped with a warning (a hand-edited settings.json must
             // not break Start) — and apply them before the model pair is switched, so the session
             // this core.start launches runs with exactly the requested configuration.
+            // Full mode only: a preview session never touches the sidecar (spec 006 Release 1).
             // core.start ocr.params: lọc tham số engine yêu cầu theo schema sidecar — key lạ bị bỏ
             // kèm cảnh báo (settings.json sửa tay không được làm hỏng lần Start) — và áp chúng
             // trước khi chuyển cặp model, để phiên mà core.start này chạy đúng cấu hình yêu cầu.
-            if (spec.OcrParams is JsonObject requested)
+            // Chỉ mode full: phiên preview không đụng sidecar (spec 006 Release 1).
+            if (full && spec.OcrParams is JsonObject requested)
             {
                 HashSet<string> allowed = await LoadOcrSchemaKeysAsync(rpc, ct);
                 var filtered = new JsonObject();
@@ -240,11 +298,11 @@ public sealed class PipelineHost : IAsyncDisposable
 
             // core.start ocr:{det,rec}: verify both models against the sidecar catalog and
             // switch the pair BEFORE any loop (or warmup) can touch the engine — the sidecar's
-            // ocr.models.set deliberately skips the installed check.
+            // ocr.models.set deliberately skips the installed check. Full mode only.
             // core.start ocr:{det,rec}: kiểm tra cả hai model với catalog sidecar và chuyển
             // cặp TRƯỚC khi bất kỳ loop (hoặc warmup) nào chạm engine — ocr.models.set của
-            // sidecar cố ý bỏ qua bước kiểm tra installed.
-            if (spec.DetModel is string det && spec.RecModel is string rec)
+            // sidecar cố ý bỏ qua bước kiểm tra installed. Chỉ mode full.
+            if (full && spec.DetModel is string det && spec.RecModel is string rec)
                 await EnsureOcrPairInstalledAsync(rpc, det, rec, ct);
 
             OverlayAppearance appearance = (spec.Appearance ?? OverlayAppearance.Off)
@@ -281,17 +339,33 @@ public sealed class PipelineHost : IAsyncDisposable
                     }
                 }
 
-                string context = spec.Hook is { } hookTarget
-                    ? ContextKey.FromProcess(hookTarget.ProcessId)
-                    : spec.UseWindow
-                        ? ContextKey.FromHwnd(spec.Hwnd)
-                        : ContextKey.FromMonitor(spec.Monitor);
-                var pipeline = new OcrPipeline(rpc, new OcrDiff(), spec.MergeLines, spec.Merge);
                 var snapshot = new AnnotationSnapshot();
-                var sink = new TranslateCycleSink(context, spec.Src, spec.Dst, spec.Translator,
-                    new JsonRpcCacheChannel(_server), _server, _stderr, snapshot, spec.CornerTicks, appearance);
 
-                var session = new Session(source, snapshot, trackAnnotatedFrames: _annotator is not null);
+                // Preview creates no OCR pipeline and no cycle sink: it captures and annotates
+                // only, and touches no sidecar method (spec 006 Release 1). Source creation,
+                // failure subscription, the annotation handler and cleanup stay shared.
+                // Preview không tạo OCR pipeline và không có cycle sink: chỉ capture và ghi
+                // chú, không đụng method sidecar nào (spec 006 Release 1). Việc tạo source,
+                // đăng ký lỗi, handler ghi chú và dọn dẹp vẫn dùng chung.
+                OcrPipeline? pipeline = null;
+                ICycleSink? sink = null;
+                if (full)
+                {
+                    string context = spec.Hook is { } hookTarget
+                        ? ContextKey.FromProcess(hookTarget.ProcessId)
+                        : spec.UseWindow
+                            ? ContextKey.FromHwnd(spec.Hwnd)
+                            : ContextKey.FromMonitor(spec.Monitor);
+                    pipeline = new OcrPipeline(rpc, new OcrDiff(), spec.MergeLines, spec.Merge);
+                    sink = new TranslateCycleSink(context, spec.Src, spec.Dst, spec.Translator,
+                        new JsonRpcCacheChannel(_server), _server, _stderr, snapshot, spec.CornerTicks, appearance);
+                }
+
+                var session = new Session(source, snapshot, trackAnnotatedFrames: _annotator is not null)
+                {
+                    Spec = spec, // kept so core.session.replace can recreate this session on rollback
+                    // Được giữ để core.session.replace có thể dựng lại phiên này khi rollback
+                };
                 startingSession = session;
                 _session = session;
 
@@ -342,17 +416,21 @@ public sealed class PipelineHost : IAsyncDisposable
                     session.AnnotLoop = Task.Run(() => AnnotateLoopAsync(session, annotator, annotToken));
                 }
 
-                session.Loop = Task.Run(() => RunSessionAsync(session, spec.ToOptions(), pipeline, sink));
+                session.Loop = full
+                    ? Task.Run(() => RunSessionAsync(session, spec.ToOptions(), pipeline!, sink!))
+                    : Task.Run(() => RunPreviewSessionAsync(session));
             }
 
             // Fire-and-forget warmup AFTER the loops start (and after ocr.models.set when a
             // pair was provided): the first real frame then pays only inference time, not the
             // one-time model load. Never blocks core.start, never crashes the process.
+            // Full mode only — a preview session must not invoke OCR at all (spec 006).
             // Warmup fire-and-forget SAU khi các loop chạy (và sau ocr.models.set khi có
-            // cặp model): khung thật đầu tiên khi đó chỉ trả thởi gian suy luận, không phải
+            // cặp model): khung thật đầu tiên khi đó chỉ trả thời gian suy luận, không phải
             // lần nạp model. Không bao giờ chặn core.start, không làm crash tiến trình.
-            WarmUpSidecar(rpc);
-            return new JsonObject { ["running"] = true };
+            // Chỉ mode full — phiên preview không được gọi OCR (spec 006).
+            if (full) WarmUpSidecar(rpc);
+            return new JsonObject { ["running"] = true, ["mode"] = spec.ModeName };
         }
         catch
         {
@@ -394,80 +472,173 @@ public sealed class PipelineHost : IAsyncDisposable
     /// <returns><c>{"running": false}</c>. Kết quả <c>{"running": false}</c>.</returns>
     public async Task<JsonNode?> StopAsync(JsonNode? @params, CancellationToken ct)
     {
+        // core.stop cancels an in-flight explicit warmup too; a loading attempt reports idle.
+        // A replacement (core.session.replace) deliberately does NOT cancel warmup — the loaded
+        // models stay ready for the replacement session.
+        // core.stop cũng hủy warmup tường minh đang chạy; attempt đang loading báo idle.
+        // Một lần thay thế (core.session.replace) cố ý KHÔNG hủy warmup — model đã nạp vẫn
+        // sẵn sàng cho phiên thay thế.
+        CancelWarmup();
+
         Session? session;
         lock (_sync)
         {
             session = _session;
-            if (session is not null)
-            {
-                // Set before cancel (so the completion path stays silent) and cancel under the
-                // lock so it cannot race EndSession's Cts.Dispose.
-                // Đặt trước khi hủy (đường kết thúc giữ im) và hủy dưới lock để không đua với
-                // Cts.Dispose của EndSession.
-                session.StopRequested = true;
-                try
-                {
-                    session.Cts.Cancel();
-                }
-                catch (ObjectDisposedException)
-                {
-                    // loop already ended and disposed its own CTS. loop đã kết thúc và tự dispose CTS.
-                }
-            }
         }
 
         if (session is not null)
         {
-            if (session.Loop is Task loop)
-            {
-                try
-                {
-                    await loop.WaitAsync(StopTimeout, ct);
-                }
-                catch (TimeoutException)
-                {
-                    _stderr.WriteLine($"warn: pipeline loop did not stop within {StopTimeout.TotalSeconds:0}s.");
-                }
-                catch (OperationCanceledException)
-                {
-                    // caller cancelled the wait — the stop itself is best-effort. caller hủy lượt chờ — stop vẫn best-effort.
-                }
-                catch (Exception ex)
-                {
-                    _stderr.WriteLine($"warn: pipeline stop failed: {ex.Message}");
-                }
-            }
-
-            if (session.AnnotLoop is Task annotLoop)
-            {
-                // The annotation loop exits within one tick after cancellation; bound the wait so
-                // a stuck notify cannot hang core.stop. Vòng ghi chú thoát trong một tick sau khi
-                // hủy; giới chờ để notify kẹt không thể treo core.stop.
-                try
-                {
-                    await annotLoop.WaitAsync(StopTimeout, ct);
-                }
-                catch (TimeoutException)
-                {
-                    _stderr.WriteLine($"warn: annotation loop did not stop within {StopTimeout.TotalSeconds:0}s.");
-                }
-                catch (OperationCanceledException)
-                {
-                    // caller cancelled the wait — the stop itself is best-effort. caller hủy lượt chờ — stop vẫn best-effort.
-                }
-                catch (Exception ex)
-                {
-                    _stderr.WriteLine($"warn: annotation loop stop failed: {ex.Message}");
-                }
-            }
-
-            DisposeSourceOnce(session);
-            lock (_sync)
-            {
-                if (ReferenceEquals(_session, session)) _session = null;
-            }
+            await StopSessionAsync(session, ct);
         }
         return new JsonObject { ["running"] = false };
+    }
+
+    /// <summary>
+    /// Stops one session: marks it stop-requested (so the completion path stays silent), cancels
+    /// its token, waits (bounded) for the OCR/preview loop and the annotation loop, disposes the
+    /// capture source once and clears the slot. Used by <c>core.stop</c> and by
+    /// <c>core.session.replace</c> for the old session.
+    /// Dừng một phiên: đánh dấu yêu cầu dừng (đường kết thúc giữ im), hủy token, chờ (có giới
+    /// hạn) loop OCR/preview và vòng ghi chú, dispose capture source đúng một lần và xóa slot.
+    /// Được dùng bởi <c>core.stop</c> và bởi <c>core.session.replace</c> cho phiên cũ.
+    /// </summary>
+    /// <param name="session">The session to stop. Phiên cần dừng.</param>
+    /// <param name="ct">Token used to cancel the bounded loop waits. Token hủy các lượt chờ loop có giới hạn.</param>
+    private async Task StopSessionAsync(Session session, CancellationToken ct)
+    {
+        // Set before cancel (so the completion path stays silent). The cancel races
+        // EndSession's Cts.Dispose benignly: a disposed CTS is caught below.
+        // Đặt trước khi hủy (đường kết thúc giữ im). Việc hủy đua bất tử với Cts.Dispose của
+        // EndSession: CTS đã dispose được bắt bên dưới.
+        session.StopRequested = true;
+        try
+        {
+            session.Cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // loop already ended and disposed its own CTS. loop đã kết thúc và tự dispose CTS.
+        }
+
+        if (session.Loop is Task loop)
+        {
+            try
+            {
+                await loop.WaitAsync(StopTimeout, ct);
+            }
+            catch (TimeoutException)
+            {
+                _stderr.WriteLine($"warn: pipeline loop did not stop within {StopTimeout.TotalSeconds:0}s.");
+            }
+            catch (OperationCanceledException)
+            {
+                // caller cancelled the wait — the stop itself is best-effort. caller hủy lượt chờ — stop vẫn best-effort.
+            }
+            catch (Exception ex)
+            {
+                _stderr.WriteLine($"warn: pipeline stop failed: {ex.Message}");
+            }
+        }
+
+        if (session.AnnotLoop is Task annotLoop)
+        {
+            // The annotation loop exits within one tick after cancellation; bound the wait so
+            // a stuck notify cannot hang core.stop. Vòng ghi chú thoát trong một tick sau khi
+            // hủy; giới chờ để notify kẹt không thể treo core.stop.
+            try
+            {
+                await annotLoop.WaitAsync(StopTimeout, ct);
+            }
+            catch (TimeoutException)
+            {
+                _stderr.WriteLine($"warn: annotation loop did not stop within {StopTimeout.TotalSeconds:0}s.");
+            }
+            catch (OperationCanceledException)
+            {
+                // caller cancelled the wait — the stop itself is best-effort. caller hủy lượt chờ — stop vẫn best-effort.
+            }
+            catch (Exception ex)
+            {
+                _stderr.WriteLine($"warn: annotation loop stop failed: {ex.Message}");
+            }
+        }
+
+        DisposeSourceOnce(session);
+        lock (_sync)
+        {
+            if (ReferenceEquals(_session, session)) _session = null;
+        }
+    }
+
+    /// <summary>
+    /// Replaces the running session in place (<c>core.session.replace</c>): acknowledges the old
+    /// session's stop, then starts the replacement — the Core process, the sidecar and any loaded
+    /// models stay alive. When the replacement fails, the previous session is recreated from its
+    /// saved start spec (a NEW source instance — the old one is disposed; a hook session cannot
+    /// be recreated because its permit is single-use). The original replacement error is rethrown
+    /// after a successful rollback; a failed rollback reports both errors in one clear message.
+    /// Thay phiên đang chạy tại chỗ (<c>core.session.replace</c>): xác nhận đã dừng phiên cũ,
+    /// rồi chạy phiên thay thế — Core process, sidecar và model đã nạp vẫn sống. Khi replacement
+    /// thất bại, phiên cũ được dựng lại từ start spec đã lưu (instance source MỚI — instance cũ
+    /// đã bị dispose; phiên hook không dựng lại được vì permit dùng một lần). Lỗi replacement
+    /// gốc được ném lại sau khi rollback thành công; rollback thất bại báo cả hai lỗi trong một
+    /// thông điệp rõ.
+    /// </summary>
+    /// <param name="@params">The same object as <c>core.start</c> (including <c>mode</c>). Cùng
+    /// object như <c>core.start</c> (kèm <c>mode</c>).</param>
+    /// <param name="ct">Caller token. Token của caller.</param>
+    /// <returns><c>{"running": true, "mode": ...}</c> for the replacement session. Cho phiên thay thế.</returns>
+    /// <exception cref="RpcMethodException">
+    /// -32602 on malformed params; -32600 when no session is running; -32603 when the replacement
+    /// fails (and, when rollback also fails, reports that the previous session could not be
+    /// restored).
+    /// -32602 khi tham số sai; -32600 khi không có phiên nào đang chạy; -32603 khi replacement
+    /// thất bại (và khi rollback cũng thất bại, báo rằng không khôi phục được phiên cũ).
+    /// </exception>
+    public async Task<JsonNode?> ReplaceAsync(JsonNode? @params, CancellationToken ct)
+    {
+        StartSpec spec = ParseStart(@params);
+
+        Session previous;
+        lock (_sync)
+        {
+            previous = _session ?? throw new RpcMethodException(RpcErrorCodes.InvalidRequest,
+                "no pipeline session to replace (core.start first).");
+        }
+
+        try
+        {
+            await StopSessionAsync(previous, ct);
+            return await StartSessionAsync(spec, ct);
+        }
+        catch (Exception replaceEx)
+        {
+            // Rollback: recreate the previous session from its saved spec — never reuse the
+            // disposed source instance (pre-flight ruling). A hook session cannot be recreated
+            // without a fresh single-use permit, so restoration is impossible there.
+            // Rollback: dựng lại phiên cũ từ spec đã lưu — không bao giờ dùng lại instance
+            // source đã dispose (ruling pre-flight). Phiên hook không dựng lại được nếu không
+            // có permit mới dùng một lần, nên ở đó không thể khôi phục.
+            StartSpec? old = previous.Spec;
+            if (old is not null && old.Hook is null)
+            {
+                try
+                {
+                    await StartSessionAsync(old, ct);
+                }
+                catch (Exception rollbackEx)
+                {
+                    throw new RpcMethodException(RpcErrorCodes.InternalError,
+                        $"session replace failed: {replaceEx.Message}; "
+                        + $"previous session could not be restored: {rollbackEx.Message}");
+                }
+                throw replaceEx; // Replacement failed, but the previous session runs again.
+                // Replacement thất bại, nhưng phiên cũ đã chạy lại.
+            }
+            throw new RpcMethodException(RpcErrorCodes.InternalError,
+                $"session replace failed: {replaceEx.Message}; previous session could not be restored"
+                + (old?.Hook is not null ? " (a hook session needs a fresh permit)." : "."));
+        }
     }
 
     /// <summary>
@@ -850,6 +1021,27 @@ public sealed class PipelineHost : IAsyncDisposable
                     $"unknown 'source.kind' \"{kind}\" (expected \"screen\", \"window\" or \"hook\").");
         }
 
+        // Optional session mode (spec 006 Release 1): "full" (the default — the legacy
+        // capture/OCR/translate session) or "preview" (capture + annotation only, no OCR).
+        // JSON null counts as absent, like the other optional keys.
+        // Mode phiên tùy chọn (spec 006 Release 1): "full" (mặc định — phiên
+        // capture/OCR/dịch cũ) hoặc "preview" (chỉ capture + ghi chú, không OCR).
+        // JSON null được tính là thiếu, như các key tùy chọn khác.
+        SessionMode mode = SessionMode.Full;
+        if (p.TryGetPropertyValue("mode", out JsonNode? modeNode) && modeNode is not null)
+        {
+            if (modeNode is not JsonValue modeValue || !modeValue.TryGetValue<string>(out string? modeText))
+                throw new RpcMethodException(RpcErrorCodes.InvalidParams,
+                    "'mode' must be the string \"full\" or \"preview\".");
+            mode = modeText switch
+            {
+                "full" => SessionMode.Full,
+                "preview" => SessionMode.Preview,
+                _ => throw new RpcMethodException(RpcErrorCodes.InvalidParams,
+                    $"unknown 'mode' \"{modeText}\" (expected \"full\" or \"preview\")."),
+            };
+        }
+
         if (p["translate"] is not JsonObject translate)
             throw new RpcMethodException(RpcErrorCodes.InvalidParams,
                 "missing 'translate' object ({provider, src, dst}).");
@@ -966,7 +1158,7 @@ public sealed class PipelineHost : IAsyncDisposable
 
         return new StartSpec(useWindow, monitor, hwnd, provider, src, dst, translator, ocrFps,
             captureFps, detModel, recModel, ocrParams, mergeLines, merge, cornerTicks,
-            appearanceRequest.Appearance, appearanceRequest.WallpaperPath, hook, hookPermit);
+            appearanceRequest.Appearance, appearanceRequest.WallpaperPath, hook, hookPermit, mode);
     }
 
     /// <summary>
@@ -1059,12 +1251,220 @@ public sealed class PipelineHost : IAsyncDisposable
     {
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            using var cts = new CancellationTokenSource(WarmupTimeout);
             await rpc.CallAsync("ocr.spot", new JsonObject { ["image"] = WarmupImageBase64 }, cts.Token);
         }
         catch (Exception ex)
         {
             _stderr.WriteLine($"warn: sidecar warmup failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Starts an explicit OCR warmup (<c>core.warmup.start {det,rec}</c>): validates the pair
+    /// against the sidecar catalog and switches to it, then fires the tiny-image warmup spot in
+    /// the background. Idempotent for the pair that is already loading (same attempt, no second
+    /// spot); every other start bumps the monotonic generation and supersedes the previous
+    /// attempt. The legacy fire-and-forget warmup of <c>core.start</c> stays separate — this
+    /// state machine only tracks explicit warmup requests (spec 006 Release 1).
+    /// Khởi động warmup OCR tường minh (<c>core.warmup.start {det,rec}</c>): kiểm tra cặp model
+    /// với catalog sidecar và chuyển sang, rồi bắn spot warmup ảnh nhỏ ở chế độ nền. Idempotent
+    /// với cặp đang load (cùng attempt, không spot lần hai); mọi lần start khác tăng generation
+    /// đơn điệu và thay thế attempt trước. Warmup fire-and-forget cũ của <c>core.start</c> vẫn
+    /// tách riêng — machine trạng thái này chỉ theo dõi các yêu cầu warmup tường minh
+    /// (spec 006 Release 1).
+    /// </summary>
+    /// <param name="@params">Object <c>{det, rec}</c> with the catalog model names. Object
+    /// <c>{det, rec}</c> chứa hai tên model trong catalog.</param>
+    /// <param name="ct">Caller token, honored on the validation calls. Token của caller, được
+    /// tôn trọng trên các lời gọi kiểm tra.</param>
+    /// <returns><c>{"accepted": true, "attempt": N}</c> — N is the monotonic generation. Attempt
+    /// là generation tăng đơn điệu.</returns>
+    /// <exception cref="RpcMethodException">
+    /// -32602 on malformed params; -32603 when the sidecar is unavailable or the pair is not
+    /// installed (<c>ocr-model-missing</c>).
+    /// -32602 khi tham số sai; -32603 khi sidecar không sẵn sàng hoặc cặp model chưa được cài
+    /// (<c>ocr-model-missing</c>).
+    /// </exception>
+    public async Task<JsonNode?> WarmupStartAsync(JsonNode? @params, CancellationToken ct)
+    {
+        if (@params is not JsonObject p)
+            throw new RpcMethodException(RpcErrorCodes.InvalidParams,
+                "params must be an object ({det, rec}).");
+        string det = RequiredString(p, "params", "det");
+        string rec = RequiredString(p, "params", "rec");
+        ISidecarRpc rpc = _rpc ?? throw new RpcMethodException(RpcErrorCodes.InternalError,
+            "sidecar not available (python/venv missing or spawn failed).");
+
+        string pairKey = det + "|" + rec;
+        lock (_warmupSync)
+        {
+            // Idempotent for the active (loading) pair: same attempt, no second spot.
+            // Idempotent với cặp đang active (loading): cùng attempt, không spot lần hai.
+            if (_warmupState == "loading" && string.Equals(_warmupPair, pairKey, StringComparison.Ordinal))
+                return new JsonObject { ["accepted"] = true, ["attempt"] = _warmupAttempt };
+        }
+
+        // Validate the pair and switch the sidecar to it BEFORE the warmup spot (the sidecar's
+        // ocr.models.set deliberately skips the installed check — same rule as core.start).
+        // Kiểm tra cặp và chuyển sidecar sang nó TRƯỚC spot warmup (ocr.models.set của sidecar
+        // cố ý bỏ qua check installed — cùng quy tắc với core.start).
+        await EnsureOcrPairInstalledAsync(rpc, det, rec, ct);
+
+        lock (_warmupSync)
+        {
+            // Re-check after the sidecar I/O: a concurrent warmup.start for the same pair may
+            // have claimed the loading slot while this call awaited the catalog.
+            // Kiểm tra lại sau I/O sidecar: một warmup.start đồng thời cho cùng cặp có thể đã
+            // chiếm slot loading trong lúc lời gọi này chờ catalog.
+            if (_warmupState == "loading" && string.Equals(_warmupPair, pairKey, StringComparison.Ordinal))
+                return new JsonObject { ["accepted"] = true, ["attempt"] = _warmupAttempt };
+
+            // Supersede any previous attempt; its completion is ignored by generation.
+            // Thay thế attempt trước đó; completion của nó bị bỏ qua theo generation.
+            _warmupStopFlag = false;
+            try
+            {
+                _warmupCts?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The superseded attempt already finished and disposed its own CTS.
+                // Attempt bị thay thế đã kết thúc và tự dispose CTS.
+            }
+            var cts = new CancellationTokenSource(WarmupTimeout);
+            _warmupAttempt++;
+            long attempt = _warmupAttempt;
+            _warmupState = "loading";
+            _warmupPair = pairKey;
+            _warmupError = null;
+            _warmupCts = cts;
+            _ = Task.Run(() => RunWarmupAsync(rpc, attempt, cts));
+            return new JsonObject { ["accepted"] = true, ["attempt"] = attempt };
+        }
+    }
+
+    /// <summary>
+    /// Reports the explicit-warmup state (<c>core.warmup.status</c>): <c>{state, attempt, error}</c>
+    /// where <c>state</c> is <c>idle</c>/<c>loading</c>/<c>ready</c>/<c>error</c>, <c>attempt</c>
+    /// is the monotonic generation (0 before any start), and <c>error</c> is the failure message
+    /// when the state is <c>error</c>, otherwise <see langword="null"/>.
+    /// Báo state warmup tường minh (<c>core.warmup.status</c>): <c>{state, attempt, error}</c>
+    /// với <c>state</c> là <c>idle</c>/<c>loading</c>/<c>ready</c>/<c>error</c>, <c>attempt</c>
+    /// là generation tăng đơn điệu (0 trước mọi lần start), và <c>error</c> là thông điệp lỗi
+    /// khi state là <c>error</c>, ngược lại là <see langword="null"/>.
+    /// </summary>
+    /// <param name="ct">Unused — the reply is a pure state read. Không dùng — phản hồi chỉ đọc state.</param>
+    /// <returns>The current warmup state object. Object state warmup hiện tại.</returns>
+    public Task<JsonNode?> WarmupStatusAsync(CancellationToken ct)
+    {
+        lock (_warmupSync)
+        {
+            return Task.FromResult<JsonNode?>(new JsonObject
+            {
+                ["state"] = _warmupState,
+                ["attempt"] = _warmupAttempt,
+                ["error"] = _warmupError,
+            });
+        }
+    }
+
+    /// <summary>
+    /// Warmup body for one attempt: one tiny spot; success reports <c>ready</c>, a cancellation
+    /// caused by <c>core.stop</c> reports <c>idle</c>, the attempt's own timeout reports
+    /// <c>error</c>, and any other failure is logged and reports <c>error</c>. Completions of a
+    /// superseded attempt are ignored by generation. Never throws.
+    /// Thân warmup cho một attempt: một spot nhỏ; thành công báo <c>ready</c>, lệnh hủy do
+    /// <c>core.stop</c> báo <c>idle</c>, timeout của chính attempt báo <c>error</c>, và mọi lỗi
+    /// khác được ghi log rồi báo <c>error</c>. Completion của attempt bị thay thế bị bỏ qua theo
+    /// generation. Không bao giờ ném.
+    /// </summary>
+    private async Task RunWarmupAsync(ISidecarRpc rpc, long attempt, CancellationTokenSource cts)
+    {
+        try
+        {
+            // Re-check cancellation around the call: a task that starts after core.stop, or a
+            // call whose response raced the cancellation, must never report ready over the
+            // idle state stop already wrote (Task.WaitAsync's completed-task fast path would
+            // otherwise mask the cancel).
+            // Kiểm tra lại lệnh hủy quanh lời gọi: task bắt đầu sau core.stop, hoặc lời gọi có
+            // phản hồi đua với lệnh hủy, không bao giờ được báo ready đè lên state idle mà stop
+            // đã ghi (đường tắt tác vụ đã hoàn của Task.WaitAsync sẽ che lệnh hủy).
+            cts.Token.ThrowIfCancellationRequested();
+            await rpc.CallAsync("ocr.spot", new JsonObject { ["image"] = WarmupImageBase64 }, cts.Token);
+            cts.Token.ThrowIfCancellationRequested();
+            CompleteWarmup(attempt, "ready", null);
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_warmupSync)
+            {
+                if (_warmupAttempt != attempt) return; // Superseded — ignore. / Bị thay thế — bỏ qua.
+                if (_warmupStopFlag)
+                {
+                    _warmupState = "idle";
+                    _warmupError = null;
+                }
+                else
+                {
+                    _warmupState = "error";
+                    _warmupError = $"warmup timed out after {WarmupTimeout.TotalSeconds:0} seconds.";
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _stderr.WriteLine($"warn: sidecar warmup failed: {ex.Message}");
+            CompleteWarmup(attempt, "error", ex.Message);
+        }
+        finally
+        {
+            cts.Dispose(); // The host catches ObjectDisposedException on later cancels.
+            // Host bắt ObjectDisposedException nếu hủy muộn hơn.
+        }
+    }
+
+    /// <summary>
+    /// Writes the warmup state for <paramref name="attempt"/> unless a newer attempt already
+    /// owns the state. Ghi state warmup cho attempt, trừ khi attempt mới hơn đã sở hữu state.
+    /// </summary>
+    private void CompleteWarmup(long attempt, string state, string? error)
+    {
+        lock (_warmupSync)
+        {
+            if (_warmupAttempt != attempt) return;
+            _warmupState = state;
+            _warmupError = error;
+        }
+    }
+
+    /// <summary>
+    /// Cancels the loading warmup attempt on <c>core.stop</c> and flips its state back to
+    /// <c>idle</c>; terminal states (<c>ready</c>/<c>error</c>) describe the sidecar and survive
+    /// the stop. Never throws.
+    /// Hủy attempt warmup đang loading khi <c>core.stop</c> và đưa state về <c>idle</c>; state
+    /// kết thúc (<c>ready</c>/<c>error</c>) mô tả sidecar và sống sót sau lệnh dừng. Không bao
+    /// giờ ném.
+    /// </summary>
+    private void CancelWarmup()
+    {
+        lock (_warmupSync)
+        {
+            _warmupStopFlag = true;
+            try
+            {
+                _warmupCts?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The attempt already finished and disposed its own CTS.
+                // Attempt đã kết thúc và tự dispose CTS.
+            }
+            if (_warmupState == "loading")
+            {
+                _warmupState = "idle";
+                _warmupError = null;
+            }
         }
     }
 
@@ -1101,6 +1501,79 @@ public sealed class PipelineHost : IAsyncDisposable
             catch (ObjectDisposedException)
             {
                 // stop path already disposed the CTS — EndSession is a no-op slot clear. đường stop đã dispose CTS — EndSession chỉ dọn slot
+            }
+            EndSession(session);
+        }
+    }
+
+    /// <summary>
+    /// Background body of a preview session: starts the capture source and keeps the session —
+    /// with its annotation loop publishing frames — alive until <c>core.stop</c> or a replacement
+    /// cancels it, or a terminal capture failure cancels it (<see cref="OnCaptureFailed"/>). No
+    /// OCR pipeline exists here, so a drain handler takes ownership of every frame after the
+    /// annotation handler cloned what it needs and disposes it (frame ownership transfers to the
+    /// event handlers). There is deliberately no first-frame timeout: a preview session with a
+    /// silent source simply shows nothing until it is stopped or fails.
+    /// Thân nền của phiên preview: chạy capture source và giữ phiên — cùng vòng ghi chú xuất
+    /// bản khung — sống tới khi <c>core.stop</c> hoặc một lần thay thế hủy nó, hoặc lỗi capture
+    /// terminal hủy nó (<see cref="OnCaptureFailed"/>). Ở đây không có OCR pipeline, nên một
+    /// handler drain nhận quyền sở hữu mỗi khung sau khi handler ghi chú sao chép xong rồi
+    /// dispose nó (quyền sở hữu frame chuyển cho các event handler). Cố ý không có timeout chờ
+    /// khung đầu: phiên preview với source im lặng đơn giản là không hiển thị gì cho tới khi bị
+    /// dừng hoặc lỗi.
+    /// </summary>
+    /// <param name="session">The preview session to run. Phiên preview cần chạy.</param>
+    private async Task RunPreviewSessionAsync(Session session)
+    {
+        // Subscribed after the annotation handler (which the start path subscribed before
+        // launching this task), so every frame is cloned for annotation before being disposed.
+        // Được đăng ký sau handler ghi chú (được đường start đăng ký trước khi chạy task này),
+        // nên mỗi khung được sao chép cho ghi chú trước khi bị dispose.
+        EventHandler<FrameArrivedEventArgs> onPreviewFrame = (_, e) => e.Frame.Dispose();
+        session.Source.FrameArrived += onPreviewFrame;
+        try
+        {
+            session.Source.Start();
+            await Task.Delay(Timeout.InfiniteTimeSpan, session.Cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal stop, or terminal capture failure (OnCaptureFailed notified + cancelled).
+            // Dừng bình thường, hoặc lỗi capture terminal (OnCaptureFailed đã notify + hủy).
+        }
+        catch (Exception ex)
+        {
+            _stderr.WriteLine($"warn: preview session ended unexpectedly: {ex.Message}");
+            if (!session.StopRequested) NotifyStateOnce(session, "internal");
+        }
+        finally
+        {
+            try
+            {
+                session.Source.FrameArrived -= onPreviewFrame;
+            }
+            catch (Exception ex)
+            {
+                _stderr.WriteLine($"warn: preview frame unsubscribe failed: {ex.Message}");
+            }
+            try
+            {
+                session.Source.Stop();
+            }
+            catch (InvalidOperationException)
+            {
+                // never started / already stopped. chưa từng chạy / đã dừng
+            }
+            // Cancel so the annotation loop also ends when the preview session ends on its own.
+            // Hủy để vòng ghi chú cũng kết thúc khi phiên preview tự kết thúc.
+            try
+            {
+                session.Cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // stop path already disposed the CTS — EndSession is a no-op slot clear.
+                // đường stop đã dispose CTS — EndSession chỉ dọn slot
             }
             EndSession(session);
         }
@@ -1397,6 +1870,18 @@ public sealed class PipelineHost : IAsyncDisposable
         return false;
     }
 
+    /// <summary>
+    /// Pipeline session mode of a start/replace request (spec 006 Release 1).
+    /// Mode phiên pipeline của một yêu cầu start/replace (spec 006 Release 1).
+    /// </summary>
+    private enum SessionMode
+    {
+        /// <summary>Capture + OCR + translation (the legacy behaviour). Capture + OCR + dịch (hành vi cũ).</summary>
+        Full,
+        /// <summary>Capture + annotation only; no OCR is ever invoked. Chỉ capture + ghi chú; không bao giờ gọi OCR.</summary>
+        Preview,
+    }
+
     /// <summary>Parsed and validated <c>core.start</c> params (spec §3.1). Tham số <c>core.start</c> đã parse và kiểm tra (spec §3.1).</summary>
     /// <param name="MergeLines">
     /// Group multi-line OCR spots before translation (<c>ocr.mergeLines</c>; absent/null = off).
@@ -1418,6 +1903,11 @@ public sealed class PipelineHost : IAsyncDisposable
     /// <param name="WallpaperPath">Read-only App session-copy input used only for pre-loop decode validation. Input session-copy read-only của App, chỉ dùng để validate decode trước loop.</param>
     /// <param name="Hook">Authorized process/window target, or <see langword="null"/> for Screen/Window. Target process/cửa sổ được cấp phép, hoặc <see langword="null"/> cho Screen/Window.</param>
     /// <param name="HookPermit">Single-use permit bound before OCR mutation. Permit dùng một lần được bind trước OCR mutation.</param>
+    /// <param name="Mode">
+    /// Session mode (<c>mode</c>; absent/null = <see cref="SessionMode.Full"/>). Preview sessions
+    /// skip every OCR step. Mode phiên (<c>mode</c>; thiếu/null = <see cref="SessionMode.Full"/>).
+    /// Phiên preview bỏ qua mọi bước OCR.
+    /// </param>
     private sealed record StartSpec(
         bool UseWindow,
         int Monitor,
@@ -1437,7 +1927,8 @@ public sealed class PipelineHost : IAsyncDisposable
         OverlayAppearance? Appearance = null,
         string? WallpaperPath = null,
         HookTarget? Hook = null,
-        Guid? HookPermit = null)
+        Guid? HookPermit = null,
+        SessionMode Mode = SessionMode.Full)
     {
         /// <summary>
         /// Builds the loop options; <see cref="StartSpec.CaptureFps"/> only cadences the capture
@@ -1446,6 +1937,12 @@ public sealed class PipelineHost : IAsyncDisposable
         /// chú giữ <c>annotatorFps</c> từ lúc serve start.
         /// </summary>
         public OcrLoopOptions ToOptions() => new(UseWindow, Monitor, Hwnd, OcrFps, 0, CaptureFps, MergeLines, Merge);
+
+        /// <summary>
+        /// Wire name of the mode reported in the start/replace response.
+        /// Tên trên wire của mode được báo trong phản hồi start/replace.
+        /// </summary>
+        public string ModeName => Mode == SessionMode.Preview ? "preview" : "full";
     }
 
     /// <summary>Per-start state: source, loop token, background task, and once-flags. Trạng thái mỗi lần start: source, token loop, task nền và cờ once.</summary>
@@ -1488,6 +1985,14 @@ public sealed class PipelineHost : IAsyncDisposable
 
         /// <summary>Terminal-failure handler removed by the single source-disposal path. Handler lỗi terminal được gỡ ở đường dispose source duy nhất.</summary>
         public EventHandler<CaptureFailedEventArgs>? FailureHandler { get; set; }
+
+        /// <summary>
+        /// The start spec this session was launched with; kept so <c>core.session.replace</c>
+        /// can recreate the previous session on rollback (a NEW source, never the disposed one).
+        /// Spec start mà phiên này được chạy cùng; được giữ để <c>core.session.replace</c> có
+        /// thể dựng lại phiên cũ khi rollback (source MỚI, không phải instance đã dispose).
+        /// </summary>
+        public StartSpec? Spec { get; set; }
 
         public Task? Loop { get; set; }
         public volatile bool StopRequested;
