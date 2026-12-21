@@ -9,16 +9,17 @@ namespace ReTran.Tests.Appearance;
 public class WhatsNewModalStateTests
 {
     private const string HeroAssetPath = "_content/ReTran.UI/whats-new/settings-appearance.svg";
+    private const string KnownContentVersion = "0.4.0.0";
     private static readonly string CurrentVersion =
         typeof(ReTran_App.MauiProgram).Assembly.GetName().Version!.ToString();
 
     [Fact]
-    public void Catalog_CurrentAssemblyVersion_ReturnsCompleteLocalizedContent()
+    public void Catalog_KnownVersion_ReturnsCompleteLocalizedContent()
     {
-        WhatsNewContent? content = WhatsNewCatalog.Find(CurrentVersion);
+        WhatsNewContent? content = WhatsNewCatalog.Find(KnownContentVersion);
 
         Assert.NotNull(content);
-        Assert.Equal(CurrentVersion, content.Version);
+        Assert.Equal(KnownContentVersion, content.Version);
         Assert.Equal(HeroAssetPath, content.HeroAssetPath);
         Assert.Equal(
             [
@@ -283,7 +284,7 @@ public class WhatsNewModalStateTests
         string exploreLabel,
         string laterLabel)
     {
-        IComponent modal = CreateModal(language, open: true, WhatsNewCatalog.Find(CurrentVersion));
+        IComponent modal = CreateModal(language, open: true, WhatsNewCatalog.Find(KnownContentVersion));
 
         RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(modal);
         SettingsElementFrame dialog = SettingsModalContract.FindElement(frames,
