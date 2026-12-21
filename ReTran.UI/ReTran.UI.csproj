@@ -13,7 +13,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.AspNetCore.Components.Web" Version="10.0.0" />
+    <!-- 10.0.16 carries the patched Microsoft.Extensions.Validation dependency; 10.0.0
+         transitively pulls the vulnerable 10.0.0 line (GHSA-rqwp-67g9-2w53). -->
+    <PackageReference Include="Microsoft.AspNetCore.Components.Web" Version="10.0.16" />
   </ItemGroup>
 
 </Project>
