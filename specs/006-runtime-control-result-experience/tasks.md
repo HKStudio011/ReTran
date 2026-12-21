@@ -8,13 +8,13 @@ description: "Canonical task tracker for Runtime Control và Result Experience"
 
 **Execution rule:** This file is the only checkbox tracker. Each task's exact files, interfaces, RED/GREEN commands, review and commit steps live in the linked release plan. Do not create a competing Superpowers plan.
 
-**Current status:** Planning complete; implementation not started. T032 from feature 005 remains open and out of scope.
+**Current status:** Implementation in progress; T001 complete. T032 from feature 005 remains open and out of scope.
 
 ## Release 1 — Runtime lifecycle và session replacement
 
 Plan: [release-1-runtime-lifecycle.md](release-1-runtime-lifecycle.md)
 
-- [ ] T001 Core preview, warmup and replace session — add mode-aware `core.start`, `core.session.replace`, asynchronous OCR warmup readiness and preview session lifecycle with focused `PipelineHostTests` RED/GREEN.
+- [x] T001 Core preview, warmup and replace session — add mode-aware `core.start`, `core.session.replace`, asynchronous OCR warmup readiness and preview session lifecycle with focused `PipelineHostTests` RED/GREEN.
 - [ ] T002 App runtime state owner and actions — add `PipelineRuntimeSnapshot`, `RuntimeChanged`, StartCore/Run/Pause/Restart/ReplaceSource, keep legacy `StartAsync` compatible, and cover controller races/rollback.
 - [ ] T003 Home controls and source replacement — replace the single Start/Stop toggle with phase-driven controls and route source changes through `ReplaceSourceAsync`.
 - [ ] T004 Floating menu and tray synchronization — add runtime control zones, subscribe to the shared snapshot, route source changes/actions through the controller and remove duplicated tray lifecycle semantics.
