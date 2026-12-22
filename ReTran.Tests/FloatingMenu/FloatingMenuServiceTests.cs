@@ -121,6 +121,7 @@ public class FloatingMenuServiceTests
             (Array.Empty<MonitorInfo>(), Array.Empty<WindowInfo>());
         public Exception? StartException { get; set; }
         public Exception? ReplaceException { get; set; }
+        public Exception? StopException { get; set; }
         public Func<AppSettings>? SettingsReader { get; set; }
 
         public Task StartAsync(SourceSelection source, CancellationToken ct)
@@ -176,6 +177,7 @@ public class FloatingMenuServiceTests
         public Task StopAsync(CancellationToken ct)
         {
             StopCalls++;
+            if (StopException is not null) return Task.FromException(StopException);
             Phase = PipelineRuntimePhase.Stopped;
             ActiveSource = null;
             return Task.CompletedTask;
@@ -450,6 +452,29 @@ public class FloatingMenuServiceTests
 
         Assert.Equal(1, fx.Pipeline.StopCalls);
         Assert.Equal(PipelineRuntimePhase.Stopped, fx.Pipeline.Phase);
+    }
+
+    [Fact]
+    public async Task StopAction_UnacknowledgedFailure_ReportsErrorLineAndNotifier()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        string message = "core.stop was not acknowledged; the pipeline state was preserved. Retry Stop.";
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.StopException = new InvalidOperationException(message);
+        fx.Service.Start();
+        fx.Advance();
+
+        await fx.Service.StopActionAsync();
+
+        Assert.Equal(1, fx.Pipeline.StopCalls);
+        Assert.Equal(PipelineRuntimePhase.Running, fx.Pipeline.Phase);
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        string error = fx.L.Fmt("deck.error.stop", message);
+        Assert.Equal(error, fx.Service.LastDrawnState!.ErrorLine);
+        Assert.Equal(error, fx.Tray.Balloons.Single().Text);
+        Assert.Contains("Pipeline stop failed.", fx.Log.Warnings.Single());
     }
 
     [Fact]

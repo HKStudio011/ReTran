@@ -223,6 +223,23 @@ public static class FloatingMenuRenderer
             StatFps: l["menu.stats.fps"], StatBoxes: l["menu.stats.boxes"], StatLines: l["menu.stats.lines"]);
     }
 
+    /// <summary>
+    /// Resolves the phase-driven primary runtime label used by the menu row.
+    /// Phân giải nhãn thao tác runtime chính theo phase được dùng bởi row menu.
+    /// </summary>
+    /// <param name="strings">Resolved menu strings. Chuỗi menu đã phân giải.</param>
+    /// <param name="phase">Current shared runtime phase. Phase runtime dùng chung hiện tại.</param>
+    /// <returns>The exact localized primary-control label. Nhãn control chính đã dịch chính xác.</returns>
+    internal static string PrimaryLabel(MenuStrings strings, PipelineRuntimePhase phase) => phase switch
+    {
+        PipelineRuntimePhase.Starting => strings.Starting,
+        PipelineRuntimePhase.Ready => strings.Run,
+        PipelineRuntimePhase.Running => strings.Pause,
+        PipelineRuntimePhase.Paused => strings.Run,
+        PipelineRuntimePhase.Stopping => strings.Stopping,
+        _ => strings.Start,
+    };
+
     /// <summary>Collapsed chip: rounded material plus the folded-A brand mark inside a seven-pixel inset. Chip thu gọn: vật liệu bo góc kèm monogram A dải gấp trong bounds cách mép bảy pixel.</summary>
     private static void DrawChip(SD.Graphics g, MenuState s, SD.Brush panelBrush,
         SD.Pen borderPen, SD.Drawing2D.GraphicsPath path, SD.Bitmap? wallpaper)
@@ -372,15 +389,7 @@ public static class FloatingMenuRenderer
         bool hasSession = runtime.ActiveSource is not null;
         bool busy = runtime.IsBusy || runtime.Phase is PipelineRuntimePhase.Starting or PipelineRuntimePhase.Stopping;
         float alpha = busy ? 0.4f : 1f;
-        string primary = runtime.Phase switch
-        {
-            PipelineRuntimePhase.Starting => t.Starting,
-            PipelineRuntimePhase.Ready => t.Run,
-            PipelineRuntimePhase.Running => t.Pause,
-            PipelineRuntimePhase.Paused => t.Run,
-            PipelineRuntimePhase.Stopping => t.Stop,
-            _ => t.Start,
-        };
+        string primary = PrimaryLabel(t, runtime.Phase);
         SD.Color primaryAccent = runtime.Phase == PipelineRuntimePhase.Running
             ? ErrorColor
             : BoxAnnotationStyle.TickColor;

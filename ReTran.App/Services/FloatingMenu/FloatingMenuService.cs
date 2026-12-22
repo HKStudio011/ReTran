@@ -372,10 +372,11 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     }
 
     /// <summary>
-    /// Stops the current session and Core through the shared controller. An RPC failure is logged
-    /// only because the runtime snapshot remains the source of truth for the next draw.
-    /// Dừng phiên hiện tại và Core thông qua controller dùng chung. Lỗi RPC chỉ được log vì ảnh chụp
-    /// runtime vẫn là nguồn sự thật cho lần vẽ kế tiếp.
+    /// Stops the current session and Core through the shared controller. Failures are logged and
+    /// surfaced through the menu error line and shared notifier; the runtime snapshot remains the
+    /// source of truth for the next draw.
+    /// Dừng phiên hiện tại và Core thông qua controller dùng chung. Lỗi được log và đưa lên dòng lỗi
+    /// của menu cùng đường thông báo dùng chung; ảnh chụp runtime vẫn là nguồn sự thật cho lần vẽ kế tiếp.
     /// </summary>
     /// <returns>A task that completes when the stop attempt finishes. Task hoàn tất khi nỗ lực dừng kết thúc.</returns>
     internal async Task StopActionAsync()
@@ -388,6 +389,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         }
 
         bool ok = false;
+        string? error = null;
         try
         {
             await _pipeline.StopAsync(CancellationToken.None).ConfigureAwait(false);
@@ -396,16 +398,27 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         catch (RpcException ex)
         {
             _log.LogWarning(ex, "Pipeline stop RPC failed.");
+            error = _L.Fmt("deck.error.stop", ex.Message);
         }
         catch (OperationCanceledException)
         {
             ok = true; // cancellation is not a failure
+        }
+        catch (Exception ex)
+        {
+            // PipelineController wraps an unacknowledged core.stop as InvalidOperationException; this
+            // fire-and-forget action must observe it instead of escaping into the host event pump.
+            // PipelineController bọc core.stop không được xác nhận thành InvalidOperationException;
+            // action fire-and-forget này phải quan sát được lỗi thay vì thoát vào host event pump.
+            _log.LogWarning(ex, "Pipeline stop failed.");
+            error = _L.Fmt("deck.error.stop", ex.Message);
         }
 
         lock (_gate)
         {
             if (_disposed) return;
             if (ok) _errorLine = null;
+            else if (error is not null) SetError(error);
             RequestRedraw();
         }
     }

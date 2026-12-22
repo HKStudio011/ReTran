@@ -108,6 +108,42 @@ public class FloatingMenuRendererTests
         Assert.Equal("Translated lines", t.StatLines);
     }
 
+    [Fact]
+    public void Resolve_Vi_ReturnsExactRuntimeControlLabels()
+    {
+        var vi = new I18nService();
+        vi.Set("vi");
+        FloatingMenuRenderer.MenuStrings t = FloatingMenuRenderer.Resolve(vi);
+
+        Assert.Equal("Bắt đầu", t.Start);
+        Assert.Equal("Chạy", t.Run);
+        Assert.Equal("Tạm dừng", t.Pause);
+        Assert.Equal("Khởi động lại", t.Restart);
+        Assert.Equal("Đang khởi động", t.Starting);
+        Assert.Equal("Đang dừng", t.Stopping);
+        Assert.Equal("Dừng", t.Stop);
+    }
+
+    [Theory]
+    [InlineData(PipelineRuntimePhase.Stopped, "Bắt đầu", "Start")]
+    [InlineData(PipelineRuntimePhase.Starting, "Đang khởi động", "Starting")]
+    [InlineData(PipelineRuntimePhase.Ready, "Chạy", "Run")]
+    [InlineData(PipelineRuntimePhase.Running, "Tạm dừng", "Pause")]
+    [InlineData(PipelineRuntimePhase.Paused, "Chạy", "Run")]
+    [InlineData(PipelineRuntimePhase.Stopping, "Đang dừng", "Stopping")]
+    [InlineData(PipelineRuntimePhase.Error, "Bắt đầu", "Start")]
+    public void PrimaryLabel_EveryPhase_UsesExactViEnLabel(
+        PipelineRuntimePhase phase, string expectedVi, string expectedEn)
+    {
+        var vi = new I18nService();
+        vi.Set("vi");
+        var en = new I18nService();
+        en.Set("en");
+
+        Assert.Equal(expectedVi, FloatingMenuRenderer.PrimaryLabel(FloatingMenuRenderer.Resolve(vi), phase));
+        Assert.Equal(expectedEn, FloatingMenuRenderer.PrimaryLabel(FloatingMenuRenderer.Resolve(en), phase));
+    }
+
     [Theory]
     [InlineData(PipelineRuntimePhase.Stopped)]
     [InlineData(PipelineRuntimePhase.Starting)]
