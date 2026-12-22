@@ -1727,3 +1727,103 @@ Resource sampler có **27 samples**. Fixture WorkingSet mean/max **49.617.481,1 
 Mapping giữ nguyên: control **256 B**, frame mapping **2.765.120 B**, slot stride **921.664 B**, stride **2.560 B**, frame header **128 B**, slot header **64 B**. Core-harness capture proxy **0,133410% < 2%** và measured subset **1,290171% < 8%** không gây `BREACH`; capture/full App+Core+sidecar/total RAM vẫn **OPEN**. Game + streaming, real sidecar, OBS GPU raster và exclusive T019/T027 vẫn **OPEN**.
 
 Accepted raw directory: `%LOCALAPPDATA%\Temp\opencode\retran-hook\perf-windowed-20261218-111702-dc59c85acb8647d3a603b98bc65ea151\`. `summary.json`, `sampler-result.json`, `detour-timings.json`, `readback-timings.json`, `control-snapshots.json`, process/resource samples và harness logs là accepted evidence duy nhất cho timing hiện tại. Mọi raw run trước, gồm `092710`, chỉ còn là rejected/superseded audit và không được trộn với bảng này.
+
+---
+
+## T006 — Result-box jitter baseline và candidate constants (2026-12-22)
+
+### Phạm vi
+
+- Harness test-only: `ReTran.Tests/Perf/ResultStabilityHarness.cs`. **Không** có production code thay đổi; `ResultBoxTracker` chưa tồn tại đến T007.
+- Fixture xác định: 25 khung tĩnh 1920×1080 cùng text `RETRAN T006 STATIC RESULT`, mỗi khung có quad detector dao động nhỏ theo công thức sine/cosine cố định; 25 khung moving-text cùng text, dịch 16 px/khung; 25 khung duplicate-text với **hai box cùng text** ở hai vị trí khác nhau.
+- Đường đo: raw = axis-aligned bounding box của quad theo pixel; normalized = `SpotGeometry.NormalizeQuad` của production; normalized rounded = làm tròn từng thành phần về 1/1000 như candidate output. Delta là **giá trị tuyệt đối từng trục giữa hai khung liên tiếp** (24 mẫu/bộ), percentile dùng nearest-lower index `floor((n-1)q)` như harness perf hiện có.
+- Annotate gọi thẳng `FrameAnnotator.Annotate` thật, 60 box, frame synthetic 1920×1080, build **Debug**, 3 lần warm-up rồi 20 mẫu. Không chạy OCR sidecar, không có game/OBS/streaming; **không** dùng số này cho T032 hay native Core/OCR acceptance.
+
+### Máy và môi trường
+
+| Thành phần | Giá trị |
+| --- | --- |
+| OS | Microsoft Windows 11 Pro for Workstations, build 26300, 64-bit |
+| CPU | Intel 13th Gen Core i5-13400F, 10 cores / 16 logical processors |
+| RAM | 68.475.105.280 bytes (~63,8 GiB) |
+| GPU | NVIDIA GeForce RTX 5060 Ti, driver `32.0.16.2147` — **không dùng trong phép đo này** |
+| SDK | `dotnet --version` → `11.0.101`; project target `net10.0-windows10.0.19041.0` |
+| Base | `f828def0a7f3edbade3ac52d72f1a25ed41b1295` |
+| Tải nền | Không cô lập; cửa sổ 5 mẫu quanh các lần chạy harness: mean **37,55%**, max **42,04%** CPU toàn máy |
+
+### Baseline jitter tĩnh (24 delta/khung liên tiếp)
+
+**Raw pixel delta — min / p50 / p95 / max:**
+
+| Trục | Min | P50 | P95 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| X | 0,0314789554 px | 0,3195616391 px | 0,6313918218 px | 0,6816433957 px |
+| Y | 0,0105705135 px | 0,2298307554 px | 0,3927309517 px | 0,4190053232 px |
+| W | 0,0073750254 px | 0,3278232842 px | 0,6561665927 px | 0,9757715191 px |
+| H | 0,0405066710 px | 0,3264499746 px | 0,6412115983 px | 0,8763458362 px |
+
+**Normalized delta (chưa làm tròn) — min / p50 / p95 / max:**
+
+| Trục | Min | P50 | P95 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| X | 0,0000163952893 | 0,0001664383537 | 0,0003288499072 | 0,0003550226019 |
+| Y | 0,0000097875125 | 0,0002128062550 | 0,0003636397701 | 0,0003879678918 |
+| W | 0,0000038411591 | 0,0001707412939 | 0,0003417534337 | 0,0005082143329 |
+| H | 0,0000375061769 | 0,0003022684950 | 0,0005937144429 | 0,0008114313298 |
+
+**Normalized rounded 1/1000 — min / p50 / p95 / max:** cả bốn trục X/Y/W/H đều **0 / 0 / 0,001 / 0,001**. Làm tròn một mình tạo bậc 0,001 khi quad nhiễu vượt biên làm tròn; đây là baseline để T007 so sánh, không phải kết quả stabilization.
+
+### Duplicate text, moving text và annotate ~60 box
+
+| Metric | Kết quả | Ghi chú |
+| --- | --- | --- |
+| Duplicate-text ambiguity | **25/25 khung** | Mỗi khung có hai box cùng text ở hai vị trí khác nhau |
+| Duplicate-text merge (current normalized flow) | **0** | Flow hiện tại giữ hai box riêng; T007 phải giữ metric này = 0 |
+| Moving-case lag p50 / p95 / max | **0 / 7,1054273576×10⁻¹⁵ / 7,1054273576×10⁻¹⁵ cycle** | xấp xỉ 0; raw normalized box bám ground truth 16 px/khung |
+| Annotate run 1 | avg **34,86345 ms**, p50 31,8344, p95 **48,7248**, min 27,085, max 51,5639; JPEG 79.925 B | 20 mẫu, 60 box, Debug |
+| Annotate run 2 | avg **30,98227 ms**, p50 27,5908, p95 **43,269**, min 25,4093, max 56,235; JPEG 79.925 B | 20 mẫu, 60 box, Debug |
+| Annotate run 3 | avg **45,050145 ms**, p50 34,2847, p95 **118,8976**, min 26,4586, max 160,016; JPEG 79.925 B | 20 mẫu, 60 box, Debug; có contention nền |
+
+Ba lượt annotate đều giữ nguyên fixture/JPEG nhưng thời gian dao động mạnh theo tải nền. **Chưa thể tuyên bố gate avg ≤40 ms ổn định**: 2/3 lượt avg dưới 40 ms, 1/3 vượt; cả 3 lượt p95 vượt 40 ms. Số này chỉ là baseline microbenchmark trên máy đang chạy nền, không phải quiet-machine hay game+streaming acceptance.
+
+### Candidate constants (chỉ ghi nhận cho T007)
+
+| Hằng số | Giá trị |
+| --- | --- |
+| `SampleWindow` | `5` |
+| `EmaAlpha` | `0.35` |
+| `MissGraceCycles` | `3` |
+| `MinIoU` | `0.12` |
+| `TextSimilarity` | `0.80` |
+| `SnapCenterDistanceRatio` | `0.18` của đường chéo candidate box |
+| `SnapSizeRatio` | `0.30` |
+| Normalized output | làm tròn về **1/1000** |
+
+### Acceptance criteria cho T007
+
+1. **Static jitter:** p95 từng trục của stabilized box phải giảm ít nhất 50% so với normalized baseline ở trên và đồng thời ≤0,0005; max từng trục ≤0,001.
+2. **Moving text:** lag p95 ≤2 cycle (tương ứng ≤32 px với bước 16 px/khung của fixture) và max ≤3 cycle.
+3. **Duplicate text:** không bao giờ gộp; `DuplicateMergeEvents = 0` trong 25/25 khung ambiguity.
+4. **Annotate:** avg ≤40 ms/frame tại ~60 box; p95 phải được ghi kèm vì biến động tải nền đã được ghi nhận ở baseline này. T007 chỉ được đổi candidate constants khi có evidence chạy lại harness.
+
+### Hạn chế
+
+1. Đây là synthetic detector quads, không phải OCR thật; PaddleOCR sidecar không khả dụng trong phiên này nên không đo được detector jitter ngoài thực tế và không được tuyên bố T032.
+2. Không có `ResultBoxTracker`/`ResultFrameComposer` nên chưa có số stabilized; các criterion trên là ngưỡng để T007 triển khai và chạy lại, không phải kết quả đã đạt.
+3. Annotate là GDI+/CPU trên máy có tải nền không kiểm soát; không phải app-driven, game+streaming, OBS hay total-footprint measurement.
+4. Moving lag chỉ mô phỏng chuyển động đều 16 px/khung; chưa đại diện cho game UI tăng tốc, quay camera hoặc occlusion.
+5. Raw evidence nằm ở `%LOCALAPPDATA%\Temp\opencode\retran-t006\` (`run-1.json`, `run-2.json`, `run-3.json`, `result-stability-t006.json`, `full-suite.log`, `full-suite-2.log`); các file này không được commit.
+
+### Lệnh reproduce
+
+```powershell
+$evidence = "C:\Users\trucn\AppData\Local\Temp\opencode\retran-t006"
+$testTemp = "C:\Users\trucn\AppData\Local\Temp\opencode\retran-t006-tests"
+New-Item -ItemType Directory -Force $evidence, $testTemp | Out-Null
+$env:RETRAN_T006_EVIDENCE = $evidence
+$env:TEMP = $testTemp
+$env:TMP = $testTemp
+dotnet build "ReTran.Tests/ReTran.Tests.csproj" --nologo -p:WindowsAppSdkBootstrapInitialize=false
+dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" `
+  -class "ReTran.Tests.Perf.ResultStabilityHarness" -noAutoReporters -noLogo -noColor
+```
