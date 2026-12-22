@@ -49,8 +49,8 @@ public sealed class ResultStabilityHarness
 
     private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
 
-    /// <summary>Final T007 constants; EmaAlpha and SnapCenterDistanceRatio were adjusted from the T006 candidates using the recorded harness failure.</summary>
-    /// <summary>Hằng số T007 cuối cùng; EmaAlpha và SnapCenterDistanceRatio được điều chỉnh từ ứng viên T006 dựa trên lỗi harness đã ghi nhận.</summary>
+    /// <summary>Final T007 constants. EmaAlpha was lowered after the recorded static-X p95 failure; SnapCenterDistanceRatio was lowered after the separate 16 px moving-lag failure recorded with alpha 0.10 and threshold 0.18.</summary>
+    /// <summary>Hằng số T007 cuối cùng. EmaAlpha được hạ sau lỗi p95 tĩnh-X đã ghi nhận; SnapCenterDistanceRatio được hạ sau lỗi moving-lag riêng của bước 16 px, ghi nhận với alpha 0.10 và ngưỡng 0.18.</summary>
     internal static CandidateStabilityConstants Candidates { get; } = new(
         SampleWindow: 5,
         EmaAlpha: 0.10,
@@ -146,6 +146,26 @@ public sealed class ResultStabilityHarness
         Assert.Throws<ArgumentException>(() => ValidateDetectorFrames(shortQuadFrames, 1));
         Assert.Throws<ArgumentException>(() => ValidateDetectorFrames(nonFiniteQuadFrames, 1));
         Assert.Throws<ArgumentException>(() => ValidateDetectorFrames(wrongSequenceFrames, 1));
+    }
+
+    [Fact]
+    public void ValidateDuplicateTrackIdentity_RejectsCollapsedGroup()
+    {
+        DetectorFrame[] frames = [.. CreateDuplicateFrames()];
+        TrackedResultBox collapsed = new(
+            1,
+            DuplicateText,
+            0.1d,
+            0.1d,
+            0.2d,
+            0.1d,
+            Source: null);
+
+        int events = ComputeDuplicateCrossFrameTrackIdentityEvents(
+            frames,
+            _ => [collapsed]);
+
+        Assert.True(events > 0, "A collapsed duplicate-text group must fail identity validation.");
     }
 
     [Fact]
@@ -635,24 +655,41 @@ public sealed class ResultStabilityHarness
             return new ResultBoxObservation(spot.Text, X, Y, W, H);
         })];
 
-    private static int ComputeDuplicateCrossFrameTrackIdentityEvents(IReadOnlyList<DetectorFrame> frames)
+    /// <summary>
+    /// Runs the production duplicate fixture through an optional tracker update seam so metric
+    /// regressions can be validated without constructing a second measurement implementation.
+    /// Chạy fixture duplicate của production qua seams cập nhật tracker tùy chọn để kiểm tra lỗi
+    /// metric mà không tạo hệ đo thứ hai.
+    /// </summary>
+    internal static int ComputeDuplicateCrossFrameTrackIdentityEvents(
+        IReadOnlyList<DetectorFrame> frames,
+        Func<IReadOnlyList<ResultBoxObservation>, IReadOnlyList<TrackedResultBox>>? update = null)
     {
-        ResultBoxTracker tracker = new();
+        update ??= new ResultBoxTracker().Update;
         var expectedIds = new Dictionary<string, IReadOnlyList<int>>(StringComparer.Ordinal);
         var sides = new Dictionary<int, string>();
         int events = 0;
 
         foreach (DetectorFrame frame in frames)
         {
-            IReadOnlyList<TrackedResultBox> results = tracker.Update(ToObservations(frame));
-            foreach (IGrouping<string, TrackedResultBox> group in results.GroupBy(
-                         result => result.Text, StringComparer.Ordinal))
+            IReadOnlyList<TrackedResultBox> results = update(ToObservations(frame));
+            Dictionary<string, int> expectedCounts = frame.Spots
+                .GroupBy(spot => spot.Text, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+
+            foreach ((string text, int expectedCount) in expectedCounts)
             {
-                if (group.Count() < 2) continue;
+                TrackedResultBox[] group = [.. results.Where(result => result.Text == text)];
+                if (group.Length != expectedCount)
+                {
+                    events++;
+                    continue;
+                }
+
                 int[] ids = [.. group.Select(result => result.Id)];
                 if (ids.Distinct().Count() != ids.Length) events++;
-                if (!expectedIds.TryGetValue(group.Key, out IReadOnlyList<int>? expected))
-                    expectedIds[group.Key] = ids;
+                if (!expectedIds.TryGetValue(text, out IReadOnlyList<int>? expected))
+                    expectedIds[text] = ids;
                 else if (!ids.SequenceEqual(expected))
                     events++;
 

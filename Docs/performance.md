@@ -1838,7 +1838,7 @@ dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" `
 - `OcrLoop.RunAsync` nhận composer tùy chọn ở cuối signature và compose trước khi gọi sink; không có composer thì result nguyên trạng được chuyển tiếp như trước.
 - Geometry ổn định được đánh giá **trước khi làm tròn** theo ruling của controller; output wire/annotation sau đó vẫn làm tròn mỗi thành phần về 1/1000. Vì vậy p95 ≤ 0,0005 không được suy từ delta đã quantize 0,001.
 - Harness T006 được mở rộng thay vì tạo hệ đo song song: nó chạy chính `ResultBoxTracker`, ghi cả delta pre-rounding và final rounded, thêm duplicate cross-frame track identity và kiểm tra moving lag/ground-truth center hữu hạn.
-- ứng viên T006 `EmaAlpha=0,35`, `SnapCenterDistanceRatio=0,18` thất bại evidence: X pre-rounding p95 là `0,0002590519657967305`, không giảm ít nhất 50% từ `0,0003288499071904538`. T007 đổi thành `EmaAlpha=0,10` và `SnapCenterDistanceRatio=0,04`; bước moving 16 px trên diagonal ~325,2 px cho tỷ lệ ~0,0492 nên được snap, trong khi jitter tĩnh còn nằm dưới ngưỡng. Các hằng số khác giữ nguyên: `SampleWindow=5`, `MissGraceCycles=3`, `MinIoU=0,12`, `TextSimilarity=0,80`, `SnapSizeRatio=0,30`, round 1/1000.
+- ứng viên T006 `EmaAlpha=0,35`, `SnapCenterDistanceRatio=0,18` thất bại evidence tĩnh: X pre-rounding p95 là `0,0002590519657967305`, không giảm ít nhất 50% từ `0,0003288499071904538`; do đó `EmaAlpha` hạ xuống `0,10`. Một lần chạy lại riêng với `EmaAlpha=0,10`, `SnapCenterDistanceRatio=0,18` trên cùng fixture moving 16 px thất bại với lag p95/max `3,33` cycle, vượt ngưỡng 2/3; bằng chứng này là căn cứ độc lập để hạ `SnapCenterDistanceRatio` xuống `0,04`. Các hằng số khác giữ nguyên: `SampleWindow=5`, `MissGraceCycles=3`, `MinIoU=0,12`, `TextSimilarity=0,80`, `SnapSizeRatio=0,30`, round 1/1000.
 
 ### Jitter tĩnh: baseline so với stabilized
 
@@ -1867,8 +1867,9 @@ Final rounded 1/1000 chỉ là quantization của output, không phải acceptan
 
 ### Duplicate, moving và annotate ~60 box
 
-- Duplicate ambiguity: **25/25 khung**; frame-local merge: **0**; cross-frame track identity loss: **0**. Test riêng giữ hai ID ổn định cho hai vị trí cùng text qua toàn bộ 25 khung.
-- Stabilized moving lag p50 / p95 / max: **0 / 7,1054273576×10⁻¹⁵ / 7,1054273576×10⁻¹⁵ cycle**; ngưỡng là p95 ≤2 và max ≤3.
+- Duplicate ambiguity: **25/25 khung**; frame-local merge: **0**; cross-frame track identity loss: **0**. Test riêng giữ hai ID ổn định cho hai vị trí cùng text qua toàn bộ 25 khung. Harness metric giờ đối chiếu số track phát được với số spot đầu vào của từng text group mỗi khung; regression `ValidateDuplicateTrackIdentity_RejectsCollapsedGroup` chứng minh group bị collapse sẽ fail thay vì bị bỏ qua.
+- Candidate moving rerun (`EmaAlpha=0,10`, `SnapCenterDistanceRatio=0,18`) thất bại: lag p95/max `3,33 / 3,33` cycle; đây là evidence riêng cho ngưỡng `0,04`.
+- Final stabilized moving lag p50 / p95 / max: **0 / 7,1054273576×10⁻¹⁵ / 7,1054273576×10⁻¹⁵ cycle**; ngưỡng là p95 ≤2 và max ≤3. Vì bước 16 px có tỷ lệ ~0,0492 > 0,04, fixture này đi qua snap branch; nó không chứng minh sustained EMA dưới ngưỡng snap.
 - Annotate vẫn gọi trực tiếp `FrameAnnotator.Annotate` thật, 60 box, Debug, 3 warm-up, 20 mẫu; không OCR sidecar, không game/OBS/streaming.
 
 | Run | Avg | P50 | P95 | Min | Max | JPEG |
@@ -1887,6 +1888,14 @@ Cửa sổ CPU quanh ba run có 4 mẫu: mean **20,65%**, max **26,85%**, thấp
 - Full C# suite run 2: **1935 total, 1 failed, 2 skipped, 2 not run**; fail là `GoogleWebTranslatorTests.Translate_SlowerThanTimeout_ThrowsTimeout` nhận `FormatException` thay vì `TimeoutException`. Class isolated: **15/15 passed**. Hai failure đều không thuộc vùng T007 và đã được cô lập lại, nhưng full suite vẫn không có run sạch nào.
 - PaddleOCR remains unavailable; no package installed and no skip counted as pass.
 
+### Fix round 1 (2026-12-23)
+
+- Candidate moving rerun với production tracker, `EmaAlpha=0,10` và tạm đặt `SnapCenterDistanceRatio=0,18`: harness fail đúng một test với `Stabilized moving lag p95 3.3299999999999983 / max 3.3299999999999983 exceeds 2 / 3 cycles`; sau đó khôi phục `0,04`.
+- Final harness sau khi khôi phục: **7/7 passed**. Run mới ghi average **31,51433 ms**, p95 **39,8001 ms**, p50 29,4952 ms, min 23,7527 ms, max 56,909 ms; static/moving/duplicate số quyết định không đổi.
+- Focused affected classes + harness: **157 total, 0 failed, 1 skipped**; skip PaddleOCR không tính pass.
+- Full C# suite sau fix: **1936 total, 0 errors, 0 failed, 2 skipped, 2 not run, exit 0**. Hai skip vẫn là real-sidecar PaddleOCR; không tính là pass.
+- Minor rounding mismatch giữa harness và production được controller defer sang final whole-branch review; round này không sửa.
+
 ### Lệnh reproduce
 
 ```powershell
@@ -1901,4 +1910,4 @@ dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" `
   -class "ReTran.Tests.Perf.ResultStabilityHarness" -noAutoReporters -noLogo -noColor
 ```
 
-Raw evidence: `%LOCALAPPDATA%\Temp\opencode\retran-t007\` (`result-stability-t006.json`, `run-1.json`, `run-2.json`, `run-3.json`, `cpu-samples.json`, `full-suite.log`, `full-suite-2.log`); các file này không được commit.
+Raw evidence: `%LOCALAPPDATA%\Temp\opencode\retran-t007\` (`result-stability-t006.json`, `run-1.json`, `run-2.json`, `run-3.json`, `cpu-samples.json`, `full-suite.log`, `full-suite-2.log`) và `%LOCALAPPDATA%\Temp\opencode\retran-t007-fix1\` (harness final `result-stability-t006.json`, `full-suite.log`); các file này không được commit. Candidate moving rerun fail trước khi ghi JSON nên chỉ được lưu là command/output trong báo cáo T007.
