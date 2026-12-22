@@ -1827,3 +1827,78 @@ dotnet build "ReTran.Tests/ReTran.Tests.csproj" --nologo -p:WindowsAppSdkBootstr
 dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" `
   -class "ReTran.Tests.Perf.ResultStabilityHarness" -noAutoReporters -noLogo -noColor
 ```
+
+---
+
+## T007 — Result-box stabilizer và composer seam (2026-12-23)
+
+### Phạm vi và quyết định hằng số
+
+- `ResultFrameComposer` là seam public duy nhất `Compose`; `ResultBoxTracker` giữ matching/smoothing/grace/rounding ở nội bộ và mỗi phiên/full session có một composer riêng, nên track không sống qua source replacement hoặc session end.
+- `OcrLoop.RunAsync` nhận composer tùy chọn ở cuối signature và compose trước khi gọi sink; không có composer thì result nguyên trạng được chuyển tiếp như trước.
+- Geometry ổn định được đánh giá **trước khi làm tròn** theo ruling của controller; output wire/annotation sau đó vẫn làm tròn mỗi thành phần về 1/1000. Vì vậy p95 ≤ 0,0005 không được suy từ delta đã quantize 0,001.
+- Harness T006 được mở rộng thay vì tạo hệ đo song song: nó chạy chính `ResultBoxTracker`, ghi cả delta pre-rounding và final rounded, thêm duplicate cross-frame track identity và kiểm tra moving lag/ground-truth center hữu hạn.
+- ứng viên T006 `EmaAlpha=0,35`, `SnapCenterDistanceRatio=0,18` thất bại evidence: X pre-rounding p95 là `0,0002590519657967305`, không giảm ít nhất 50% từ `0,0003288499071904538`. T007 đổi thành `EmaAlpha=0,10` và `SnapCenterDistanceRatio=0,04`; bước moving 16 px trên diagonal ~325,2 px cho tỷ lệ ~0,0492 nên được snap, trong khi jitter tĩnh còn nằm dưới ngưỡng. Các hằng số khác giữ nguyên: `SampleWindow=5`, `MissGraceCycles=3`, `MinIoU=0,12`, `TextSimilarity=0,80`, `SnapSizeRatio=0,30`, round 1/1000.
+
+### Jitter tĩnh: baseline so với stabilized
+
+Cùng 25 khung/24 delta như T006. Cột “Giảm” là mức giảm của p95; acceptance chỉ áp dụng cho bảng **pre-rounding**.
+
+| Trục | Normalized baseline p95 | Stabilized pre-rounding p95 | Giảm | Stabilized pre-rounding max |
+| --- | ---: | ---: | ---: | ---: |
+| X | 0,0003288499071904538 | 0,00011078548965143264 | 66,3% | 0,0002590519657967305 |
+| Y | 0,00036363977012845994 | 0,00015537087476183430 | 57,3% | 0,00016111441278240934 |
+| W | 0,00034175343367742750 | 0,00012730034607383311 | 62,8% | 0,00019692083496880564 |
+| H | 0,00059371444285966080 | 0,00019963261857597336 | 66,4% | 0,0008114313298477616 |
+
+Distribution pre-rounding đầy đủ (min / p50 / p95 / max):
+
+- X: `0 / 0,00005970288156725845 / 0,00011078548965143264 / 0,0002590519657967305`
+- Y: `0 / 0,00010118706239889419 / 0,00015537087476183430 / 0,00016111441278240934`
+- W: `0 / 0,000040211883979845986 / 0,00012730034607383311 / 0,00019692083496880564`
+- H: `0 / 0,00011925237070793682 / 0,00019963261857597336 / 0,0008114313298477616`
+
+Final rounded 1/1000 chỉ là quantization của output, không phải acceptance pre-rounding:
+
+- X: `0 / 0 / 0 / 0,001`
+- Y: `0 / 0 / 0 / 0,001`
+- W: `0 / 0 / 0 / 0`
+- H: `0 / 0 / 0,001 / 0,001`
+
+### Duplicate, moving và annotate ~60 box
+
+- Duplicate ambiguity: **25/25 khung**; frame-local merge: **0**; cross-frame track identity loss: **0**. Test riêng giữ hai ID ổn định cho hai vị trí cùng text qua toàn bộ 25 khung.
+- Stabilized moving lag p50 / p95 / max: **0 / 7,1054273576×10⁻¹⁵ / 7,1054273576×10⁻¹⁵ cycle**; ngưỡng là p95 ≤2 và max ≤3.
+- Annotate vẫn gọi trực tiếp `FrameAnnotator.Annotate` thật, 60 box, Debug, 3 warm-up, 20 mẫu; không OCR sidecar, không game/OBS/streaming.
+
+| Run | Avg | P50 | P95 | Min | Max | JPEG |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 27,155785 ms | 25,3118 ms | 34,9193 ms | 17,7983 ms | 50,7577 ms | 79.925 B |
+| 2 | 24,562840 ms | 24,4008 ms | 26,1152 ms | 23,5061 ms | 26,5563 ms | 79.925 B |
+| 3 | 25,148910 ms | 24,5806 ms | 27,7944 ms | 23,8263 ms | 28,5612 ms | 79.925 B |
+
+Cửa sổ CPU quanh ba run có 4 mẫu: mean **20,65%**, max **26,85%**, thấp hơn T006 (mean 37,55%, max 42,04%). Điều kiện đo này tốt hơn baseline nên cả avg và p95 đều ≤40 ms trong ba run; đây chỉ là microbenchmark GDI+/CPU, không phải acceptance game+streaming hay T032.
+
+### Verify và blocker
+
+- New tracker/composer: **8/8 passed**.
+- Focused affected classes (`ResultBoxTrackerTests`, `ResultFrameComposerTests`, `TranslateCycleSinkTests`, `OcrLoopCliTests`, `OcrLoopTests`, `PipelineHostTests`): **150 total, 0 failed, 1 skipped**; skip là PaddleOCR real-sidecar không khả dụng và không tính là pass.
+- Full C# suite run 1: **1935 total, 1 failed, 2 skipped, 2 not run**; fail là `LineGrouperTests.ManyLinesTwoColumns_GroupsPerColumn_Fast` vượt budget 5 ms đúng 5 ms. Class isolated: **28/28 passed**.
+- Full C# suite run 2: **1935 total, 1 failed, 2 skipped, 2 not run**; fail là `GoogleWebTranslatorTests.Translate_SlowerThanTimeout_ThrowsTimeout` nhận `FormatException` thay vì `TimeoutException`. Class isolated: **15/15 passed**. Hai failure đều không thuộc vùng T007 và đã được cô lập lại, nhưng full suite vẫn không có run sạch nào.
+- PaddleOCR remains unavailable; no package installed and no skip counted as pass.
+
+### Lệnh reproduce
+
+```powershell
+$evidence = "C:\Users\trucn\AppData\Local\Temp\opencode\retran-t007"
+$testTemp = "C:\Users\trucn\AppData\Local\Temp\opencode\retran-t007-tests"
+New-Item -ItemType Directory -Force $evidence, $testTemp | Out-Null
+$env:RETRAN_T006_EVIDENCE = $evidence
+$env:TEMP = $testTemp
+$env:TMP = $testTemp
+dotnet build "ReTran.Tests/ReTran.Tests.csproj" --nologo -p:WindowsAppSdkBootstrapInitialize=false
+dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" `
+  -class "ReTran.Tests.Perf.ResultStabilityHarness" -noAutoReporters -noLogo -noColor
+```
+
+Raw evidence: `%LOCALAPPDATA%\Temp\opencode\retran-t007\` (`result-stability-t006.json`, `run-1.json`, `run-2.json`, `run-3.json`, `cpu-samples.json`, `full-suite.log`, `full-suite-2.log`); các file này không được commit.

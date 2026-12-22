@@ -149,8 +149,12 @@ public sealed class TranslateCycleSink : ICycleSink
             {
                 if (node is not JsonObject spot) continue;
                 string text = ReadText(spot["text"]);
-                var (x, y, w, h) = SpotGeometry.NormalizeQuad(
+                var (normalizedX, normalizedY, normalizedW, normalizedH) = SpotGeometry.NormalizeQuad(
                     spot["box"] as JsonArray, frameWidth, frameHeight);
+                double x = RoundNormalized(normalizedX);
+                double y = RoundNormalized(normalizedY);
+                double w = RoundNormalized(normalizedW);
+                double h = RoundNormalized(normalizedH);
                 bool paragraph = spot["paragraph"] is JsonValue pv && pv.GetValueKind() == JsonValueKind.True;
                 string? translated;
                 lock (_sync) _session.TryGetValue(text, out translated);
@@ -462,4 +466,11 @@ public sealed class TranslateCycleSink : ICycleSink
         node is JsonValue value && value.TryGetValue<string>(out string? text) && text is not null
             ? text
             : string.Empty;
+
+    /// <summary>
+    /// Rounds normalized geometry to the wire and annotation precision of 1/1000.
+    /// Làm tròn geometry đã chuẩn hoá về độ chính xác 1/1000 dùng trên wire và annotation.
+    /// </summary>
+    private static double RoundNormalized(double value) =>
+        Math.Round(value * 1000d, MidpointRounding.AwayFromZero) / 1000d;
 }

@@ -10,6 +10,7 @@ using ReTran.Core.JsonRpc;
 using ReTran.Core.Llm;
 using ReTran.Core.Ocr;
 using ReTran.Core.OcrClient;
+using ReTran.Core.Serve.Results;
 using ReTran.Core.Translate;
 
 /// <summary>
@@ -364,6 +365,7 @@ public sealed class PipelineHost : IAsyncDisposable
                 // đăng ký lỗi, handler ghi chú và dọn dẹp vẫn dùng chung.
                 OcrPipeline? pipeline = null;
                 ICycleSink? sink = null;
+                IResultFrameComposer? composer = null;
                 if (full)
                 {
                     string context = spec.Hook is { } hookTarget
@@ -374,6 +376,7 @@ public sealed class PipelineHost : IAsyncDisposable
                     pipeline = new OcrPipeline(rpc, new OcrDiff(), spec.MergeLines, spec.Merge);
                     sink = new TranslateCycleSink(context, spec.Src, spec.Dst, spec.Translator,
                         new JsonRpcCacheChannel(_server), _server, _stderr, snapshot, spec.CornerTicks, appearance);
+                    composer = new ResultFrameComposer();
                 }
 
                 var session = new Session(source, snapshot, trackAnnotatedFrames: _annotator is not null)
@@ -432,7 +435,7 @@ public sealed class PipelineHost : IAsyncDisposable
                 }
 
                 session.Loop = full
-                    ? Task.Run(() => RunSessionAsync(session, spec.ToOptions(), pipeline!, sink!))
+                    ? Task.Run(() => RunSessionAsync(session, spec.ToOptions(), pipeline!, sink!, composer!))
                     : Task.Run(() => RunPreviewSessionAsync(session));
             }
 
@@ -1582,12 +1585,14 @@ public sealed class PipelineHost : IAsyncDisposable
     /// khi loop kết thúc mà không do stop, rồi kết thúc phiên.
     /// </summary>
     private async Task RunSessionAsync(
-        Session session, OcrLoopOptions options, OcrPipeline pipeline, ICycleSink sink)
+        Session session, OcrLoopOptions options, OcrPipeline pipeline, ICycleSink sink,
+        IResultFrameComposer composer)
     {
         try
         {
             await OcrLoop.RunAsync(options, session.Source, pipeline, sink, _stderr, session.Cts.Token,
-                reason => NotifyStateOnce(session, reason), shmName: _ocrShmName ?? OcrShm.Name);
+                reason => NotifyStateOnce(session, reason), shmName: _ocrShmName ?? OcrShm.Name,
+                composer: composer);
             if (!session.StopRequested)
                 NotifyStateOnce(session, "capture-error"); // no onFatal: first call wins (a fatal reason was already sent, if any)
         }

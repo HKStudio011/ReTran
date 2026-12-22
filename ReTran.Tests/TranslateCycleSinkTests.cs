@@ -161,6 +161,40 @@ public class TranslateCycleSinkTests
     }
 
     [Fact]
+    public async Task Cycle_RoundedOutput_UsesOneThousandthForWireAndSnapshot()
+    {
+        var notifier = new StubNotifier();
+        var snapshot = new AnnotationSnapshot();
+        var sink = Create(new StubTranslator(), new StubCache(), notifier, snapshot: snapshot);
+        JsonObject result = new()
+        {
+            ["spots"] = new JsonArray(new JsonObject
+            {
+                ["box"] = JsonNode.Parse(
+                    "[[123.45,57.49],[345.67,57.49],[345.67,171.23],[123.45,171.23]]"),
+                ["text"] = "ROUND",
+                ["score"] = 0.9,
+            }),
+            ["new_texts"] = new JsonArray("ROUND"),
+            ["elapsed_ms"] = 1,
+        };
+
+        await sink.OnCycleAsync(1, 1000, 500, result, CancellationToken.None);
+
+        JsonObject box = Assert.Single(notifier.Single("frame.translated")!["boxes"]!.AsArray())!.AsObject();
+        Assert.Equal(0.123, box["x"]!.GetValue<double>(), 10);
+        Assert.Equal(0.115, box["y"]!.GetValue<double>(), 10);
+        Assert.Equal(0.222, box["w"]!.GetValue<double>(), 10);
+        Assert.Equal(0.227, box["h"]!.GetValue<double>(), 10);
+
+        AnnotBox snapshotBox = Assert.Single(snapshot.TryGet()!.Boxes);
+        Assert.Equal(0.123, snapshotBox.X, 10);
+        Assert.Equal(0.115, snapshotBox.Y, 10);
+        Assert.Equal(0.222, snapshotBox.W, 10);
+        Assert.Equal(0.227, snapshotBox.H, 10);
+    }
+
+    [Fact]
     public async Task NewTexts_Misses_TranslatedThenPut()
     {
         var cache = new StubCache { Hits = new() { ["A"] = "α" }, Misses = new List<string> { "B" } };

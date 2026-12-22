@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ReTran.Core.Capture;
 using ReTran.Core.Serve;
+using ReTran.Core.Serve.Results;
 using CaptureFrame = ReTran.Core.Capture.Frame;
 using Brush = System.Drawing.Brush;
 using Color = System.Drawing.Color;
@@ -48,15 +49,15 @@ public sealed class ResultStabilityHarness
 
     private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
 
-    /// <summary>Candidate constants recorded by T006; T007 implements and may only adjust them with new harness evidence.</summary>
-    /// <summary>Các hằng số ứng viên được T006 ghi lại; T007 triển khai và chỉ được điều chỉnh khi có evidence mới từ harness.</summary>
+    /// <summary>Final T007 constants; EmaAlpha and SnapCenterDistanceRatio were adjusted from the T006 candidates using the recorded harness failure.</summary>
+    /// <summary>Hằng số T007 cuối cùng; EmaAlpha và SnapCenterDistanceRatio được điều chỉnh từ ứng viên T006 dựa trên lỗi harness đã ghi nhận.</summary>
     internal static CandidateStabilityConstants Candidates { get; } = new(
         SampleWindow: 5,
-        EmaAlpha: 0.35,
+        EmaAlpha: 0.10,
         MissGraceCycles: 3,
         MinIoU: 0.12,
         TextSimilarity: 0.80,
-        SnapCenterDistanceRatio: 0.18,
+        SnapCenterDistanceRatio: 0.04,
         SnapSizeRatio: 0.30,
         NormalizedRoundDenominator: 1000);
 
@@ -104,8 +105,11 @@ public sealed class ResultStabilityHarness
         Assert.Equal(StaticFrameCount - 1, report.RawPixelDelta.X.Count);
         Assert.Equal(StaticFrameCount - 1, report.NormalizedDelta.X.Count);
         Assert.Equal(StaticFrameCount - 1, report.NormalizedRoundedDelta.X.Count);
+        Assert.Equal(StaticFrameCount - 1, report.StabilizedPreRoundingDelta.X.Count);
+        Assert.Equal(StaticFrameCount - 1, report.StabilizedRoundedDelta.X.Count);
         Assert.Equal(DuplicateFrameCount, report.DuplicateAmbiguousFrames);
         Assert.Equal(0, report.DuplicateMergeEvents);
+        Assert.Equal(0, report.DuplicateCrossFrameTrackIdentityEvents);
         Assert.Equal(0d, report.MovingLagP95Cycles, 9);
         Assert.Equal(AnnotateSampleCount, report.Annotate.Count);
         Assert.True(report.Annotate.AverageMs > 0d);
@@ -154,6 +158,17 @@ public sealed class ResultStabilityHarness
             new AxisDelta(2, 0d, 4d, 3d, 5d), 2));
         Assert.Throws<ArgumentException>(() => ValidateAnnotateDistribution(
             new AnnotateDistribution(1, -1d, 2d, 3d, 0d, 4d, 100)));
+
+        IReadOnlyList<MovingDetectorFrame> moving = CreateMovingFrames(2);
+        ResultBox finiteBox = new("X", 0.1d, 0.1d, 0.2d, 0.1d);
+        ResultBox nonFiniteBox = new("X", double.NaN, 0.1d, 0.2d, 0.1d);
+        MovingDetectorFrame nonFiniteTruth = moving[0] with { TruthCenterXPixels = double.NaN };
+        Assert.Throws<ArgumentException>(() => ComputeMovingLag(
+            [nonFiniteBox], moving, MovingStepXPixels, FrameWidth));
+        Assert.Throws<ArgumentException>(() => ComputeMovingLag(
+            [finiteBox], [moving[0], nonFiniteTruth], MovingStepXPixels, FrameWidth));
+        Assert.Throws<ArgumentException>(() => ComputeMovingLag(
+            [finiteBox], [moving[0], moving[1]], double.NaN, FrameWidth));
     }
 
     internal static ResultStabilityReport RunBaseline()
@@ -177,25 +192,41 @@ public sealed class ResultStabilityHarness
         ValidateNormalizedBoxes(normalizedStatic, normalized: true);
         ValidateNormalizedBoxes(roundedStatic, normalized: true);
 
+        ResultBox[] stabilizedStaticPreRounding = RunStaticTracker(staticFrames);
+        ResultBox[] stabilizedStaticRounded = stabilizedStaticPreRounding.Select(RoundBox).ToArray();
+        ValidateNormalizedBoxes(stabilizedStaticPreRounding, normalized: true);
+        ValidateNormalizedBoxes(stabilizedStaticRounded, normalized: true);
+
         ResultBox[] normalizedMoving = movingFrames
             .Select(frame => NormalizeBox(frame.DetectorFrame.Spots[0])).ToArray();
         ValidateNormalizedBoxes(normalizedMoving, normalized: true);
         MovingLagDistribution movingLag = ComputeMovingLag(
             normalizedMoving, movingFrames, MovingStepXPixels, FrameWidth);
+        ResultBox[] stabilizedMoving = RunMovingTracker(movingFrames);
+        ValidateNormalizedBoxes(stabilizedMoving, normalized: true);
+        MovingLagDistribution stabilizedMovingLag = ComputeMovingLag(
+            stabilizedMoving, movingFrames, MovingStepXPixels, FrameWidth);
 
         DuplicateBaseline duplicate = ComputeDuplicateBaseline(duplicateFrames);
+        int duplicateTrackIdentityEvents = ComputeDuplicateCrossFrameTrackIdentityEvents(duplicateFrames);
 
         AnnotateDistribution annotate = MeasureAnnotate();
         ResultStabilityReport report = new(
             StaticFrameCount: staticFrames.Count,
-            RawPixelDelta: ComputeDistribution(rawStatic, normalized: false),
-            NormalizedDelta: ComputeDistribution(normalizedStatic, normalized: true),
-            NormalizedRoundedDelta: ComputeDistribution(roundedStatic, normalized: true),
+            RawPixelDelta: ComputeAxisDistribution(rawStatic, normalized: false),
+            NormalizedDelta: ComputeAxisDistribution(normalizedStatic, normalized: true),
+            NormalizedRoundedDelta: ComputeAxisDistribution(roundedStatic, normalized: true),
+            StabilizedPreRoundingDelta: ComputeAxisDistribution(stabilizedStaticPreRounding, normalized: true),
+            StabilizedRoundedDelta: ComputeAxisDistribution(stabilizedStaticRounded, normalized: true),
             DuplicateAmbiguousFrames: duplicate.AmbiguousFrames,
             DuplicateMergeEvents: duplicate.MergeEvents,
+            DuplicateCrossFrameTrackIdentityEvents: duplicateTrackIdentityEvents,
             MovingLagP50Cycles: movingLag.P50,
             MovingLagP95Cycles: movingLag.P95,
             MovingLagMaxCycles: movingLag.Max,
+            StabilizedMovingLagP50Cycles: stabilizedMovingLag.P50,
+            StabilizedMovingLagP95Cycles: stabilizedMovingLag.P95,
+            StabilizedMovingLagMaxCycles: stabilizedMovingLag.Max,
             Annotate: annotate,
             Candidates: Candidates);
         ValidateReport(report);
@@ -381,13 +412,57 @@ public sealed class ResultStabilityHarness
         ValidateDistribution(report.NormalizedRoundedDelta.Y, report.StaticFrameCount - 1);
         ValidateDistribution(report.NormalizedRoundedDelta.W, report.StaticFrameCount - 1);
         ValidateDistribution(report.NormalizedRoundedDelta.H, report.StaticFrameCount - 1);
+        ValidateDistribution(report.StabilizedPreRoundingDelta.X, report.StaticFrameCount - 1);
+        ValidateDistribution(report.StabilizedPreRoundingDelta.Y, report.StaticFrameCount - 1);
+        ValidateDistribution(report.StabilizedPreRoundingDelta.W, report.StaticFrameCount - 1);
+        ValidateDistribution(report.StabilizedPreRoundingDelta.H, report.StaticFrameCount - 1);
+        ValidateDistribution(report.StabilizedRoundedDelta.X, report.StaticFrameCount - 1);
+        ValidateDistribution(report.StabilizedRoundedDelta.Y, report.StaticFrameCount - 1);
+        ValidateDistribution(report.StabilizedRoundedDelta.W, report.StaticFrameCount - 1);
+        ValidateDistribution(report.StabilizedRoundedDelta.H, report.StaticFrameCount - 1);
         ValidateAnnotateDistribution(report.Annotate);
         if (report.DuplicateAmbiguousFrames != DuplicateFrameCount || report.DuplicateMergeEvents != 0)
             throw new InvalidOperationException("The duplicate-text baseline is inconsistent.");
-        if (report.MovingLagP50Cycles < 0d || report.MovingLagP95Cycles < report.MovingLagP50Cycles
+        if (report.DuplicateCrossFrameTrackIdentityEvents != 0)
+            throw new InvalidOperationException(
+                $"Duplicate text lost cross-frame track identity {report.DuplicateCrossFrameTrackIdentityEvents} time(s).");
+        if (!double.IsFinite(report.MovingLagP50Cycles)
+            || !double.IsFinite(report.MovingLagP95Cycles)
+            || !double.IsFinite(report.MovingLagMaxCycles)
+            || report.MovingLagP50Cycles < 0d
+            || report.MovingLagP95Cycles < report.MovingLagP50Cycles
             || report.MovingLagMaxCycles < report.MovingLagP95Cycles)
             throw new InvalidOperationException("The moving-lag baseline is inconsistent.");
+        if (!double.IsFinite(report.StabilizedMovingLagP50Cycles)
+            || !double.IsFinite(report.StabilizedMovingLagP95Cycles)
+            || !double.IsFinite(report.StabilizedMovingLagMaxCycles)
+            || report.StabilizedMovingLagP50Cycles < 0d
+            || report.StabilizedMovingLagP95Cycles < report.StabilizedMovingLagP50Cycles
+            || report.StabilizedMovingLagMaxCycles < report.StabilizedMovingLagP95Cycles)
+            throw new InvalidOperationException("The stabilized moving-lag result is inconsistent.");
+
+        ValidateStabilizedAxis(report.NormalizedDelta.X, report.StabilizedPreRoundingDelta.X, "X");
+        ValidateStabilizedAxis(report.NormalizedDelta.Y, report.StabilizedPreRoundingDelta.Y, "Y");
+        ValidateStabilizedAxis(report.NormalizedDelta.W, report.StabilizedPreRoundingDelta.W, "W");
+        ValidateStabilizedAxis(report.NormalizedDelta.H, report.StabilizedPreRoundingDelta.H, "H");
+        if (report.StabilizedMovingLagP95Cycles > 2d || report.StabilizedMovingLagMaxCycles > 3d)
+            throw new InvalidOperationException(
+                $"Stabilized moving lag p95 {report.StabilizedMovingLagP95Cycles:R} / max {report.StabilizedMovingLagMaxCycles:R} exceeds 2 / 3 cycles.");
     }
+
+    private static void ValidateStabilizedAxis(AxisDelta baseline, AxisDelta stabilized, string axis)
+    {
+        if (stabilized.P95 > baseline.P95 * 0.5d)
+            throw new InvalidOperationException(
+                $"{axis} stabilized pre-rounding p95 {stabilized.P95:R} is not at least 50% below normalized baseline {baseline.P95:R}.");
+        if (stabilized.P95 > 0.0005d)
+            throw new InvalidOperationException(
+                $"{axis} stabilized pre-rounding p95 {stabilized.P95:R} exceeds 0.0005.");
+        if (stabilized.Max > 0.001d)
+            throw new InvalidOperationException(
+                $"{axis} stabilized pre-rounding max {stabilized.Max:R} exceeds 0.001.");
+    }
+
 
     private static DetectorSpot AssertSingleStatic(DetectorFrame frame)
     {
@@ -447,7 +522,7 @@ public sealed class ResultStabilityHarness
         Math.Round(box.W * Candidates.NormalizedRoundDenominator) / Candidates.NormalizedRoundDenominator,
         Math.Round(box.H * Candidates.NormalizedRoundDenominator) / Candidates.NormalizedRoundDenominator);
 
-    private static AxisDistribution ComputeDistribution(IReadOnlyList<ResultBox> boxes, bool normalized)
+    internal static AxisDistribution ComputeAxisDistribution(IReadOnlyList<ResultBox> boxes, bool normalized)
     {
         ValidateNormalizedBoxes(boxes, normalized);
         if (boxes.Count < 2)
@@ -460,22 +535,34 @@ public sealed class ResultStabilityHarness
             AxisStatistics(boxes.Count - 1, [.. boxes.Skip(1).Select((box, index) => Math.Abs(box.H - boxes[index].H))]));
     }
 
-    private static MovingLagDistribution ComputeMovingLag(
+    internal static MovingLagDistribution ComputeMovingLag(
         IReadOnlyList<ResultBox> boxes,
         IReadOnlyList<MovingDetectorFrame> truth,
         double stepXPixels,
         int frameWidth)
     {
+        ArgumentNullException.ThrowIfNull(boxes);
+        ArgumentNullException.ThrowIfNull(truth);
         if (boxes.Count != truth.Count || boxes.Count < 2)
             throw new ArgumentException("Moving boxes and ground truth must have the same non-empty count.", nameof(boxes));
-        if (stepXPixels <= 0d)
-            throw new ArgumentException("Moving step must be positive.", nameof(stepXPixels));
+        if (!double.IsFinite(stepXPixels) || stepXPixels <= 0d)
+            throw new ArgumentException("Moving step must be finite and positive.", nameof(stepXPixels));
 
-        double[] lag =
-        [
-            .. boxes.Select((box, index) => Math.Abs(
-                (box.X + box.W / 2d) * frameWidth - truth[index].TruthCenterXPixels) / stepXPixels),
-        ];
+        double[] lag = new double[boxes.Count];
+        for (int index = 0; index < boxes.Count; index++)
+        {
+            ResultBox box = boxes[index];
+            double centerXPixels = (box.X + box.W / 2d) * frameWidth;
+            double truthCenterXPixels = truth[index].TruthCenterXPixels;
+            if (!double.IsFinite(box.X) || !double.IsFinite(box.W)
+                || !double.IsFinite(centerXPixels) || !double.IsFinite(truthCenterXPixels))
+                throw new ArgumentException(
+                    "Moving boxes and ground-truth centers must be finite.", nameof(boxes));
+            lag[index] = Math.Abs(centerXPixels - truthCenterXPixels) / stepXPixels;
+        }
+
+        if (lag.Any(value => !double.IsFinite(value)))
+            throw new ArgumentException("Moving lag must be finite.", nameof(boxes));
         Array.Sort(lag);
         return new MovingLagDistribution(Percentile(lag, 0.50), Percentile(lag, 0.95), lag[^1]);
     }
@@ -502,6 +589,83 @@ public sealed class ResultStabilityHarness
         }
 
         return new DuplicateBaseline(ambiguous, merges);
+    }
+
+    private static ResultBox[] RunStaticTracker(IReadOnlyList<DetectorFrame> frames)
+    {
+        ResultBoxTracker tracker = new();
+        var boxes = new List<ResultBox>(frames.Count);
+        foreach (DetectorFrame frame in frames)
+        {
+            TrackedResultBox tracked = AssertSingleTracked(tracker.Update(ToObservations(frame)), frame.Sequence);
+            boxes.Add(new ResultBox(tracked.Text, tracked.X, tracked.Y, tracked.W, tracked.H));
+        }
+
+        return [.. boxes];
+    }
+
+    private static ResultBox[] RunMovingTracker(IReadOnlyList<MovingDetectorFrame> frames)
+    {
+        ResultBoxTracker tracker = new();
+        var boxes = new List<ResultBox>(frames.Count);
+        foreach (MovingDetectorFrame frame in frames)
+        {
+            TrackedResultBox tracked = AssertSingleTracked(
+                tracker.Update(ToObservations(frame.DetectorFrame)), frame.DetectorFrame.Sequence);
+            boxes.Add(new ResultBox(tracked.Text, tracked.X, tracked.Y, tracked.W, tracked.H));
+        }
+
+        return [.. boxes];
+    }
+
+    private static TrackedResultBox AssertSingleTracked(
+        IReadOnlyList<TrackedResultBox> boxes, long frameSequence)
+    {
+        if (boxes.Count != 1)
+            throw new InvalidOperationException(
+                $"Expected one stabilized track in frame {frameSequence}, got {boxes.Count}.");
+        return boxes[0];
+    }
+
+    private static IReadOnlyList<ResultBoxObservation> ToObservations(DetectorFrame frame) =>
+        [.. frame.Spots.Select(spot =>
+        {
+            (double X, double Y, double W, double H) = SpotGeometry.NormalizeQuad(
+                spot.Quad, FrameWidth, FrameHeight);
+            return new ResultBoxObservation(spot.Text, X, Y, W, H);
+        })];
+
+    private static int ComputeDuplicateCrossFrameTrackIdentityEvents(IReadOnlyList<DetectorFrame> frames)
+    {
+        ResultBoxTracker tracker = new();
+        var expectedIds = new Dictionary<string, IReadOnlyList<int>>(StringComparer.Ordinal);
+        var sides = new Dictionary<int, string>();
+        int events = 0;
+
+        foreach (DetectorFrame frame in frames)
+        {
+            IReadOnlyList<TrackedResultBox> results = tracker.Update(ToObservations(frame));
+            foreach (IGrouping<string, TrackedResultBox> group in results.GroupBy(
+                         result => result.Text, StringComparer.Ordinal))
+            {
+                if (group.Count() < 2) continue;
+                int[] ids = [.. group.Select(result => result.Id)];
+                if (ids.Distinct().Count() != ids.Length) events++;
+                if (!expectedIds.TryGetValue(group.Key, out IReadOnlyList<int>? expected))
+                    expectedIds[group.Key] = ids;
+                else if (!ids.SequenceEqual(expected))
+                    events++;
+
+                foreach (TrackedResultBox result in group)
+                {
+                    string side = result.X + result.W / 2d < 0.5d ? "left" : "right";
+                    if (!sides.TryAdd(result.Id, side) && sides[result.Id] != side)
+                        events++;
+                }
+            }
+        }
+
+        return events;
     }
 
     private static AnnotateDistribution MeasureAnnotate()
@@ -651,11 +815,17 @@ public sealed class ResultStabilityHarness
         AxisDistribution RawPixelDelta,
         AxisDistribution NormalizedDelta,
         AxisDistribution NormalizedRoundedDelta,
+        AxisDistribution StabilizedPreRoundingDelta,
+        AxisDistribution StabilizedRoundedDelta,
         int DuplicateAmbiguousFrames,
         int DuplicateMergeEvents,
+        int DuplicateCrossFrameTrackIdentityEvents,
         double MovingLagP50Cycles,
         double MovingLagP95Cycles,
         double MovingLagMaxCycles,
+        double StabilizedMovingLagP50Cycles,
+        double StabilizedMovingLagP95Cycles,
+        double StabilizedMovingLagMaxCycles,
         AnnotateDistribution Annotate,
         CandidateStabilityConstants Candidates);
 }
