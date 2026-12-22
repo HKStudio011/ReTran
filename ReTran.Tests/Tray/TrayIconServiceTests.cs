@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using ReTran_App.Core;
 using ReTran_App.Services;
 using ReTran_App.Services.Tray;
 
@@ -20,12 +21,13 @@ public class TrayIconServiceTests
     private sealed class FakeActions : ITrayActions
     {
         public bool OverlayOn { get; set; }
-        public bool Running { get; set; } = true;
+        public PipelineRuntimePhase Phase { get; set; } = PipelineRuntimePhase.Running;
+        public SourceSelection? ActiveSource { get; set; } = new(false, 0, null);
         public bool ThrowOnOverlay { get; set; }
         public bool MenuVisible { get; set; }
         public List<string> Calls { get; } = new();
         public bool OverlayIsOn => OverlayOn;
-        public bool PipelineRunning => Running;
+        public PipelineRuntimeSnapshot Runtime => new(Phase, false, ActiveSource, ActiveSource, null);
         public void SetOverlay(bool on)
         {
             if (ThrowOnOverlay) throw new InvalidOperationException("simulated");
@@ -44,7 +46,12 @@ public class TrayIconServiceTests
     private static (TrayIconService Svc, FakeTrayHost Host, FakeActions Actions, I18nService L) Create(bool overlayOn, bool running)
     {
         var host = new FakeTrayHost();
-        var actions = new FakeActions { OverlayOn = overlayOn, Running = running };
+        var actions = new FakeActions
+        {
+            OverlayOn = overlayOn,
+            Phase = running ? PipelineRuntimePhase.Running : PipelineRuntimePhase.Stopped,
+            ActiveSource = running ? new SourceSelection(false, 0, null) : null,
+        };
         var l = new I18nService();
         l.Set("vi");
         return (new TrayIconService(host, actions, l, new AppNotifier(new ToastService(), host, () => false, () => false, NullLogger<AppNotifier>.Instance), NullLogger<TrayIconService>.Instance), host, actions, l);
@@ -95,6 +102,20 @@ public class TrayIconServiceTests
         var (svc, host, actions, l) = Create(overlayOn: false, running: false);
         svc.Start();
         host.Raise(TrayCommandId.ToggleOverlay);
+        Assert.Equal("overlay:True", actions.Calls.Single());
+        Assert.Equal(l["tray.overlay.appliesAtStart"], host.Balloons.Last());
+    }
+
+    [Fact]
+    public void Selected_ToggleOverlay_AfterCoreExit_UsesSharedRuntimeErrorPhase()
+    {
+        var (svc, host, actions, l) = Create(overlayOn: false, running: true);
+        actions.Phase = PipelineRuntimePhase.Error;
+        actions.ActiveSource = null;
+        svc.Start();
+
+        host.Raise(TrayCommandId.ToggleOverlay);
+
         Assert.Equal("overlay:True", actions.Calls.Single());
         Assert.Equal(l["tray.overlay.appliesAtStart"], host.Balloons.Last());
     }

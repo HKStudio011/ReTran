@@ -14,14 +14,17 @@ namespace ReTran_App.Services.FloatingMenu;
 
 /// <summary>
 /// Wires the floating menu's intents and window events to settings, the overlay toggle and the
-/// pipeline: every intent persists its change immediately (applied on the next start), rebuilds the
-/// MenuState snapshot with live RunStats numbers, renders it through <see cref="FloatingMenuRenderer"/>
-/// and pushes the bitmap to the host. Redraws are leading-edge throttled (default 66 ms ≈ 15 fps)
-/// and only happen on real state change — no timer, no new thread.
-/// Nối các intent và sự kiện cửa sổ của menu nổi với cài đặt, công tắc lớp phủ và pipeline: mỗi
-/// intent lưu thay đổi ngay (áp dụng ở lần Start kế tiếp), dựng lại snapshot MenuState kèm số liệu
-/// RunStats trực tiếp, render qua FloatingMenuRenderer và đẩy bitmap cho host. Redraw được throttle
-/// leading-edge (mặc định 66 ms ≈ 15 fps) và chỉ xảy ra khi state đổi thật — không timer, không thread mới.
+/// shared pipeline runtime: quick language/rhythm changes persist for the next session, source
+/// changes replace an existing session in place, and lifecycle actions go through the controller.
+/// The menu rebuilds its state from Pipeline.Runtime and live RunStats, renders through
+/// <see cref="FloatingMenuRenderer"/> and pushes the bitmap to the host. Redraws are leading-edge
+/// throttled (default 66 ms ≈ 15 fps) and only happen on real state change — no timer, no new thread.
+/// Nối các intent và sự kiện cửa sổ của menu nổi với cài đặt, công tắc lớp phủ và runtime pipeline
+/// dùng chung: thay đổi ngôn ngữ/nhịp nhanh được lưu cho phiên kế tiếp, thay đổi nguồn thay thế
+/// phiên hiện tại tại chỗ, còn các action vòng đời đi qua controller. Menu dựng state từ
+/// Pipeline.Runtime và RunStats trực tiếp, render qua FloatingMenuRenderer và đẩy bitmap cho host.
+/// Redraw được throttle leading-edge (mặc định 66 ms ≈ 15 fps) và chỉ xảy ra khi state đổi thật —
+/// không timer, không thread mới.
 /// </summary>
 /// <remarks>
 /// Threading: the service is not bound to a UI thread. Host events arrive on the overlay worker
@@ -146,7 +149,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
                 wallpaperLog ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<WallpaperRenderCache>.Instance);
         }
 
-        _pipeline.StateChanged += OnRunStateChanged;
+        _pipeline.RuntimeChanged += OnRuntimeChanged;
         _pipeline.PipelineStateChanged += OnPipelineLoopChanged;
         _settings.Changed += OnSettingsChanged;
         _stats.Changed += OnStatsChanged;
@@ -243,37 +246,37 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     }
 
     /// <summary>
-    /// Starts the pipeline from the persisted source triple (spec D8–D10). A window source with no
-    /// stored handle is refused with the error line plus a notification — the pipeline is NOT started
-    /// and the settings are NOT mutated. RPC failures surface as the error line plus a notification;
-    /// an ocr-model-missing rejection gets the friendly "model not installed" detail. The error line
-    /// stays drawn until a later successful intent clears it — a passive repaint (e.g. the ~1 s stats
-    /// tick) must not wipe it.
-    /// Khởi động pipeline từ bộ ba nguồn đã lưu (spec D8–D10). Nguồn cửa sổ không có handle được từ
-    /// chối bằng dòng lỗi kèm thông báo — KHÔNG khởi động pipeline và KHÔNG đổi cài đặt. Lỗi RPC hiện
-    /// thành dòng lỗi kèm thông báo; lỗi thiếu model OCR nhận chi tiết thân thiện "chưa cài model".
-    /// Dòng lỗi giữ nguyên cho đến khi một intent thành công sau đó xóa nó — một lần vẽ thụ động (vd
-    /// tick thống kê ~1 s) không được phép xóa nó.
+    /// Runs the phase-driven primary runtime action: start Core for a stopped or failed runtime, run
+    /// the preview session when ready or paused, or pause the full session when running.
+    /// Thực hiện thao tác runtime chính theo phase: khởi động Core khi đã dừng hoặc lỗi, chạy phiên
+    /// preview khi đã sẵn sàng hoặc tạm dừng, hoặc tạm dừng phiên đầy đủ khi đang chạy.
     /// </summary>
-    /// <returns>A task that completes when the start attempt finishes (success or handled failure). Task hoàn tất khi nỗ lực start kết thúc (thành công hoặc thất bại đã xử lý).</returns>
-    public async Task StartPipelineAsync()
+    /// <returns>A task that completes when the action finishes or reports a handled failure. Task hoàn tất khi thao tác kết thúc hoặc báo lỗi đã xử lý.</returns>
+    internal async Task PrimaryActionAsync()
     {
+        PipelineRuntimePhase phase;
         string? refuse = null;
         SourceSelection? selection = null;
         lock (_gate)
         {
             if (_disposed) return;
-            AppSettings s = _settings.Load();
-            if (s.SourceUseWindow && string.IsNullOrWhiteSpace(s.SourceHwnd))
+            PipelineRuntimeSnapshot runtime = _pipeline.Runtime;
+            phase = runtime.Phase;
+            if (runtime.IsBusy || phase is PipelineRuntimePhase.Starting or PipelineRuntimePhase.Stopping) return;
+            if (phase is not (PipelineRuntimePhase.Ready or PipelineRuntimePhase.Running or PipelineRuntimePhase.Paused))
             {
-                // D10: a stale window source must never silently fall back to monitor 0.
-                // D10: nguồn cửa sổ cũ không được âm thầm rơi về màn hình 0.
-                refuse = _L["menu.error.noWindow"];
-            }
-            else
-            {
-                selection = new SourceSelection(s.SourceUseWindow, s.SourceMonitor,
-                    s.SourceUseWindow ? s.SourceHwnd : null);
+                AppSettings s = _settings.Load();
+                if (s.SourceUseWindow && string.IsNullOrWhiteSpace(s.SourceHwnd))
+                {
+                    // D10: a stale window source must never silently fall back to monitor 0.
+                    // D10: nguồn cửa sổ cũ không được âm thầm rơi về màn hình 0.
+                    refuse = _L["menu.error.noWindow"];
+                }
+                else
+                {
+                    selection = new SourceSelection(s.SourceUseWindow, s.SourceMonitor,
+                        s.SourceUseWindow ? s.SourceHwnd : null);
+                }
             }
         }
 
@@ -285,12 +288,17 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
 
         try
         {
-            await _pipeline.StartAsync(selection!, CancellationToken.None).ConfigureAwait(false);
+            if (phase is PipelineRuntimePhase.Ready or PipelineRuntimePhase.Paused)
+                await _pipeline.RunAsync(CancellationToken.None).ConfigureAwait(false);
+            else if (phase == PipelineRuntimePhase.Running)
+                await _pipeline.PauseAsync(CancellationToken.None).ConfigureAwait(false);
+            else
+                await _pipeline.StartCoreAsync(selection!, CancellationToken.None).ConfigureAwait(false);
         }
         catch (RpcException ex) when (!PipelineController.IsOcrModelMissing(ex))
         {
-            // A failed start keeps the error line drawn — only the success path below clears it.
-            // Start thất bại giữ dòng lỗi trên panel — chỉ nhánh thành công bên dưới mới xóa nó.
+            // A failed action keeps the error line drawn — only the success path below clears it.
+            // Thao tác thất bại giữ dòng lỗi trên panel — chỉ nhánh thành công bên dưới mới xóa nó.
             lock (_gate) { if (!_disposed) SetError(_L.Fmt("menu.error.startFailed", ex.Message)); }
             return;
         }
@@ -305,15 +313,15 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         }
         catch (OperationCanceledException)
         {
-            // Cancelled start (shutdown, user cancel): no error line, no notification.
-            // Start bị hủy (app thoát, người dùng hủy): không dòng lỗi, không thông báo.
+            // Cancelled action (shutdown, user cancel): no error line, no notification.
+            // Thao tác bị hủy (app thoát, người dùng hủy): không dòng lỗi, không thông báo.
             return;
         }
         catch (Exception ex)
         {
             // A menu click must never take the worker thread down with an unobserved task exception.
             // Một cú click menu không được kéo sập worker thread bằng task exception không quan sát.
-            _log.LogWarning(ex, "Pipeline start failed.");
+            _log.LogWarning(ex, "Pipeline primary action failed.");
             lock (_gate) { if (!_disposed) SetError(_L.Fmt("menu.error.startFailed", ex.Message)); }
             return;
         }
@@ -327,16 +335,58 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     }
 
     /// <summary>
-    /// Stops the current pipeline session (Core treats stop as idempotent). An RPC failure here is
-    /// logged only — Core already owns the stopped state and the pinned key set has no stop-failure
-    /// string, so reusing the start-failure line would mislead.
-    /// Dừng phiên pipeline hiện tại (Core coi dừng là idempotent). Lỗi RPC ở đây chỉ được log — Core
-    /// đã sở hữu trạng thái dừng và bộ key ghim không có chuỗi lỗi-dừng nên tái dùng dòng lỗi-start
-    /// sẽ gây hiểu nhầm.
+    /// Restarts the current session in place through the shared controller.
+    /// Khởi động lại phiên hiện tại tại chỗ thông qua controller dùng chung.
+    /// </summary>
+    /// <returns>A task that completes when the restart finishes or reports a handled failure. Task hoàn tất khi việc khởi động lại kết thúc hoặc báo lỗi đã xử lý.</returns>
+    internal async Task RestartActionAsync()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            PipelineRuntimeSnapshot runtime = _pipeline.Runtime;
+            if (runtime.IsBusy || runtime.Phase is PipelineRuntimePhase.Starting or PipelineRuntimePhase.Stopping) return;
+        }
+
+        try
+        {
+            await _pipeline.RestartAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Pipeline restart failed.");
+            lock (_gate) { if (!_disposed) SetError(_L.Fmt("menu.error.startFailed", ex.Message)); }
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _errorLine = null;
+            RequestRedraw();
+        }
+    }
+
+    /// <summary>
+    /// Stops the current session and Core through the shared controller. An RPC failure is logged
+    /// only because the runtime snapshot remains the source of truth for the next draw.
+    /// Dừng phiên hiện tại và Core thông qua controller dùng chung. Lỗi RPC chỉ được log vì ảnh chụp
+    /// runtime vẫn là nguồn sự thật cho lần vẽ kế tiếp.
     /// </summary>
     /// <returns>A task that completes when the stop attempt finishes. Task hoàn tất khi nỗ lực dừng kết thúc.</returns>
-    public async Task StopPipelineAsync()
+    internal async Task StopActionAsync()
     {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            PipelineRuntimeSnapshot runtime = _pipeline.Runtime;
+            if (runtime.IsBusy || runtime.Phase == PipelineRuntimePhase.Stopping) return;
+        }
+
         bool ok = false;
         try
         {
@@ -372,7 +422,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         lock (_gate)
         {
             if (_disposed) return;
-            running = _pipeline.IsRunning; // plain property — safe to read under the gate
+            running = _pipeline.Runtime.Phase == PipelineRuntimePhase.Running;
         }
         if (!running) return;
 
@@ -512,26 +562,104 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     }
 
     /// <summary>
-    /// Selects a capture source from the open list: persists the triple immediately (monitor →
-    /// SourceMonitor, window → SourceUseWindow + SourceHwnd), closes the list and does NOT stop a
-    /// running pipeline — the new source applies on the next Start.
-    /// Chọn nguồn capture từ danh sách đang mở: lưu bộ ba ngay (màn hình → SourceMonitor, cửa sổ →
-    /// SourceUseWindow + SourceHwnd), đóng danh sách và KHÔNG Stop pipeline đang chạy — nguồn mới áp
-    /// dụng ở lần Start kế tiếp.
+    /// Selects a capture source from the open list. The source triple is persisted first; when a Core
+    /// session exists the controller replaces the session in place, otherwise the persisted value is
+    /// the pending source for the next start. Failure or cancellation restores the committed source.
+    /// Chọn nguồn capture từ danh sách đang mở. Bộ ba nguồn được lưu trước; khi đã có phiên Core,
+    /// controller thay phiên tại chỗ, nếu không giá trị đã lưu là nguồn chờ cho lần start kế tiếp.
+    /// Thất bại hoặc hủy sẽ khôi phục nguồn đã commit.
     /// </summary>
     /// <param name="item">The chosen source item. Mục nguồn được chọn.</param>
-    public void SelectSource(SourceItem item)
+    /// <returns>A task that completes when persistence and any in-place replacement finish. Task hoàn tất khi việc lưu và thay thế tại chỗ (nếu có) kết thúc.</returns>
+    internal async Task SelectSourceAsync(SourceItem item)
     {
         ArgumentNullException.ThrowIfNull(item);
+        SourceSelection requested;
+        AppSettings snapshot;
+        bool hasSession;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            snapshot = _settings.Load();
+            PipelineRuntimeSnapshot runtime = _pipeline.Runtime;
+            hasSession = runtime.ActiveSource is not null
+                && (runtime.Phase is PipelineRuntimePhase.Ready
+                    or PipelineRuntimePhase.Running
+                    or PipelineRuntimePhase.Paused);
+            requested = item.IsMonitor
+                ? new SourceSelection(false, item.Id, null)
+                : new SourceSelection(true, 0, item.HwndHex);
+            _errorLine = null;
+            _sourceListOpen = false;
+
+            try
+            {
+                _settings.Update(current => item.IsMonitor
+                    ? current with { SourceUseWindow = false, SourceMonitor = item.Id }
+                    : current with { SourceUseWindow = true, SourceHwnd = item.HwndHex });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _log.LogWarning(ex, "Could not persist floating-menu source selection.");
+                SetError(_L["settings.status.saveFailed"]);
+                return;
+            }
+        }
+
+        if (!hasSession) return;
+
+        try
+        {
+            await _pipeline.ReplaceSourceAsync(requested, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_gate)
+            {
+                if (_disposed) return;
+                RestoreSourceSettings(snapshot);
+                _errorLine = null;
+                RequestRedraw();
+            }
+            return;
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Pipeline source replacement failed.");
+            lock (_gate)
+            {
+                if (_disposed) return;
+                // Set the line before restoring: the settings write can consume this redraw's leading edge.
+                SetError(_L.Fmt("deck.error.replaceSource", ex.Message));
+                RestoreSourceSettings(snapshot);
+            }
+            return;
+        }
+
         lock (_gate)
         {
             if (_disposed) return;
             _errorLine = null;
-            _sourceListOpen = false;
-            Func<AppSettings, AppSettings> update = item.IsMonitor
-                ? s => s with { SourceUseWindow = false, SourceMonitor = item.Id }
-                : s => s with { SourceUseWindow = true, SourceHwnd = item.HwndHex };
-            Persist(update);
+            RequestRedraw();
+        }
+    }
+
+    /// <summary>Restores only the committed source triple after a failed replacement. Chỉ khôi phục bộ ba nguồn đã commit sau khi thay thế thất bại.</summary>
+    /// <param name="snapshot">Settings read before the optimistic source write. Cài đặt đọc trước khi ghi nguồn lạc quan.</param>
+    private void RestoreSourceSettings(AppSettings snapshot) // caller holds _gate
+    {
+        try
+        {
+            _settings.Update(current => current with
+            {
+                SourceUseWindow = snapshot.SourceUseWindow,
+                SourceMonitor = snapshot.SourceMonitor,
+                SourceHwnd = snapshot.SourceHwnd,
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.LogWarning(ex, "Could not restore the committed floating-menu source after replacement failure.");
         }
     }
 
@@ -587,12 +715,18 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
                     Persist(s => s with { FloatingMenuCollapsed = true });
                     break;
 
-                case FloatingMenuLayout.RowStartStop:
-                    // Fire-and-forget on the worker thread: both intents catch every failure of their
-                    // own, so no exception escapes into the host's event dispatch.
-                    // Gọi lửa-rồi-để trên worker thread: cả hai intent tự bắt hết lỗi của mình nên
-                    // không exception nào thoát ra ngoài dispatch event của host.
-                    _ = state.Running ? StopPipelineAsync() : StartPipelineAsync();
+                case FloatingMenuLayout.RowRuntime:
+                    // Fire-and-forget on the worker thread: every action catches its own failures,
+                    // so no exception escapes into the host's event dispatch.
+                    // Gọi lửa-rồi-để trên worker thread: mọi action tự bắt lỗi của mình nên không
+                    // exception nào thoát ra ngoài dispatch event của host.
+                    _ = hit.Value.Zone switch
+                    {
+                        MenuZone.Primary => PrimaryActionAsync(),
+                        MenuZone.Restart => RestartActionAsync(),
+                        MenuZone.Stop => StopActionAsync(),
+                        _ => Task.CompletedTask,
+                    };
                     break;
 
                 case FloatingMenuLayout.RowSource:
@@ -637,7 +771,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
                     if (hit.Value.RowId >= FloatingMenuLayout.SourceItemBase)
                     {
                         int index = hit.Value.RowId - FloatingMenuLayout.SourceItemBase;
-                        if (index < state.Sources.Count) SelectSource(state.Sources[index]);
+                        if (index < state.Sources.Count) _ = SelectSourceAsync(state.Sources[index]);
                     }
                     break;
             }
@@ -678,7 +812,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         {
             if (_disposed) return;
             _disposed = true;
-            _pipeline.StateChanged -= OnRunStateChanged;
+            _pipeline.RuntimeChanged -= OnRuntimeChanged;
             _pipeline.PipelineStateChanged -= OnPipelineLoopChanged;
             _settings.Changed -= OnSettingsChanged;
             _stats.Changed -= OnStatsChanged;
@@ -698,7 +832,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     // nào được phép bỏ qua nó, đó chính là ý của Review Focus #6 (bão redraw). Mỗi handler tự cách ly
     // lỗi của mình: RunStats phát từ callback timer, nơi exception không quan sát sẽ giết tiến trình,
     // và một subscriber ném lỗi trên bất kỳ nguồn nào cũng không được kéo sập vòng chạy của nguồn đó.
-    private void OnRunStateChanged() => SafeRequestRedraw("pipeline state change");
+    private void OnRuntimeChanged() => SafeRequestRedraw("pipeline runtime change");
     private void OnPipelineLoopChanged(bool running, string? reason) => SafeRequestRedraw("pipeline loop change");
     private void OnSettingsChanged() => SafeRequestRedraw("settings change");
     private void OnStatsChanged() => SafeRequestRedraw("stats change");
@@ -921,7 +1055,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     {
         return new MenuState(
             Collapsed: s.FloatingMenuCollapsed,
-            Running: _pipeline.IsRunning,
+            Runtime: _pipeline.Runtime,
             SourceLabel: SourceLabelFor(s),
             OverlayOn: s.OverlayOnGame, // persisted per toggle — reading _overlay.IsEnabled here would cross into its gate
             Dst: s.Dst,
@@ -950,7 +1084,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     /// </summary>
     private string SourceLabelFor(AppSettings s) // caller holds _gate
     {
-        SourceSelection? active = _pipeline.ActiveSource;
+        SourceSelection? active = _pipeline.Runtime.ActiveSource;
         bool useWindow = active is not null ? active.UseWindow : s.SourceUseWindow;
         if (useWindow)
         {

@@ -640,6 +640,11 @@ public static class I18nStrings
         // Menu nổi + mục tray Hiện/ẩn menu nổi (spec 2026-11-04)
         ["tray.menu.showHideMenu"] = "Hiện/ẩn menu nổi",
         ["menu.row.start"] = "Bắt đầu",
+        ["menu.row.run"] = "Chạy",
+        ["menu.row.pause"] = "Tạm dừng",
+        ["menu.row.restart"] = "Khởi động lại",
+        ["menu.row.starting"] = "Đang khởi động",
+        ["menu.row.stopping"] = "Đang dừng",
         ["menu.row.stop"] = "Dừng",
         ["menu.row.source"] = "Nguồn",
         ["menu.row.overlay"] = "Lớp phủ",
@@ -1292,6 +1297,11 @@ public static class I18nStrings
         // Floating menu + tray show/hide item (spec 2026-11-04) — English mirror of the Vi block above.
         ["tray.menu.showHideMenu"] = "Show/hide floating menu",
         ["menu.row.start"] = "Start",
+        ["menu.row.run"] = "Run",
+        ["menu.row.pause"] = "Pause",
+        ["menu.row.restart"] = "Restart",
+        ["menu.row.starting"] = "Starting",
+        ["menu.row.stopping"] = "Stopping",
         ["menu.row.stop"] = "Stop",
         ["menu.row.source"] = "Source",
         ["menu.row.overlay"] = "Overlay",

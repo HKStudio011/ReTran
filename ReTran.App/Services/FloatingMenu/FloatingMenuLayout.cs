@@ -13,8 +13,10 @@ namespace ReTran_App.Services.FloatingMenu;
 public sealed record SourceItem(bool IsMonitor, int Id, string Label, string? HwndHex);
 
 /// <summary>
-/// Click zone inside a menu row: Whole is a regular click, Left/Right are the two stepper halves (− / +).
-/// Vùng nhấn trong một row của menu: Whole là click thường, Left/Right là hai nửa stepper (− / +).
+/// Click zone inside a menu row: Whole is a regular click, Left/Right are the two stepper halves (− / +),
+/// and Primary/Restart/Stop are the three runtime-control zones.
+/// Vùng nhấn trong một row của menu: Whole là click thường, Left/Right là hai nửa stepper (− / +),
+/// còn Primary/Restart/Stop là ba vùng điều khiển runtime.
 /// </summary>
 public enum MenuZone
 {
@@ -26,6 +28,15 @@ public enum MenuZone
 
     /// <summary>Right 40-px edge of a stepper row (increment). Mép phải 40 px của row stepper (tăng).</summary>
     Right,
+
+    /// <summary>Phase-driven primary runtime action. Thao tác runtime chính theo phase.</summary>
+    Primary,
+
+    /// <summary>Restart the current session in place. Khởi động lại phiên hiện tại tại chỗ.</summary>
+    Restart,
+
+    /// <summary>Stop the current session and Core. Dừng phiên hiện tại và Core.</summary>
+    Stop,
 }
 
 /// <summary>
@@ -43,7 +54,7 @@ public readonly record struct MenuHit(int RowId, MenuZone Zone);
 /// layout luôn nhất quán.
 /// </summary>
 /// <param name="Collapsed">Whether the menu shows only the chip. Menu đang ở dạng chip (thu gọn) hay không.</param>
-/// <param name="Running">Whether the pipeline is running (drives the Start/Stop label and whether the overlay control is enabled). Pipeline có đang chạy không (quyết định nhãn Start/Stop và việc bật được control lớp phủ).</param>
+/// <param name="Runtime">The shared pipeline runtime snapshot mirrored by this draw. Ảnh chụp runtime pipeline dùng chung mà lần vẽ này phản chiếu.</param>
 /// <param name="SourceLabel">Current source display text, e.g. "Màn hình 1" / "game.exe — Tít…" / "(chưa chọn cửa sổ)". Chữ nguồn hiện tại, ví dụ "Màn hình 1" / "game.exe — Tít…" / "(chưa chọn cửa sổ)".</param>
 /// <param name="OverlayOn">Whether the overlay is on. Lớp phủ đang bật không.</param>
 /// <param name="Dst">Destination language code. Mã ngôn ngữ đích.</param>
@@ -60,7 +71,7 @@ public readonly record struct MenuHit(int RowId, MenuZone Zone);
 /// <param name="TranslatedLineCount">Boxes with a non-empty translation on the latest overlay frame (live). Số hộp có bản dịch không rỗng trên khung overlay mới nhất (trực tiếp).</param>
 public sealed record MenuState(
     bool Collapsed,
-    bool Running,
+    PipelineRuntimeSnapshot Runtime,
     string SourceLabel,
     bool OverlayOn,
     string Dst,
@@ -120,14 +131,20 @@ public static class FloatingMenuLayout
     /// <summary>Width of the Left/Right stepper zones at each row edge. Độ rộng vùng Left/Right stepper ở mỗi mép row.</summary>
     public const int StepperZoneWidth = 40;
 
+    /// <summary>Width of one runtime primary/restart/stop hit zone. Độ rộng một vùng nhấn primary/restart/stop của runtime.</summary>
+    public const int RuntimeControlZoneWidth = 72;
+
+    /// <summary>Left edge of the three runtime control zones, measured from the panel left edge. Cận trái của ba vùng điều khiển runtime, đo từ mép trái panel.</summary>
+    public const int RuntimeControlLeft = PanelWidth - 3 * RuntimeControlZoneWidth;
+
     /// <summary>Side of the collapse button in the header's right corner, vertically centred. Cạnh nút thu gọn ở góc phải header, căn giữa theo chiều dọc.</summary>
     public const int CollapseButtonSize = 24;
 
     /// <summary>Distance from the work-area edge for the default first-run position. Khoảng cách mép work area cho vị trí mặc định lần đầu.</summary>
     public const int EdgeMargin = 16;
 
-    /// <summary>Row id of the Start/Stop button row. Row id của row nút Start/Stop.</summary>
-    public const int RowStartStop = 0;
+    /// <summary>Row id of the phase-driven runtime control row. Row id của row điều khiển runtime theo phase.</summary>
+    public const int RowRuntime = 0;
 
     /// <summary>Row id of the capture-source row. Row id của row chọn nguồn capture.</summary>
     public const int RowSource = 1;
@@ -254,6 +271,20 @@ public static class FloatingMenuLayout
                     if (x < px + StepperZoneWidth) return new MenuHit(id, MenuZone.Left);
                     if (x >= px + pw - StepperZoneWidth) return new MenuHit(id, MenuZone.Right);
                 }
+                else if (kind == "runtime")
+                {
+                    int controlsLeft = px + RuntimeControlLeft;
+                    if (x < controlsLeft) return new MenuHit(id, MenuZone.Whole);
+                    int zone = (x - controlsLeft) / RuntimeControlZoneWidth;
+                    MenuZone resolved = zone switch
+                    {
+                        0 => MenuZone.Primary,
+                        1 when s.Runtime.ActiveSource is not null => MenuZone.Restart,
+                        2 when s.Runtime.ActiveSource is not null => MenuZone.Stop,
+                        _ => MenuZone.Whole,
+                    };
+                    return new MenuHit(id, resolved);
+                }
                 return new MenuHit(id, MenuZone.Whole);
             }
 
@@ -274,14 +305,14 @@ public static class FloatingMenuLayout
     /// dòng hint/lỗi không phải row — chúng nằm giữa row Thống kê và row đóng menu (xem HitTest).
     /// </summary>
     /// <param name="s">The menu state snapshot. Snapshot trạng thái menu.</param>
-    /// <returns>(Id, Kind) per row; Kind is one of "startstop" | "source" | "overlay" | "cycle" | "stepper" | "switch" | "stats" | "close" | "sourceitem". (Id, Kind) mỗi row; Kind là một trong "startstop" | "source" | "overlay" | "cycle" | "stepper" | "switch" | "stats" | "close" | "sourceitem".</returns>
+    /// <returns>(Id, Kind) per row; Kind is one of "runtime" | "source" | "overlay" | "cycle" | "stepper" | "switch" | "stats" | "close" | "sourceitem". (Id, Kind) mỗi row; Kind là một trong "runtime" | "source" | "overlay" | "cycle" | "stepper" | "switch" | "stats" | "close" | "sourceitem".</returns>
     public static IReadOnlyList<(int Id, string Kind)> Rows(MenuState s)
     {
         if (s.Collapsed) return Array.Empty<(int Id, string Kind)>();
 
         var rows = new List<(int Id, string Kind)>
         {
-            (RowStartStop, "startstop"),
+            (RowRuntime, "runtime"),
             (RowSource, "source"),
         };
         if (s.SourceListOpen)

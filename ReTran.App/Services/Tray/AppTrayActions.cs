@@ -80,12 +80,12 @@ public sealed class AppTrayActions : ITrayActions
     public bool OverlayIsOn => _overlay.IsEnabled;
 
     /// <summary>
-    /// Whether the capture/OCR pipeline is running; the tray uses it to explain that an overlay
-    /// switched on while the pipeline is stopped only appears at the next start.
-    /// Pipeline capture/OCR có đang chạy; khay dùng giá trị này để giải thích rằng overlay bật lúc
-    /// pipeline đang dừng chỉ hiện ở lần Start kế tiếp.
+    /// Reads the controller's shared runtime snapshot on demand; the tray never caches a second
+    /// running state, so Core exit is reflected by the next tray read.
+    /// Đọc ảnh chụp runtime dùng chung từ controller khi cần; tray không cache trạng thái chạy thứ
+    /// hai nên Core exit được phản ánh ở lần đọc tray kế tiếp.
     /// </summary>
-    public bool PipelineRunning => _pipeline.IsRunning;
+    public PipelineRuntimeSnapshot Runtime => _pipeline.Runtime;
 
     /// <summary>
     /// Turns the game overlay on or off through the overlay service, which also persists the choice

@@ -1,5 +1,6 @@
 using System.Globalization;
 using SD = System.Drawing;
+using ReTran_App.Core;
 using ReTran_App.Services;
 using ReTran_App.Services.Branding;
 using ReTran_App.Services.OverlayWindow;
@@ -40,10 +41,10 @@ public static class FloatingMenuRenderer
     /// <summary>Hint/error line font size (pixels). Cỡ chữ dòng hint/lỗi (pixel).</summary>
     private const int TinySize = 11;
 
-    /// <summary>Start/Stop button width (pixels). Rộng nút Start/Stop (pixel).</summary>
+    /// <summary>Runtime control button width (pixels). Rộng nút điều khiển runtime (pixel).</summary>
     private const float ButtonWidth = 64f;
 
-    /// <summary>Start/Stop button height (pixels). Cao nút Start/Stop (pixel).</summary>
+    /// <summary>Runtime control button height (pixels). Cao nút điều khiển runtime (pixel).</summary>
     private const float ButtonHeight = 28f;
 
     /// <summary>Switch track width (pixels). Rộng track switch (pixel).</summary>
@@ -159,16 +160,20 @@ public static class FloatingMenuRenderer
     }
 
     /// <summary>
-    /// Every user-facing string the floating menu draws, resolved once per draw: the eleven row labels
-    /// (menu.row.* — Start/Stop feed the button), the three dedicated stats-block labels (menu.stats.*)
-    /// whose "source"/"dst" lines reuse the Source/Dst row labels, and the hint line
-    /// (menu.note.nextStart).
-    /// Mọi chuỗi hướng người dùng mà menu nổi vẽ, phân giải một lần mỗi lần vẽ: mười một nhãn row
-    /// (menu.row.* — Start/Stop nuôi nút), ba nhãn riêng của vùng thống kê (menu.stats.*) trong đó hai
-    /// dòng "nguồn"/"dịch sang" tái dùng nhãn row Nguồn/Dịch sang, và dòng hint (menu.note.nextStart).
+    /// Every user-facing string the floating menu draws, resolved once per draw: the runtime and
+    /// settings row labels (menu.row.*), the three dedicated stats-block labels (menu.stats.*) whose
+    /// "source"/"dst" lines reuse the Source/Dst row labels, and the hint line (menu.note.nextStart).
+    /// Mọi chuỗi hướng người dùng mà menu nổi vẽ, phân giải một lần mỗi lần vẽ: các nhãn row runtime
+    /// và cài đặt (menu.row.*), ba nhãn riêng của vùng thống kê (menu.stats.*) trong đó hai dòng
+    /// "nguồn"/"dịch sang" tái dùng nhãn row Nguồn/Dịch sang, và dòng hint (menu.note.nextStart).
     /// </summary>
     internal sealed record MenuStrings(
         string Start,
+        string Run,
+        string Pause,
+        string Restart,
+        string Starting,
+        string Stopping,
         string Stop,
         string Source,
         string Overlay,
@@ -199,7 +204,8 @@ public static class FloatingMenuRenderer
     {
         if (l is null)
             return new MenuStrings(
-                Start: "Start", Stop: "Stop",
+                Start: "Start", Run: "Run", Pause: "Pause", Restart: "Restart",
+                Starting: "Starting", Stopping: "Stopping", Stop: "Stop",
                 Source: "Nguồn", Overlay: "Lớp phủ", Dst: "Dịch sang", Src: "Ngôn ngữ nguồn",
                 OcrFps: "Nhịp OCR", CaptureFps: "Nhịp chụp", MergeLines: "Gộp nhiều dòng",
                 Stats: "Thống kê", CloseMenu: "Tắt menu nổi",
@@ -207,7 +213,9 @@ public static class FloatingMenuRenderer
                 StatFps: "FPS", StatBoxes: "Box", StatLines: "Dòng dịch");
 
         return new MenuStrings(
-            Start: l["menu.row.start"], Stop: l["menu.row.stop"],
+            Start: l["menu.row.start"], Run: l["menu.row.run"], Pause: l["menu.row.pause"],
+            Restart: l["menu.row.restart"], Starting: l["menu.row.starting"], Stopping: l["menu.row.stopping"],
+            Stop: l["menu.row.stop"],
             Source: l["menu.row.source"], Overlay: l["menu.row.overlay"], Dst: l["menu.row.dst"], Src: l["menu.row.src"],
             OcrFps: l["menu.row.ocrFps"], CaptureFps: l["menu.row.captureFps"], MergeLines: l["menu.row.mergeLines"],
             Stats: l["menu.row.stats"], CloseMenu: l["menu.row.closeMenu"],
@@ -265,11 +273,11 @@ public static class FloatingMenuRenderer
 
         switch (kind)
         {
-            case "startstop":
+            case "runtime":
                 // "Pipeline" has no i18n key in the pinned table — stays hardcoded.
                 // "Pipeline" không có key i18n trong bảng ghim — giữ hardcode.
                 DrawLabel(g, "Pipeline", px, midY, format, textBrush);
-                DrawStartStopButton(g, s.Running, s.Running ? t.Stop : t.Start, px + pw - RowPadX, midY, format, path);
+                DrawRuntimeControls(g, s, t, px, midY, format, path);
                 break;
 
             case "source":
@@ -292,7 +300,8 @@ public static class FloatingMenuRenderer
                 // Disabled while the pipeline is not running (40% alpha in DrawSwitch).
                 // Disabled khi pipeline chưa chạy (alpha 40% trong DrawSwitch).
                 DrawLabel(g, t.Overlay, px, midY, format, textBrush);
-                DrawSwitch(g, px + pw - RowPadX, midY, s.OverlayOn, s.Running);
+                DrawSwitch(g, px + pw - RowPadX, midY, s.OverlayOn,
+                    s.Runtime.Phase == PipelineRuntimePhase.Running);
                 break;
 
             case "cycle":
@@ -351,25 +360,61 @@ public static class FloatingMenuRenderer
     }
 
     /// <summary>
-    /// Start/Stop button at the row's right edge: accent outline per pipeline state and the resolved
-    /// label centred in it.
-    /// Nút Start/Stop ở mép phải row: viền màu nhấn theo trạng thái pipeline và nhãn đã phân giải căn
-    /// giữa trong nút.
+    /// Draws the phase-driven primary action plus the session-only restart and stop controls in their
+    /// three contiguous hit zones. Busy transitions render the available controls dimmed.
+    /// Vẽ thao tác chính theo phase cùng hai control restart và stop chỉ có khi có phiên, trong ba vùng
+    /// nhấn liền nhau. Khi đang chuyển trạng thái, các control hiện có được vẽ mờ.
     /// </summary>
-    private static void DrawStartStopButton(SD.Graphics g, bool running, string text, float rightX, float midY,
+    private static void DrawRuntimeControls(SD.Graphics g, MenuState s, MenuStrings t, int px, float midY,
         SD.StringFormat format, SD.Drawing2D.GraphicsPath path)
     {
-        SD.Color accent = running ? ErrorColor : BoxAnnotationStyle.TickColor;
-        using var brush = new SD.SolidBrush(accent);
-        using var pen = new SD.Pen(accent, 1f);
+        PipelineRuntimeSnapshot runtime = s.Runtime;
+        bool hasSession = runtime.ActiveSource is not null;
+        bool busy = runtime.IsBusy || runtime.Phase is PipelineRuntimePhase.Starting or PipelineRuntimePhase.Stopping;
+        float alpha = busy ? 0.4f : 1f;
+        string primary = runtime.Phase switch
+        {
+            PipelineRuntimePhase.Starting => t.Starting,
+            PipelineRuntimePhase.Ready => t.Run,
+            PipelineRuntimePhase.Running => t.Pause,
+            PipelineRuntimePhase.Paused => t.Run,
+            PipelineRuntimePhase.Stopping => t.Stop,
+            _ => t.Start,
+        };
+        SD.Color primaryAccent = runtime.Phase == PipelineRuntimePhase.Running
+            ? ErrorColor
+            : BoxAnnotationStyle.TickColor;
+
+        DrawRuntimeButton(g, primary, primaryAccent, 0, px, midY, format, path, alpha);
+        if (hasSession)
+        {
+            DrawRuntimeButton(g, t.Restart, BoxAnnotationStyle.TickColor, 1, px, midY, format, path, alpha);
+            DrawRuntimeButton(g, t.Stop, ErrorColor, 2, px, midY, format, path, alpha);
+        }
+    }
+
+    /// <summary>
+    /// Draws one outlined runtime-control button right-aligned inside its hit zone.
+    /// Vẽ một nút điều khiển runtime có viền, căn phải trong vùng nhấn của nó.
+    /// </summary>
+    private static void DrawRuntimeButton(SD.Graphics g, string text, SD.Color accent, int zone, int px, float midY,
+        SD.StringFormat format, SD.Drawing2D.GraphicsPath path, float alpha)
+    {
+        float rightX = px + FloatingMenuLayout.RuntimeControlLeft
+            + (zone + 1) * FloatingMenuLayout.RuntimeControlZoneWidth - 8f;
+        using var brush = new SD.SolidBrush(Alpha(accent, alpha));
+        using var pen = new SD.Pen(Alpha(accent, alpha), 1f);
 
         BoxAnnotationStyle.BuildRoundedRect(path, new SD.RectangleF(rightX - ButtonWidth, midY - ButtonHeight / 2f,
             ButtonWidth, ButtonHeight), 8f);
         g.DrawPath(pen, path);
 
-        SD.Font font = BoxAnnotationStyle.GetFont(SmallSize);
-        SD.SizeF size = g.MeasureString(text, font, new SD.PointF(0f, 0f), format);
-        g.DrawString(text, font, brush, rightX - ButtonWidth + (ButtonWidth - size.Width) / 2f, midY - size.Height / 2f, format);
+        SD.Font font = BoxAnnotationStyle.GetFont(TinySize);
+        string value = BoxAnnotationStyle.TruncateToFit(g, text, TinySize, ButtonWidth - 8f,
+            ButtonHeight, format, 1);
+        SD.SizeF size = g.MeasureString(value, font, new SD.PointF(0f, 0f), format);
+        g.DrawString(value, font, brush, rightX - ButtonWidth + (ButtonWidth - size.Width) / 2f,
+            midY - size.Height / 2f, format);
     }
 
     /// <summary>
