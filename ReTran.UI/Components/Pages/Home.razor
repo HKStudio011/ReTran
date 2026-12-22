@@ -315,18 +315,16 @@
     private string? DisplayError => _pipelineError
         ?? (Pipeline.Runtime.Error is null ? null : L.Fmt("home.status.coreError", Pipeline.Runtime.Error));
 
-    private string SourceDisplay
+    private string SourceDisplay => DescribeSource(Pipeline.Runtime.ActiveSource ?? BuildSelection());
+
+    private string DescribeSource(SourceSelection selection)
     {
-        get
+        if (selection.UseWindow)
         {
-            if (_sourceKind is "window" or "game")
-            {
-                WindowInfo? match = _windows.FirstOrDefault(w => string.Equals(w.Hwnd, _windowHwnd, StringComparison.OrdinalIgnoreCase));
-                return match is null || match.Title.Length == 0 ? L["home.opt.pickWindow"] : match.Title;
-            }
-            int index = int.TryParse(_monitorId, out int parsed) ? parsed : 0;
-            return L.Fmt("deck.source.monitor", index);
+            WindowInfo? match = _windows.FirstOrDefault(w => string.Equals(w.Hwnd, selection.HwndHex, StringComparison.OrdinalIgnoreCase));
+            return match is null || match.Title.Length == 0 ? L["home.opt.pickWindow"] : match.Title;
         }
+        return L.Fmt("deck.source.monitor", selection.Monitor);
     }
 
     private string FrameSizeText => _frameW > 0 && _frameH > 0 ? $"{_frameW}×{_frameH}" : "—";
@@ -392,6 +390,7 @@
         }
 
         ApplySettings(SettingsStore.Load());
+        ApplyCommittedSourceToUi();
         _overlayOn = OverlaySvc.IsEnabled; // service là nguồn sự thật
         _ = LoadSourcesAsync();
         _ = CheckOcrModelsAsync(); // first-run: báo khi chưa có model OCR nào được cài
@@ -430,6 +429,43 @@
         // File ghi tay có thể chứa dst ngoài danh sách — thêm vào để select không bị trống.
         if (Array.IndexOf(_dstOptions, _quickDst) < 0) _dstOptions = [_quickDst, .. DefaultDstOptions];
     }
+
+    private void ApplyCommittedSourceToUi()
+    {
+        if (Pipeline.Runtime.ActiveSource is { } active)
+        {
+            ApplySourceSelection(active);
+            return;
+        }
+
+        ApplyPersistedSource(SettingsStore.Load());
+    }
+
+    private void ApplySourceSelection(SourceSelection selection)
+    {
+        _sourceKind = selection.UseHook ? "game" : selection.UseWindow ? "window" : "screen";
+        _monitorId = selection.UseWindow
+            ? "0"
+            : selection.Monitor.ToString(CultureInfo.InvariantCulture);
+        _windowHwnd = selection.HwndHex ?? string.Empty;
+    }
+
+    private void ApplyPersistedSource(AppSettings settings)
+    {
+        _sourceKind = settings.SourceUseWindow ? "window" : "screen";
+        _monitorId = settings.SourceUseWindow
+            ? "0"
+            : settings.SourceMonitor.ToString(CultureInfo.InvariantCulture);
+        _windowHwnd = settings.SourceHwnd ?? string.Empty;
+    }
+
+    private void RestoreSourceSettings(AppSettings snapshot) =>
+        SettingsStore.Update(current => current with
+        {
+            SourceUseWindow = snapshot.SourceUseWindow,
+            SourceMonitor = snapshot.SourceMonitor,
+            SourceHwnd = snapshot.SourceHwnd,
+        });
 
     // Settings drawer lưu file trên cùng UI thread — Home đọc lại để nhãn provider/ngôn ngữ không cũ.
     private void OnSettingsChanged() => _ = InvokeAsync(async () =>
@@ -548,31 +584,76 @@
             return;
         }
 
-        SourceSelection selection = BuildSelection();
+        SourceSelection requested = BuildSelection();
+        AppSettings snapshot = SettingsStore.Load();
         if (!HasCoreSession)
         {
-            PersistSelection(selection);
-            StateHasChanged();
+            if (!PersistSelection(requested))
+            {
+                ApplyPersistedSource(snapshot);
+                StateHasChanged();
+            }
             return;
         }
 
+        bool persisted = false;
         await RunActionAsync(async () =>
         {
             _replacingSource = true;
-            if (_sourceKind == "game")
+            try
             {
-                HookConsentInfo consent = await HookConsent.InspectAsync(selection, CancellationToken.None);
-                if (!consent.IsAllowed)
+                SourceSelection selection = requested;
+                if (_sourceKind == "game")
                 {
-                    _pendingHookConsent = consent;
-                    _pendingHookReplacement = selection;
+                    HookConsentInfo consent = await HookConsent.InspectAsync(selection, CancellationToken.None);
+                    if (!consent.IsAllowed)
+                    {
+                        RestoreCommittedSource(snapshot);
+                        _pendingHookConsent = consent;
+                        _pendingHookReplacement = requested;
+                        return;
+                    }
+                    selection = HookSelection(consent.Identity);
+                }
+                if (!PersistSelection(selection))
+                {
+                    RestoreCommittedSource(snapshot);
                     return;
                 }
-                selection = HookSelection(consent.Identity);
+                persisted = true;
+                await Pipeline.ReplaceSourceAsync(selection, CancellationToken.None);
             }
-            if (!PersistSelection(selection)) return;
-            await Pipeline.ReplaceSourceAsync(selection, CancellationToken.None);
+            catch (Exception ex)
+            {
+                ReconcileFailedSourceReplacement(snapshot, persisted, ex);
+                throw;
+            }
         }, "deck.error.replaceSource");
+    }
+
+    private void RestoreCommittedSource(AppSettings snapshot)
+    {
+        if (Pipeline.Runtime.ActiveSource is { } active)
+        {
+            ApplySourceSelection(active);
+            return;
+        }
+
+        ApplyPersistedSource(snapshot);
+    }
+
+    private void ReconcileFailedSourceReplacement(AppSettings snapshot, bool persisted, Exception exception)
+    {
+        // A terminal Error keeps the requested source as the gated recovery intent; every other
+        // cancellation or restorable failure returns Home to the session/settings that still exist.
+        if (exception is not OperationCanceledException && Phase == PipelineRuntimePhase.Error
+            && Pipeline.Runtime.ActiveSource is null)
+        {
+            return;
+        }
+
+        if (persisted) RestoreSourceSettings(snapshot);
+        RestoreCommittedSource(snapshot);
     }
 
     private bool PersistSelection(SourceSelection selection)
@@ -599,7 +680,7 @@
         PipelineRuntimePhase.Starting or PipelineRuntimePhase.Stopping => Task.CompletedTask,
         PipelineRuntimePhase.Ready or PipelineRuntimePhase.Paused => RunPipelineAsync(),
         PipelineRuntimePhase.Running => PausePipelineAsync(),
-        PipelineRuntimePhase.Error => RestartPipelineAsync(),
+        PipelineRuntimePhase.Error => StartPipelineAsync(),
         _ => StartPipelineAsync(),
     };
 
@@ -652,22 +733,38 @@
     {
         if (_pendingHookConsent is not { } consent) return;
         SourceSelection? replacement = _pendingHookReplacement;
+        AppSettings snapshot = SettingsStore.Load();
+        bool persisted = false;
         await RunActionAsync(async () =>
         {
             // Chỉ callback khẳng định của dialog mới được ghi consent; inspected identity là nguồn đã kiểm tra duy nhất.
             _replacingSource = replacement is not null;
-            await HookConsent.GrantAsync(consent.Identity, CancellationToken.None);
-            _pendingHookConsent = null;
-            _pendingHookReplacement = null;
-            SourceSelection selection = HookSelection(consent.Identity);
-            if (replacement is not null)
+            try
             {
-                if (!PersistSelection(selection)) return;
-                await Pipeline.ReplaceSourceAsync(selection, CancellationToken.None);
+                await HookConsent.GrantAsync(consent.Identity, CancellationToken.None);
+                _pendingHookConsent = null;
+                _pendingHookReplacement = null;
+                SourceSelection selection = HookSelection(consent.Identity);
+                if (replacement is not null)
+                {
+                    ApplySourceSelection(selection);
+                    if (!PersistSelection(selection))
+                    {
+                        RestoreCommittedSource(snapshot);
+                        return;
+                    }
+                    persisted = true;
+                    await Pipeline.ReplaceSourceAsync(selection, CancellationToken.None);
+                }
+                else
+                {
+                    await StartSelectionAsync(selection);
+                }
             }
-            else
+            catch (Exception ex)
             {
-                await StartSelectionAsync(selection);
+                if (replacement is not null) ReconcileFailedSourceReplacement(snapshot, persisted, ex);
+                throw;
             }
         }, replacement is null ? "deck.error.start" : "deck.error.replaceSource");
     }

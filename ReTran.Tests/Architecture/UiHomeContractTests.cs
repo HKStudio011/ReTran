@@ -495,6 +495,87 @@ public class UiHomeContractTests
     }
 
     [Fact]
+    public async Task Home_ErrorRecovery_RespectsSetupGateAndUsesIntendedSource()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Settings.Save(AppSettings.Default with
+        {
+            SourceUseWindow = true,
+            SourceMonitor = 0,
+            SourceHwnd = "0x10",
+        });
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Error, null);
+        fx.Setup.IsComplete = false;
+        Home home = await fx.RenderHomeAsync();
+
+        await fx.InvokeHomeAsync(home, "PrimaryActionAsync");
+        Assert.Equal(0, fx.Pipeline.StartCoreCalls);
+        Assert.Equal(0, fx.Pipeline.RestartCalls);
+
+        fx.Setup.IsComplete = true;
+        fx.Setup.IsRunning = true;
+        await fx.InvokeHomeAsync(home, "PrimaryActionAsync");
+        Assert.Equal(0, fx.Pipeline.StartCoreCalls);
+        Assert.Equal(0, fx.Pipeline.RestartCalls);
+
+        fx.Setup.IsRunning = false;
+        await fx.InvokeHomeAsync(home, "PrimaryActionAsync");
+        Assert.Equal(1, fx.Pipeline.StartCoreCalls);
+        Assert.Equal(0, fx.Pipeline.RestartCalls);
+        Assert.Equal(new SourceSelection(true, 0, "0x10"), fx.Pipeline.LastSource);
+    }
+
+    [Fact]
+    public async Task Home_SourceReplacementFailure_RestoresCommittedSelection()
+    {
+        await using var fx = new HomeTestHarness();
+        var committed = new SourceSelection(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        fx.Pipeline.FailNextReplace = true;
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "window");
+
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(new SourceSelection(true, 0, "0x10"), fx.Pipeline.LastAttemptedSource);
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        Assert.Equal(PipelineRuntimePhase.Ready, fx.Pipeline.Phase);
+        Assert.False(fx.Settings.Load().SourceUseWindow);
+        Assert.Null(fx.Settings.Load().SourceHwnd);
+        Assert.Equal("screen", await fx.GetFieldAsync<string>(home, "_sourceKind"));
+        Assert.Equal("0", await fx.GetFieldAsync<string>(home, "_monitorId"));
+        Assert.Contains("replacement failed",
+            SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError"),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Home_GameReplacementConsentCancel_RestoresCommittedSelection()
+    {
+        await using var fx = new HomeTestHarness();
+        var committed = new SourceSelection(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "game");
+        Assert.NotNull(SettingsModalContract.GetPrivateField<HookConsentInfo?>(home, "_pendingHookConsent"));
+        Assert.Equal(new SourceSelection(true, 0, "0x10", UseHook: true),
+            SettingsModalContract.GetPrivateField<SourceSelection?>(home, "_pendingHookReplacement"));
+        Assert.Equal("screen", await fx.GetFieldAsync<string>(home, "_sourceKind"));
+
+        await fx.InvokeHomeAsync(home, "CancelHookConsent");
+
+        Assert.Null(SettingsModalContract.GetPrivateField<HookConsentInfo?>(home, "_pendingHookConsent"));
+        Assert.Null(SettingsModalContract.GetPrivateField<SourceSelection?>(home, "_pendingHookReplacement"));
+        Assert.Equal(0, fx.Pipeline.ReplaceCalls);
+        Assert.False(fx.Settings.Load().SourceUseWindow);
+        Assert.Equal("screen", await fx.GetFieldAsync<string>(home, "_sourceKind"));
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+    }
+
+    [Fact]
     public async Task Home_RuntimeSmoke_StartPreviewRunPauseSourceRestartStop_ScreenAndWindow()
     {
         await using var fx = new HomeTestHarness();
@@ -810,6 +891,8 @@ public class UiHomeContractTests
                 : null;
         public PipelineRuntimeSnapshot Runtime => new(Phase, false, ActiveSource, _activeSource, null);
         public SourceSelection? LastSource { get; private set; }
+        public SourceSelection? LastAttemptedSource { get; private set; }
+        public bool FailNextReplace { get; set; }
         public int StartCalls { get; private set; }
         public int StartCoreCalls { get; private set; }
         public int RunCalls { get; private set; }
@@ -882,6 +965,12 @@ public class UiHomeContractTests
         {
             ReplaceCalls++;
             RequireSession();
+            LastAttemptedSource = source;
+            if (FailNextReplace)
+            {
+                FailNextReplace = false;
+                throw new InvalidOperationException("replacement failed");
+            }
             LastSource = source;
             SetPhase(Phase, source);
             return Task.CompletedTask;
