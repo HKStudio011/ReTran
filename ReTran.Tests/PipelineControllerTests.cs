@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
@@ -1679,6 +1680,148 @@ public class PipelineControllerTests : IDisposable
         Assert.Equal([PipelineRuntimePhase.Starting, PipelineRuntimePhase.Running], phases);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Start_AfterSuccessfulStart_RejectionDoesNotLeakSessionGate(bool useStartCore)
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        await controller.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            useStartCore
+                ? controller.StartCoreAsync(new SourceSelection(false, 1, null), CancellationToken.None)
+                : controller.StartAsync(new SourceSelection(false, 1, null), CancellationToken.None));
+
+        Assert.Equal("pipeline already running", error.Message);
+        await controller.StopAsync(CancellationToken.None);
+
+        Assert.Equal(PipelineRuntimePhase.Stopped, controller.Runtime.Phase);
+        Assert.Null(controller.ActiveSource);
+    }
+
+    [Fact]
+    public async Task ReplaceSource_CoreExitDuringReplacement_PreservesCoreExitedError()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        await controller.StartCoreAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+        var replaceEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failReplace = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        peer.AsyncReply = (method, _, _) => method switch
+        {
+            "core.session.replace" => AwaitReplace(),
+            "core.stop" => Task.FromResult<JsonNode?>(new JsonObject { ["running"] = false }),
+            _ => Task.FromResult<JsonNode?>(new JsonObject { ["running"] = false }),
+        };
+
+        Task replace = controller.ReplaceSourceAsync(new SourceSelection(false, 1, null), CancellationToken.None);
+        await replaceEntered.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        peer.RaiseExited(0);
+        failReplace.SetException(new InvalidOperationException("replacement transport failed"));
+
+        Exception? error = await Record.ExceptionAsync(() => replace);
+
+        Assert.NotNull(error);
+        Assert.Equal(PipelineRuntimePhase.Error, controller.Runtime.Phase);
+        Assert.Equal(IPipelineUi.CoreExitedReason, controller.Runtime.Error);
+        Assert.Null(controller.ActiveSource);
+        Assert.Contains(peer.Calls, call => call.Method == "core.stop");
+
+        async Task<JsonNode?> AwaitReplace()
+        {
+            replaceEntered.TrySetResult();
+            return await failReplace.Task;
+        }
+    }
+
+    [Fact]
+    public async Task ReplaceSource_HookRevokedDuringWallpaperPreparation_StopsBeforeAuthorize()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        peer.Reply = HookReply;
+        await GrantHookAsync();
+        AppWallpaperStore store = CreateWallpaperStore();
+        WallpaperAssetInfo asset = await ImportWallpaperAsync(store);
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with
+        {
+            WallpaperAssetId = asset.Id,
+            AppearanceRevision = 1,
+        });
+        PipelineController controller = CreateController(peer, new OverlayState(), wallpaperStore: store);
+        var oldSource = new SourceSelection(false, 0, null);
+        await controller.StartCoreAsync(oldSource, CancellationToken.None);
+        peer.Calls.Clear();
+
+        using var importCancellation = new CancellationTokenSource();
+        BlockingReadStream blockedInput = new();
+        Task<WallpaperAssetInfo> blockedImport = store.ImportAsync(
+            blockedInput, "blocked.png", importCancellation.Token);
+        await blockedInput.ReadStarted.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        Task replace = controller.ReplaceSourceAsync(HookSource(), CancellationToken.None);
+        try
+        {
+            await WaitForPendingHookAsync(controller);
+            await new HookConsentService(controller, new HookAllowlist(_controllerDb))
+                .RevokeAsync(HookPath, CancellationToken.None);
+            importCancellation.Cancel();
+            Exception? importError = await Record.ExceptionAsync(() => blockedImport);
+            Assert.IsAssignableFrom<OperationCanceledException>(importError);
+
+            Exception? replaceError = await Record.ExceptionAsync(() => replace);
+
+            Assert.NotNull(replaceError);
+            Assert.DoesNotContain(peer.Calls, call => call.Method is "hook.authorize" or "core.session.replace");
+            Assert.Equal(PipelineRuntimePhase.Ready, controller.Runtime.Phase);
+            Assert.Equal(oldSource, controller.ActiveSource);
+        }
+        finally
+        {
+            if (!importCancellation.IsCancellationRequested) importCancellation.Cancel();
+            try { _ = await blockedImport; }
+            catch (OperationCanceledException) { }
+            blockedInput.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task StartCore_CancelAfterWarmupAccepted_StopsCoreToCancelWarmup()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        using var cts = new CancellationTokenSource();
+        var statusEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        peer.AsyncReply = (method, _, ct) => method switch
+        {
+            "core.warmup.start" => Task.FromResult<JsonNode?>(new JsonObject
+            {
+                ["accepted"] = true,
+                ["attempt"] = 1L,
+            }),
+            "core.warmup.status" => AwaitLoading(ct),
+            _ => Task.FromResult<JsonNode?>(new JsonObject { ["running"] = true }),
+        };
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        Task start = controller.StartCoreAsync(new SourceSelection(false, 0, null), cts.Token);
+        await statusEntered.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start);
+
+        Assert.Contains(peer.Calls, call => call.Method == "core.stop");
+        Assert.DoesNotContain(peer.Calls, call => call.Method == "core.start");
+        Assert.Equal(PipelineRuntimePhase.Stopped, controller.Runtime.Phase);
+
+        async Task<JsonNode?> AwaitLoading(CancellationToken ct)
+        {
+            statusEntered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return new JsonObject { ["state"] = "loading", ["attempt"] = 1L, ["error"] = null };
+        }
+    }
+
     private const string HookHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     private const string HookHwnd = "0x0000000000010A3C";
     private const string HookPermit = "6e2f1c8d-86f4-4d5b-a0b3-28e0ebdbf8c3";
@@ -2105,6 +2248,21 @@ public class PipelineControllerTests : IDisposable
         await using var db = new RetranDbContext(_options);
         await new HookAllowlist(db).GrantAsync(path ?? HookPath, HookHash, "d3d11_fixture.exe",
             TestContext.Current.CancellationToken);
+    }
+
+    private static async Task WaitForPendingHookAsync(PipelineController controller)
+    {
+        FieldInfo pendingHook = typeof(PipelineController).GetField(
+            "_pendingHook", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("PipelineController._pendingHook was not found.");
+        DateTime deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (pendingHook.GetValue(controller) is not null) return;
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+        }
+
+        Assert.Fail("The hook replacement did not reach its pending-consent window.");
     }
 
     private void UseLocalLlm() => new AppSettingsService(_settingsPath).Save(AppSettings.Default with
@@ -3174,6 +3332,46 @@ public class PipelineControllerTests : IDisposable
         {
             Entries.Add((logLevel, formatter(state, exception)));
         }
+    }
+
+    /// <summary>
+    /// Test input stream whose first read stays pending until its caller cancels it, holding
+    /// <see cref="AppWallpaperStore"/>'s preparation gate for a deterministic revocation race.
+    /// Stream test có lần đọc đầu chờ đến khi caller hủy, giữ cửa chuẩn bị của
+    /// <see cref="AppWallpaperStore"/> cho race thu hồi consent tất định.
+    /// </summary>
+    private sealed class BlockingReadStream : Stream
+    {
+        private readonly TaskCompletionSource _readStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task ReadStarted => _readStarted.Task;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override Task<int> ReadAsync(
+            byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadCoreAsync(cancellationToken);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>
+            new(ReadCoreAsync(cancellationToken));
+
+        private async Task<int> ReadCoreAsync(CancellationToken cancellationToken)
+        {
+            _readStarted.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class FakeCorePeer : ICorePeer

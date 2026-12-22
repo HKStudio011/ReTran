@@ -218,11 +218,12 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         ArgumentNullException.ThrowIfNull(source);
         if (!_sessionGate.Wait(0, ct))
             throw new InvalidOperationException("pipeline start is already in progress");
-        EnsureStartAllowed();
-        long operation = BeginRuntimeOperation(
-            PipelineRuntimePhase.Starting, Runtime.ActiveSource, source);
+        long operation = 0;
         try
         {
+            EnsureStartAllowed();
+            operation = BeginRuntimeOperation(
+                PipelineRuntimePhase.Starting, Runtime.ActiveSource, source);
             await StartAcceptedAsync(source, ct, "full", waitForWarmup: false, operation).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -247,11 +248,12 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         ArgumentNullException.ThrowIfNull(source);
         if (!_sessionGate.Wait(0, ct))
             throw new InvalidOperationException("pipeline start is already in progress");
-        EnsureStartAllowed();
-        long operation = BeginRuntimeOperation(
-            PipelineRuntimePhase.Starting, Runtime.ActiveSource, source);
+        long operation = 0;
         try
         {
+            EnsureStartAllowed();
+            operation = BeginRuntimeOperation(
+                PipelineRuntimePhase.Starting, Runtime.ActiveSource, source);
             await StartAcceptedAsync(source, ct, "preview", waitForWarmup: true, operation).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -410,6 +412,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         HookStartState? pending;
         HookStartState? active;
         Guid permit;
+        CancellationTokenSource? operationCancellation;
         lock (_hookGate)
         {
             pending = _pendingHook is { } p && p.PathKey == pathKey ? p : null;
@@ -418,6 +421,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             if (matching is null) return;
             matching.Revoked = true;
             permit = matching.Permit;
+            operationCancellation = matching.OperationCancellation;
         }
 
         var errors = new List<Exception>();
@@ -437,7 +441,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         try
         {
             if (pending is not null)
-                await CancelLlmStartupAsync(pending.Generation, ct).ConfigureAwait(false);
+            {
+                if (operationCancellation is not null) CancelHookOperation(operationCancellation);
+                else await CancelLlmStartupAsync(pending.Generation, ct).ConfigureAwait(false);
+            }
             else if (active is not null)
                 await StopActiveHookAsync(active, ct).ConfigureAwait(false);
         }
@@ -452,6 +459,12 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                 $"Hook cleanup failed ({string.Join("; ", errors.Select(ex => ex.Message))}).",
                 new AggregateException(errors));
         }
+    }
+
+    private static void CancelHookOperation(CancellationTokenSource cancellation)
+    {
+        try { cancellation.Cancel(); }
+        catch (ObjectDisposedException) { /* The replacement already finished and disposed its operation. */ }
     }
 
     private async Task StopActiveHookAsync(HookStartState expected, CancellationToken ct)
@@ -485,6 +498,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     {
         bool llmStopNeeded = false;
         bool coreStartSent = false;
+        bool warmupRequested = false;
         Guid hookPermit = Guid.Empty;
         HookStartState? hookState = null;
         long attempt = 0;
@@ -575,6 +589,8 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
 
             if (waitForWarmup)
             {
+                // Core owns the warmup CTS; core.stop is the only App-visible cancellation path.
+                warmupRequested = true;
                 await StartOcrWarmupAsync(settings, ct).ConfigureAwait(false);
                 EnsureRuntimeGeneration(operation);
             }
@@ -626,7 +642,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         catch (OperationCanceledException)
         {
             InvalidOperationException? cleanupError = await RollbackStartAsync(
-                coreStartSent, llmStopNeeded, hookPermit, hookState).ConfigureAwait(false);
+                coreStartSent || warmupRequested, llmStopNeeded, hookPermit, hookState).ConfigureAwait(false);
             if (cleanupError is not null)
             {
                 if (localLlm) PublishLlmStartupError(generation, attempt, model, cleanupError.Message);
@@ -654,7 +670,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         catch (Exception ex)
         {
             InvalidOperationException? cleanupError = await RollbackStartAsync(
-                coreStartSent, llmStopNeeded, hookPermit, hookState).ConfigureAwait(false);
+                coreStartSent || warmupRequested, llmStopNeeded, hookPermit, hookState).ConfigureAwait(false);
             if (cleanupError is not null)
             {
                 var combined = new InvalidOperationException(
@@ -674,10 +690,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     }
 
     private async Task<InvalidOperationException?> RollbackStartAsync(
-        bool coreStartSent, bool llmStopNeeded, Guid hookPermit, HookStartState? hookState)
+        bool stopCoreNeeded, bool llmStopNeeded, Guid hookPermit, HookStartState? hookState)
     {
         var failures = new List<string>();
-        if (coreStartSent)
+        if (stopCoreNeeded)
         {
             try { await _peer.CallAsync("core.stop", null, CancellationToken.None).ConfigureAwait(false); }
             catch (Exception ex)
@@ -789,6 +805,21 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         }
     }
 
+    private async Task EnsureHookStillAllowedAsync(HookStartState state, CancellationToken ct)
+    {
+        EnsureHookNotRevoked(state, ct);
+        await RequireHookAllowedAsync(state.ExecutablePath, state.Sha256, ct).ConfigureAwait(false);
+        EnsureHookNotRevoked(state, ct);
+    }
+
+    private void EnsureHookNotRevoked(HookStartState state, CancellationToken ct)
+    {
+        lock (_hookGate)
+        {
+            if (state.Revoked) throw new OperationCanceledException(ct);
+        }
+    }
+
     private static Guid ReadHookPermit(JsonNode? authorized)
     {
         if (authorized is JsonObject obj
@@ -835,6 +866,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         public long Generation { get; } = generation;
         public Guid Permit { get; set; }
         public bool Revoked { get; set; }
+        public CancellationTokenSource? OperationCancellation { get; set; }
     }
 
     private void PublishLlmStartupError(long generation, long attempt, string model, string error)
@@ -1007,6 +1039,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         PipelineRuntimeSnapshot previous,
         CancellationToken ct)
     {
+        using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         long operation = BeginRuntimeOperation(
             previous.Phase, previous.ActiveSource, source, previous.Error);
         SessionWallpaperCopy? preparedWallpaper = null;
@@ -1017,15 +1050,30 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         {
             AppSettings settings = _settings.Load();
             (source, hookState) = await PrepareHookSourceAsync(
-                source, ct, Interlocked.Increment(ref _startupGeneration)).ConfigureAwait(false);
+                source, operationCts.Token, Interlocked.Increment(ref _startupGeneration)).ConfigureAwait(false);
+            if (hookState is not null)
+            {
+                lock (_hookGate)
+                {
+                    if (hookState.Revoked) throw new OperationCanceledException(operationCts.Token);
+                    hookState.OperationCancellation = operationCts;
+                }
+            }
+
             OverlayAppearanceSnapshot sessionAppearance = OverlayAppearanceSnapshot.FromSettings(
                 AppearanceRules.SanitizeAppearance(settings));
-            preparedWallpaper = await PrepareWallpaperAsync(settings, sessionAppearance, ct).ConfigureAwait(false);
+            preparedWallpaper = await PrepareWallpaperAsync(
+                settings, sessionAppearance, operationCts.Token).ConfigureAwait(false);
             JsonObject @params = BuildStartParams(source, settings, sessionAppearance, preparedWallpaper, mode);
             if (hookState is not null)
             {
-                hookPermit = await AuthorizeHookAsync(source, ct).ConfigureAwait(false);
-                lock (_hookGate) hookState.Permit = hookPermit;
+                await EnsureHookStillAllowedAsync(hookState, operationCts.Token).ConfigureAwait(false);
+                hookPermit = await AuthorizeHookAsync(source, operationCts.Token).ConfigureAwait(false);
+                lock (_hookGate)
+                {
+                    if (hookState.Revoked) throw new OperationCanceledException(operationCts.Token);
+                    hookState.Permit = hookPermit;
+                }
                 @params["source"] = new JsonObject
                 {
                     ["kind"] = "hook",
@@ -1033,18 +1081,20 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                     ["hwnd"] = source.HwndHex,
                     ["permit"] = hookPermit.ToString(),
                 };
+                await EnsureHookStillAllowedAsync(hookState, operationCts.Token).ConfigureAwait(false);
             }
 
             _lastPreviewSeq = 0;
             EnsureRuntimeGeneration(operation);
             replaceSent = true;
-            await _peer.CallAsync("core.session.replace", @params, ct).ConfigureAwait(false);
+            await _peer.CallAsync("core.session.replace", @params, operationCts.Token).ConfigureAwait(false);
             EnsureRuntimeGeneration(operation);
             lock (_hookGate)
             {
                 if (hookState is not null)
                 {
-                    if (hookState.Revoked) throw new OperationCanceledException(ct);
+                    if (hookState.Revoked) throw new OperationCanceledException(operationCts.Token);
+                    hookState.OperationCancellation = null;
                     _activeHook = hookState;
                     if (ReferenceEquals(_pendingHook, hookState)) _pendingHook = null;
                 }
@@ -1087,9 +1137,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                 string error = ex.Message;
                 if (revokeFailure is not null) error += $" {revokeFailure}";
                 if (stopFailure is not null) error += $" core.stop: {stopFailure}";
-                PublishRuntime(PipelineRuntimePhase.Error, null, source, error);
+                bool published = TryPublishRuntime(
+                    operation, PipelineRuntimePhase.Error, null, source, error);
                 ClearOverlayFrames();
-                if (unrestorable && revokeFailure is null) throw;
+                if (!published || (unrestorable && revokeFailure is null)) throw;
                 throw new InvalidOperationException(error, ex);
             }
             else
@@ -1212,7 +1263,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         {
             ["processId"] = source.ProcessId,
             ["hwnd"] = source.HwndHex,
-        }, CancellationToken.None).ConfigureAwait(false);
+        }, ct).ConfigureAwait(false);
         return ReadHookPermit(authorized);
     }
 
