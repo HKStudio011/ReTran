@@ -117,6 +117,42 @@ public class UiHomeContractTests
     }
 
     [Fact]
+    public void PipelineControl_ContractExposesSharedRuntimeStateAndLifecycleActions()
+    {
+        Assembly uiAssembly = typeof(ReTran.UI.UiAssembly).Assembly;
+        Assert.Equal(uiAssembly, typeof(PipelineRuntimePhase).Assembly);
+        Assert.Equal(uiAssembly, typeof(PipelineRuntimeSnapshot).Assembly);
+        Assert.Equal(
+            ["Stopped", "Starting", "Ready", "Running", "Paused", "Stopping", "Error"],
+            Enum.GetNames<PipelineRuntimePhase>());
+        Assert.Equal(
+            ["ActiveSource", "Error", "IsBusy", "PendingSource", "Phase"],
+            typeof(PipelineRuntimeSnapshot).GetProperties()
+                .Where(property => property.Name is not "EqualityContract")
+                .Select(property => property.Name)
+                .Order()
+                .ToArray());
+        Assert.Equal(
+            ["Phase", "IsBusy", "ActiveSource", "PendingSource", "Error"],
+            typeof(PipelineRuntimeSnapshot).GetConstructors().Single().GetParameters()
+                .Select(parameter => parameter.Name).ToArray());
+
+        Assert.Equal(
+            ["ActiveSource", "IsRunning", "Runtime"],
+            typeof(IPipelineControl).GetProperties().Select(property => property.Name).Order().ToArray());
+        Assert.Equal(
+            ["PipelineStateChanged", "RuntimeChanged", "StateChanged"],
+            typeof(IPipelineControl).GetEvents().Select(@event => @event.Name).Order().ToArray());
+        Assert.Equal(
+            [
+                "ListSourcesAsync", "PauseAsync", "ReplaceSourceAsync", "RestartAsync", "RunAsync",
+                "StartAsync", "StartCoreAsync", "StopAsync",
+            ],
+            typeof(IPipelineControl).GetMethods().Where(method => !method.IsSpecialName)
+                .Select(method => method.Name).Order().ToArray());
+    }
+
+    [Fact]
     public void Home_InjectsOnlyUiOwnedServicesAndContracts()
     {
         PropertyInfo[] injected = typeof(Home).GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
@@ -575,12 +611,16 @@ public class UiHomeContractTests
     {
         public bool IsRunning { get; private set; }
         public SourceSelection? ActiveSource { get; private set; }
+        public PipelineRuntimeSnapshot Runtime => new(
+            IsRunning ? PipelineRuntimePhase.Running : PipelineRuntimePhase.Stopped,
+            false, ActiveSource, ActiveSource, null);
         public SourceSelection? LastSource { get; private set; }
         public int StartCalls { get; private set; }
         public int StopCalls { get; private set; }
         public List<string> HookEvents { get; } = [];
         public LlmStartupInfo? LlmStartup => null;
         public event Action? StateChanged;
+        public event Action? RuntimeChanged { add { } remove { } }
         public event Action<bool, string?>? PipelineStateChanged { add { } remove { } }
         public event Action? LlmStartupChanged { add { } remove { } }
 
@@ -594,6 +634,12 @@ public class UiHomeContractTests
             StateChanged?.Invoke();
             return Task.CompletedTask;
         }
+
+        public Task StartCoreAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
+        public Task RunAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task PauseAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task RestartAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
 
         public Task StopAsync(CancellationToken ct)
         {

@@ -92,6 +92,9 @@ public class FloatingMenuServiceTests
     {
         public bool IsRunning { get; set; }
         public SourceSelection? ActiveSource { get; set; }
+        public PipelineRuntimeSnapshot Runtime => new(
+            IsRunning ? PipelineRuntimePhase.Running : PipelineRuntimePhase.Stopped,
+            false, ActiveSource, ActiveSource, null);
         public List<SourceSelection> Started { get; } = new();
         public int StopCalls { get; private set; }
         public int ListSourcesCalls { get; private set; }
@@ -107,6 +110,12 @@ public class FloatingMenuServiceTests
             ActiveSource = source;
             return Task.CompletedTask;
         }
+
+        public Task StartCoreAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
+        public Task RunAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task PauseAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task RestartAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
 
         public Task StopAsync(CancellationToken ct)
         {
@@ -141,6 +150,8 @@ public class FloatingMenuServiceTests
             add { _stateChanged += value; StateChangedAdds++; }
             remove { _stateChanged -= value; StateChangedRemoves++; }
         }
+
+        public event Action? RuntimeChanged { add { } remove { } }
 
         public event Action<bool, string?>? PipelineStateChanged
         {

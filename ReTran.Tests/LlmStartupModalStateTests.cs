@@ -261,10 +261,14 @@ public class LlmStartupModalStateTests
 
         public SourceSelection? ActiveSource => null;
 
+        public PipelineRuntimeSnapshot Runtime => new(
+            PipelineRuntimePhase.Stopped, false, null, null, null);
+
         public List<long> CancelledGenerations { get; } = [];
 
         public event Action? LlmStartupChanged;
         public event Action? StateChanged { add { } remove { } }
+        public event Action? RuntimeChanged { add { } remove { } }
         public event Action<bool, string?>? PipelineStateChanged { add { } remove { } }
 
         public Task CancelLlmStartupAsync(long generation, CancellationToken ct)
@@ -283,6 +287,11 @@ public class LlmStartupModalStateTests
         }
 
         public Task StartAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
+        public Task StartCoreAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
+        public Task RunAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task PauseAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task RestartAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
         public Task StopAsync(CancellationToken ct) => throw new NotSupportedException();
         public Task<(IReadOnlyList<MonitorInfo> Monitors, IReadOnlyList<WindowInfo> Windows)> ListSourcesAsync(CancellationToken ct) =>
             throw new NotSupportedException();

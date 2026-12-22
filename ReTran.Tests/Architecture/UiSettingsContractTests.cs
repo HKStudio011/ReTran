@@ -2367,6 +2367,9 @@ public class UiSettingsContractTests
     {
         public bool IsRunning { get; private set; }
         public SourceSelection? ActiveSource { get; private set; }
+        public PipelineRuntimeSnapshot Runtime => new(
+            IsRunning ? PipelineRuntimePhase.Running : PipelineRuntimePhase.Stopped,
+            false, ActiveSource, ActiveSource, null);
         public LlmStartupInfo? LlmStartup { get; set; }
         public bool ApplyOcrPairResult { get; set; } = true;
         public int OcrCatalogCalls { get; private set; }
@@ -2396,6 +2399,7 @@ public class UiSettingsContractTests
         ];
 
         public event Action? StateChanged;
+        public event Action? RuntimeChanged { add { } remove { } }
         public event Action<bool, string?>? PipelineStateChanged { add { } remove { } }
         public event Action? LlmStartupChanged;
 
@@ -2409,6 +2413,12 @@ public class UiSettingsContractTests
             StateChanged?.Invoke();
             return Task.CompletedTask;
         }
+
+        public Task StartCoreAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
+        public Task RunAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task PauseAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task RestartAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
 
         public Task StopAsync(CancellationToken ct)
         {
