@@ -19,7 +19,7 @@
 
 <PageTitle>@(L["page.control.title"])</PageTitle>
 
-<div class="@(_pipelineState == "running" ? "is-live" : "")">
+<div class="@(Pipeline.Runtime.Phase == PipelineRuntimePhase.Running ? "is-live" : "")">
     <div class="rt-stage">
         <section class="rt-main">
             @if (_showOcrNotice)
@@ -48,7 +48,7 @@
                     <span class="rt-dir rt-mono">@DirectionText</span>
                 </div>
 
-                <div class="rt-frame @(_pipelineState == "running" ? "is-live" : "")">
+                <div class="rt-frame @(Pipeline.Runtime.Phase == PipelineRuntimePhase.Running ? "is-live" : "")">
                     @if (_previewSrc is not null)
                     {
                         <img class="rt-frame-img" src="@_previewSrc" alt="@(L["home.preview.title"])" />
@@ -62,9 +62,8 @@
                                 </span>
                                 <p class="rt-slate-title">@(L["home.preview.idle"])</p>
                                 <p class="rt-slate-hint">@(L.Fmt("deck.preview.idleHint", SourceDisplay))</p>
-                                <button type="button" class="rt-btn rt-slate-start" disabled="@_busy" @onclick="TogglePipelineAsync">
-                                    <span class="rt-ico-play"></span>
-                                    <span>@(L["deck.preview.startCta"])</span>
+                                <button type="button" class="rt-btn rt-slate-start" disabled="@ControlsDisabled" aria-label="@PrimaryLabel" @onclick="PrimaryActionAsync">
+                                    <span>@PrimaryLabel</span>
                                 </button>
                                 <p class="rt-kbd-hint rt-mono">@(L["deck.preview.idleMeta"])</p>
                             </div>
@@ -84,15 +83,15 @@
                     <span class="rt-lbl">@(L["deck.source.label"])</span>
                     <div class="rt-field-row">
                         <div class="rt-seg" role="group" aria-label="@(L["deck.source.label"])">
-                            <button type="button" aria-pressed="@Pressed(_sourceKind == "screen")" @onclick='() => SetSourceKind("screen")'>@(L["deck.source.screen"])</button>
-                            <button type="button" aria-pressed="@Pressed(_sourceKind == "window")" @onclick='() => SetSourceKind("window")'>@(L["deck.source.window"])</button>
-                            <button type="button" data-source-kind="game" aria-pressed="@Pressed(_sourceKind == "game")" @onclick='() => SetSourceKind("game")'>@(L["deck.source.game"])</button>
+                            <button type="button" disabled="@SourceControlsDisabled" aria-pressed="@Pressed(_sourceKind == "screen")" @onclick='() => SetSourceKind("screen")'>@(L["deck.source.screen"])</button>
+                            <button type="button" disabled="@SourceControlsDisabled" aria-pressed="@Pressed(_sourceKind == "window")" @onclick='() => SetSourceKind("window")'>@(L["deck.source.window"])</button>
+                            <button type="button" data-source-kind="game" disabled="@SourceControlsDisabled" aria-pressed="@Pressed(_sourceKind == "game")" @onclick='() => SetSourceKind("game")'>@(L["deck.source.game"])</button>
                         </div>
 
                         @if (_sourceKind == "screen")
                         {
                             <div class="rt-select rt-source-select">
-                                <select @bind="_monitorId" aria-label="@(L["deck.source.pick"])">
+                                <select @bind="_monitorId" @bind:after="ApplySourceSelectionAsync" disabled="@SourceControlsDisabled" aria-label="@(L["deck.source.pick"])">
                                     @if (_monitors.Count == 0)
                                     {
                                         <option value="">…</option>
@@ -111,7 +110,7 @@
                         else
                         {
                             <div class="rt-select rt-source-select">
-                                <select @bind="_windowHwnd" aria-label="@(L["deck.source.pick"])">
+                                <select @bind="_windowHwnd" @bind:after="ApplySourceSelectionAsync" disabled="@SourceControlsDisabled" aria-label="@(L["deck.source.pick"])">
                                     <option value="">@(L["home.opt.pickWindow"])</option>
                                     @foreach (WindowInfo w in _windows)
                                     {
@@ -142,23 +141,30 @@
                 </div>
 
                 <div class="rt-action">
-                    <button type="button" class="rt-btn rt-btn-run @(IsRunning ? "" : "rt-btn-primary")" disabled="@_busy" @onclick="TogglePipelineAsync">
-                        @if (IsRunning)
+                    <div style="display: flex; gap: 8px; align-items: center;">
+                        <button type="button" data-home-control="primary" class="rt-btn rt-btn-run rt-btn-primary"
+                                disabled="@ControlsDisabled" aria-label="@PrimaryLabel" @onclick="PrimaryActionAsync">
+                            <span>@PrimaryLabel</span>
+                        </button>
+                        @if (HasCoreSession)
                         {
-                            <span class="rt-ico-stop"></span><span>@(L["home.btn.stop"])</span>
+                            <button type="button" data-home-control="restart" class="rt-btn"
+                                    disabled="@ControlsDisabled" aria-label="@L["home.control.restart"]" @onclick="RestartPipelineAsync">
+                                <span>@L["home.control.restart"]</span>
+                            </button>
+                            <button type="button" data-home-control="stop" class="rt-btn rt-btn-danger"
+                                    disabled="@ControlsDisabled" aria-label="@L["home.control.stop"]" @onclick="StopPipelineAsync">
+                                <span class="rt-ico-stop"></span><span>@L["home.control.stop"]</span>
+                            </button>
                         }
-                        else
-                        {
-                            <span class="rt-ico-play"></span><span>@(L["home.btn.start"])</span>
-                        }
-                    </button>
+                    </div>
                     <span class="rt-hint">@RunHint</span>
                 </div>
             </div>
 
-            @if (_pipelineError is not null)
+            @if (DisplayError is not null)
             {
-                <p class="rt-alert" role="alert">@_pipelineError</p>
+                <p class="rt-alert" role="alert">@DisplayError</p>
             }
         </section>
 
@@ -206,7 +212,7 @@
                         <h3>@(L["deck.overlay.title"])</h3>
                         <button type="button" class="rt-switch" role="switch"
                                 aria-checked="@Pressed(_overlayOn)" aria-label="@(L["deck.overlay.toggleAria"])"
-                                disabled="@(!IsRunning)" @onclick="ToggleOverlay">
+                                disabled="@(Pipeline.Runtime.Phase != PipelineRuntimePhase.Running)" @onclick="ToggleOverlay">
                             <span class="rt-knob"></span>
                         </button>
                     </div>
@@ -269,14 +275,15 @@
     private string _quickDst = "vi";
     private string[] _dstOptions = DefaultDstOptions;
     private string _provider = "google";
-    private string _pipelineState = "stopped";  // "stopped" | "running" | "coreError"
     private string? _pipelineError;
     private bool _showOcrNotice;                // first-run: chưa có model OCR nào cài
     private bool _showLlmNotice;                // first-run: Start lỗi llm-*-missing (thiếu runtime/model LLM local)
     private bool _overlayOn;
     private bool _overlayFeedFailed;          // feed OBS không bind được cổng nào — card báo lỗi, không hiện URL chết
     private bool _busy;
+    private bool _replacingSource;
     private HookConsentInfo? _pendingHookConsent;
+    private SourceSelection? _pendingHookReplacement;
 
     private string? _previewSrc;
     private long _lastPreviewRender;
@@ -287,7 +294,26 @@
     /// <summary>Preview refresh cap: ≥100 ms/lần (~10 fps) — data-URL nặng trong WebView không được vẽ mỗi frame. / Preview refresh cap: ≥100 ms per frame (~10 fps).</summary>
     private const long PreviewMinIntervalMs = 100;
 
-    private bool IsRunning => _pipelineState == "running";
+    private PipelineRuntimePhase Phase => Pipeline.Runtime.Phase;
+    private bool HasCoreSession => Pipeline.Runtime.ActiveSource is not null;
+    private bool IsBusy => _busy || Pipeline.Runtime.IsBusy;
+    private bool ControlsDisabled => IsBusy || Phase is PipelineRuntimePhase.Starting or PipelineRuntimePhase.Stopping;
+    private bool SourceControlsDisabled => ControlsDisabled || _pendingHookConsent is not null;
+    private bool IsFullRunning => Phase == PipelineRuntimePhase.Running;
+
+    private string PrimaryLabel => Phase switch
+    {
+        PipelineRuntimePhase.Starting => L["home.control.starting"],
+        PipelineRuntimePhase.Ready => L["home.control.run"],
+        PipelineRuntimePhase.Running => L["home.control.pause"],
+        PipelineRuntimePhase.Paused => L["home.control.run"],
+        PipelineRuntimePhase.Stopping => L["home.control.stop"],
+        PipelineRuntimePhase.Error => L["home.control.restart"],
+        _ => L["home.control.start"],
+    };
+
+    private string? DisplayError => _pipelineError
+        ?? (Pipeline.Runtime.Error is null ? null : L.Fmt("home.status.coreError", Pipeline.Runtime.Error));
 
     private string SourceDisplay
     {
@@ -305,13 +331,17 @@
 
     private string FrameSizeText => _frameW > 0 && _frameH > 0 ? $"{_frameW}×{_frameH}" : "—";
     // Số liệu đọc từ RunStats (nguồn chung với menu nổi) — giữ format Num(...) + unit i18n và "—" khi không chạy.
-    private string FpsText => IsRunning && Stats.Fps > 0.05 ? L.Fmt("deck.unit.fps", Num(Stats.Fps, 1)) : "—";
-    private string BoxText => IsRunning ? L.Fmt("deck.unit.boxes", Stats.BoxCount) : "—";
-    private string LinesText => IsRunning ? L.Fmt("deck.unit.lines", Stats.TranslatedLineCount) : "—";
+    private string FpsText => IsFullRunning && Stats.Fps > 0.05 ? L.Fmt("deck.unit.fps", Num(Stats.Fps, 1)) : "—";
+    private string BoxText => IsFullRunning ? L.Fmt("deck.unit.boxes", Stats.BoxCount) : "—";
+    private string LinesText => IsFullRunning ? L.Fmt("deck.unit.lines", Stats.TranslatedLineCount) : "—";
     private string DirectionText => L.Fmt("deck.chain.direction", Tag(_settingsSrc), Tag(_quickDst));
-    private string RunHint => IsRunning
-        ? L.Fmt("deck.run.hint.live", SourceDisplay)
-        : L["deck.run.hint.idle"];
+    private string RunHint => _replacingSource
+        ? L["home.control.replacingSource"]
+        : Phase == PipelineRuntimePhase.Starting
+            ? L["home.control.starting"]
+            : IsFullRunning
+                ? L.Fmt("deck.run.hint.live", SourceDisplay)
+                : L["deck.run.hint.idle"];
 
     // URL overlay OBS — Port là cổng feed thực sự bind (fallback khi 17863 bận).
     private string OverlayUrl => $"http://127.0.0.1:{Feed.Port}/overlay";
@@ -348,7 +378,7 @@
     protected override void OnInitialized()
     {
         L.Changed += OnStateChanged;
-        Pipeline.PipelineStateChanged += OnPipelineStateChanged;
+        Pipeline.RuntimeChanged += OnRuntimeChanged;
         Preview.Changed += OnPreviewChanged;
         Stats.Changed += OnStatsChanged;
         SettingsStore.Changed += OnSettingsChanged;
@@ -361,8 +391,6 @@
             _frameH = initial.H;
         }
 
-        // Quay lại trang này (Home → Settings → Home) phải lấy state thật, không hardcode "stopped".
-        _pipelineState = Pipeline.IsRunning ? "running" : "stopped";
         ApplySettings(SettingsStore.Load());
         _overlayOn = OverlaySvc.IsEnabled; // service là nguồn sự thật
         _ = LoadSourcesAsync();
@@ -414,6 +442,8 @@
     });
 
     private void OnStateChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private void OnRuntimeChanged() => _ = InvokeAsync(StateHasChanged);
 
     // RunStats.Changed nổ trên timer thread của nó hoặc thread khung hình — marshal về renderer.
     private void OnStatsChanged() => _ = InvokeAsync(StateHasChanged);
@@ -486,14 +516,16 @@
 
     private void DismissLlmNotice() => _showLlmNotice = false;
 
-    private void SetSourceKind(string kind)
+    private async Task SetSourceKind(string kind)
     {
+        if (SourceControlsDisabled) return;
         _sourceKind = kind;
         if ((kind is "window" or "game") && string.IsNullOrEmpty(_windowHwnd) && _windows.Count > 0)
         {
             _windowHwnd = _windows[0].Hwnd;
         }
         StateHasChanged();
+        await ApplySourceSelectionAsync();
     }
 
     private SourceSelection BuildSelection() => _sourceKind == "screen"
@@ -507,12 +539,69 @@
     private static SourceSelection HookSelection(HookIdentityInfo identity) =>
         new(UseWindow: true, Monitor: 0, HwndHex: identity.HwndHex, UseHook: true, ProcessId: identity.ProcessId);
 
-    private async Task TogglePipelineAsync()
+    private async Task ApplySourceSelectionAsync()
     {
-        if (_busy) return;
-        if (IsRunning) await StopPipelineAsync();
-        else await StartPipelineAsync();
+        if (SourceControlsDisabled) return;
+        if ((_sourceKind is "window" or "game") && string.IsNullOrEmpty(_windowHwnd))
+        {
+            _pipelineError = L["deck.error.pickWindow"];
+            return;
+        }
+
+        SourceSelection selection = BuildSelection();
+        if (!HasCoreSession)
+        {
+            PersistSelection(selection);
+            StateHasChanged();
+            return;
+        }
+
+        await RunActionAsync(async () =>
+        {
+            _replacingSource = true;
+            if (_sourceKind == "game")
+            {
+                HookConsentInfo consent = await HookConsent.InspectAsync(selection, CancellationToken.None);
+                if (!consent.IsAllowed)
+                {
+                    _pendingHookConsent = consent;
+                    _pendingHookReplacement = selection;
+                    return;
+                }
+                selection = HookSelection(consent.Identity);
+            }
+            if (!PersistSelection(selection)) return;
+            await Pipeline.ReplaceSourceAsync(selection, CancellationToken.None);
+        }, "deck.error.replaceSource");
     }
+
+    private bool PersistSelection(SourceSelection selection)
+    {
+        try
+        {
+            SettingsStore.Update(current => current with
+            {
+                SourceUseWindow = selection.UseWindow,
+                SourceMonitor = selection.UseWindow ? 0 : selection.Monitor,
+                SourceHwnd = selection.UseWindow ? selection.HwndHex : null,
+            });
+            return true;
+        }
+        catch (Exception)
+        {
+            _pipelineError = L["settings.status.saveFailed"];
+            return false;
+        }
+    }
+
+    private Task PrimaryActionAsync() => Phase switch
+    {
+        PipelineRuntimePhase.Starting or PipelineRuntimePhase.Stopping => Task.CompletedTask,
+        PipelineRuntimePhase.Ready or PipelineRuntimePhase.Paused => RunPipelineAsync(),
+        PipelineRuntimePhase.Running => PausePipelineAsync(),
+        PipelineRuntimePhase.Error => RestartPipelineAsync(),
+        _ => StartPipelineAsync(),
+    };
 
     private async Task StartPipelineAsync()
     {
@@ -521,7 +610,7 @@
         // PipelineGate) — trừ khi user đã "bỏ qua thiết lập" cho phiên này (spec 2026-11-13): khi đó
         // wizard ẩn và gate mở cho phiên hiện tại.
         if (!ReTran_App.Services.Setup.PipelineGate.CanStartPipeline(Setup.IsComplete, Setup.IsRunning, Setup.SkippedForSession)) return;
-        if (_pendingHookConsent is not null) return;
+        if (IsBusy || _pendingHookConsent is not null) return;
 
         if ((_sourceKind is "window" or "game") && string.IsNullOrEmpty(_windowHwnd))
         {
@@ -529,7 +618,8 @@
             return;
         }
 
-        await RunStartAsync(async () =>
+        _pendingHookReplacement = null;
+        await RunActionAsync(async () =>
         {
             SourceSelection selection = BuildSelection();
             if (_sourceKind == "game")
@@ -543,45 +633,67 @@
                 selection = HookSelection(consent.Identity);
             }
             await StartSelectionAsync(selection);
-        });
+        }, "deck.error.start");
     }
+
+    private Task RunPipelineAsync() => HasCoreSession && !IsBusy
+        ? RunActionAsync(() => Pipeline.RunAsync(CancellationToken.None), "deck.error.start")
+        : Task.CompletedTask;
+
+    private Task PausePipelineAsync() => HasCoreSession && !IsBusy
+        ? RunActionAsync(() => Pipeline.PauseAsync(CancellationToken.None), "deck.error.start")
+        : Task.CompletedTask;
+
+    private Task RestartPipelineAsync() => IsBusy
+        ? Task.CompletedTask
+        : RunActionAsync(() => Pipeline.RestartAsync(CancellationToken.None), "deck.error.start");
 
     private async Task AllowHookConsentAsync()
     {
         if (_pendingHookConsent is not { } consent) return;
-        await RunStartAsync(async () =>
+        SourceSelection? replacement = _pendingHookReplacement;
+        await RunActionAsync(async () =>
         {
-            // Chỉ callback khẳng định của dialog mới được ghi consent; inspected identity là nguồn start duy nhất.
+            // Chỉ callback khẳng định của dialog mới được ghi consent; inspected identity là nguồn đã kiểm tra duy nhất.
+            _replacingSource = replacement is not null;
             await HookConsent.GrantAsync(consent.Identity, CancellationToken.None);
             _pendingHookConsent = null;
-            await StartSelectionAsync(HookSelection(consent.Identity));
-        });
+            _pendingHookReplacement = null;
+            SourceSelection selection = HookSelection(consent.Identity);
+            if (replacement is not null)
+            {
+                if (!PersistSelection(selection)) return;
+                await Pipeline.ReplaceSourceAsync(selection, CancellationToken.None);
+            }
+            else
+            {
+                await StartSelectionAsync(selection);
+            }
+        }, replacement is null ? "deck.error.start" : "deck.error.replaceSource");
     }
 
     private void CancelHookConsent()
     {
-        if (!_busy) _pendingHookConsent = null;
+        if (IsBusy) return;
+        _pendingHookConsent = null;
+        _pendingHookReplacement = null;
     }
 
-    private async Task StartSelectionAsync(SourceSelection selection)
-    {
-        await Pipeline.StartAsync(selection, CancellationToken.None);
-        _pipelineState = "running";
-    }
+    private async Task StartSelectionAsync(SourceSelection selection) =>
+        await Pipeline.StartCoreAsync(selection, CancellationToken.None);
 
-    private async Task RunStartAsync(Func<Task> start)
+    private async Task RunActionAsync(Func<Task> action, string errorKey)
     {
-        if (_busy) return;
+        if (IsBusy) return;
         _busy = true;
         _pipelineError = null;
         try
         {
-            await start();
+            await action();
         }
         catch (OperationCanceledException)
         {
             // Hủy từ popup là kết thúc bình thường; rollback đã xong và không có lỗi để hiển thị.
-            _pipelineState = "stopped";
         }
         catch (Exception ex)
         {
@@ -589,54 +701,19 @@
             if (Pipeline.IsOcrModelMissing(ex)) _showOcrNotice = true;
             // LLM local thiếu runtime/model — notice tương tự dẫn tới mục LLM (spec 2026-11-14).
             if (Pipeline.IsLlmComponentMissing(ex)) _showLlmNotice = true;
-            _pipelineError = L.Fmt("deck.error.start", ex.Message);
+            _pipelineError = L.Fmt(errorKey, ex.Message);
         }
         finally
         {
             _busy = false;
+            _replacingSource = false;
             StateHasChanged();
         }
     }
 
-    private async Task StopPipelineAsync()
-    {
-        _busy = true;
-        _pipelineError = null;
-        try
-        {
-            await Pipeline.StopAsync(CancellationToken.None);
-            _pipelineState = "stopped";
-        }
-        catch (Exception ex) // core chưa start → ICorePeer.CallAsync ném InvalidOperationException
-        {
-            _pipelineError = L.Fmt("deck.error.stop", ex.Message);
-        }
-        finally
-        {
-            _busy = false;
-            StateHasChanged();
-        }
-    }
-
-    // PipelineStateChanged nổ trên read-loop thread của peer → marshal về renderer trước khi re-render.
-    private void OnPipelineStateChanged(bool running, string? reason) =>
-        _ = InvokeAsync(() =>
-        {
-            if (reason == IPipelineUi.CoreExitedReason)
-            {
-                _pipelineState = "stopped";
-                _pipelineError = L.Fmt("home.status.coreError", reason);
-            }
-            else
-            {
-                _pipelineState = running ? "running" : reason is null ? "stopped" : "coreError";
-                if (!running && reason is not null)
-                {
-                    _pipelineError = L.Fmt("home.status.coreError", reason);
-                }
-            }
-            StateHasChanged();
-        });
+    private Task StopPipelineAsync() => HasCoreSession && !IsBusy
+        ? RunActionAsync(() => Pipeline.StopAsync(CancellationToken.None), "deck.error.stop")
+        : Task.CompletedTask;
 
     // frame.annotated đến từ read-loop thread của peer — throttle preview ≥100 ms (fps do RunStats đếm).
     private void OnPreviewChanged(PreviewFrame frame) => _ = InvokeAsync(() =>
@@ -697,7 +774,7 @@
     public void Dispose()
     {
         L.Changed -= OnStateChanged;
-        Pipeline.PipelineStateChanged -= OnPipelineStateChanged;
+        Pipeline.RuntimeChanged -= OnRuntimeChanged;
         Preview.Changed -= OnPreviewChanged;
         Stats.Changed -= OnStatsChanged;
         SettingsStore.Changed -= OnSettingsChanged;

@@ -253,7 +253,7 @@ public class UiHomeContractTests
         Assert.Equal(fx.Localization["deck.error.pickWindow"],
             SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError"));
         Assert.Equal(0, fx.HookConsent.InspectCalls);
-        Assert.Equal(0, fx.Pipeline.StartCalls);
+        Assert.Equal(0, fx.Pipeline.StartCoreCalls);
     }
 
     [Fact]
@@ -273,7 +273,7 @@ public class UiHomeContractTests
         Assert.True(source.UseHook);
         Assert.Equal("0x10", source.HwndHex);
         Assert.Equal(42, source.ProcessId);
-        Assert.Equal(1, fx.Pipeline.StartCalls);
+        Assert.Equal(1, fx.Pipeline.StartCoreCalls);
     }
 
     [Fact]
@@ -295,7 +295,7 @@ public class UiHomeContractTests
 
         Assert.Null(SettingsModalContract.GetPrivateField<HookConsentInfo?>(home, "_pendingHookConsent"));
         Assert.Empty(fx.HookConsent.Granted);
-        Assert.Equal(0, fx.Pipeline.StartCalls);
+        Assert.Equal(0, fx.Pipeline.StartCoreCalls);
     }
 
     [Fact]
@@ -343,7 +343,195 @@ public class UiHomeContractTests
         Assert.NotNull(pending);
         Assert.Equal(changed.Sha256, pending.Identity.Sha256);
         Assert.Single(fx.HookConsent.Granted);
-        Assert.Equal(1, fx.Pipeline.StartCalls);
+        Assert.Equal(1, fx.Pipeline.StartCoreCalls);
+    }
+
+    [Fact]
+    public void HomeRuntimeLocalization_HasExactBilingualControlLabels()
+    {
+        (string Key, string Vi, string En)[] expected =
+        [
+            ("home.control.start", "Khởi động", "Start"),
+            ("home.control.run", "Chạy", "Run"),
+            ("home.control.pause", "Tạm dừng", "Pause"),
+            ("home.control.restart", "Khởi động lại", "Restart"),
+            ("home.control.stop", "Dừng", "Stop"),
+            ("home.control.starting", "Đang khởi động", "Starting"),
+            ("home.control.replacingSource", "Đang thay nguồn", "Replacing source"),
+        ];
+
+        foreach ((string key, string vi, string en) in expected)
+        {
+            Assert.True(I18nStrings.Vi.TryGetValue(key, out string? actualVi), $"Missing vi key {key}");
+            Assert.True(I18nStrings.En.TryGetValue(key, out string? actualEn), $"Missing en key {key}");
+            Assert.Equal(vi, actualVi);
+            Assert.Equal(en, actualEn);
+        }
+    }
+
+    [Fact]
+    public void Home_DoesNotKeepDuplicateRunningState()
+    {
+        FieldInfo[] fields = typeof(Home).GetFields(BindingFlags.Instance | BindingFlags.NonPublic);
+        PropertyInfo[] properties = typeof(Home).GetProperties(BindingFlags.Instance | BindingFlags.NonPublic);
+
+        Assert.DoesNotContain(fields, field => field.Name is "_pipelineState" or "_isRunning" or "_running");
+        Assert.DoesNotContain(properties, property => property.Name == "IsRunning");
+    }
+
+    [Fact]
+    public async Task Home_PrimaryControl_FollowsSharedRuntimePhase()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Stopped, null);
+        Home home = await fx.RenderHomeAsync();
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(home);
+        SettingsElementFrame primary = SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
+        Assert.True(SettingsModalContract.HasClass(primary.Attributes, "rt-btn-primary"));
+        Assert.Equal("Khởi động", primary.Attributes["aria-label"]?.ToString());
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokeHandlerAsync(primary.Attributes["onclick"], null));
+
+        Assert.Equal(1, fx.Pipeline.StartCoreCalls);
+        Assert.Equal(0, fx.Pipeline.StartCalls);
+        Assert.Equal(PipelineRuntimePhase.Ready, fx.Pipeline.Phase);
+
+        primary = SettingsModalContract.FindElement(SettingsModalContract.RenderFrames(home),
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
+        Assert.Equal("Chạy", primary.Attributes["aria-label"]?.ToString());
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokeHandlerAsync(primary.Attributes["onclick"], null));
+        Assert.Equal(1, fx.Pipeline.RunCalls);
+        Assert.Equal(PipelineRuntimePhase.Running, fx.Pipeline.Phase);
+
+        primary = SettingsModalContract.FindElement(SettingsModalContract.RenderFrames(home),
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
+        Assert.Equal("Tạm dừng", primary.Attributes["aria-label"]?.ToString());
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokeHandlerAsync(primary.Attributes["onclick"], null));
+        Assert.Equal(1, fx.Pipeline.PauseCalls);
+        Assert.Equal(PipelineRuntimePhase.Paused, fx.Pipeline.Phase);
+    }
+
+    [Fact]
+    public async Task Home_SessionControls_ShowRestartAndStopAndUseControllerActions()
+    {
+        await using var fx = new HomeTestHarness();
+        var source = new SourceSelection(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Running, source);
+        Home home = await fx.RenderHomeAsync();
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(home);
+        SettingsElementFrame restart = SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "restart"));
+        SettingsElementFrame stop = SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "stop"));
+        Assert.Equal("Khởi động lại", restart.Attributes["aria-label"]?.ToString());
+        Assert.Equal("Dừng", stop.Attributes["aria-label"]?.ToString());
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokeHandlerAsync(restart.Attributes["onclick"], null));
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokeHandlerAsync(stop.Attributes["onclick"], null));
+
+        Assert.Equal(1, fx.Pipeline.RestartCalls);
+        Assert.Equal(1, fx.Pipeline.StopCalls);
+        Assert.Equal(PipelineRuntimePhase.Stopped, fx.Pipeline.Phase);
+    }
+
+    [Fact]
+    public async Task Home_TransitioningControls_AreDisabledAndLabeled()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Starting, null);
+        Home home = await fx.RenderHomeAsync();
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(home);
+        SettingsElementFrame primary = SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
+        Assert.Equal("Đang khởi động", primary.Attributes["aria-label"]?.ToString());
+        Assert.True(primary.Attributes.ContainsKey("disabled"));
+        SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-source-kind"), "game") &&
+                        attributes.ContainsKey("disabled"));
+    }
+
+    [Fact]
+    public async Task Home_SourceSelection_WhileReady_PersistsThenReplaces()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, new SourceSelection(false, 0, null));
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "window");
+
+        AppSettings settings = fx.Settings.Load();
+        Assert.True(settings.SourceUseWindow);
+        Assert.Equal("0x10", settings.SourceHwnd);
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(new SourceSelection(true, 0, "0x10"), fx.Pipeline.LastSource);
+    }
+
+    [Fact]
+    public async Task Home_GameSourceReplacement_InspectsBeforePersistAndReplace()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, new SourceSelection(false, 0, null));
+        fx.HookConsent.NextConsent = new HookConsentInfo(OriginalIdentity, IsAllowed: true);
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "game");
+
+        Assert.Equal(1, fx.HookConsent.InspectCalls);
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        SourceSelection source = Assert.IsType<SourceSelection>(fx.Pipeline.LastSource);
+        Assert.True(source.UseHook);
+        Assert.Equal(42, source.ProcessId);
+        Assert.Equal("0x10", fx.Settings.Load().SourceHwnd);
+    }
+
+    [Fact]
+    public async Task Home_RuntimeSmoke_StartPreviewRunPauseSourceRestartStop_ScreenAndWindow()
+    {
+        await using var fx = new HomeTestHarness();
+        Home home = await fx.RenderHomeAsync();
+        Assert.True(fx.Pipeline.RuntimeSubscriberCount > 0);
+
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+        Assert.Equal(PipelineRuntimePhase.Ready, fx.Pipeline.Phase);
+        await fx.PublishPreviewAsync(new PreviewFrame(1, 640, 360, "AQ=="));
+        await fx.WaitUntilAsync(async () =>
+            await fx.GetFieldAsync<string?>(home, "_previewSrc") == "data:image/jpeg;base64,AQ==");
+        await fx.InvokeHomeAsync(home, "RunPipelineAsync");
+        Assert.Equal(PipelineRuntimePhase.Running, fx.Pipeline.Phase);
+        await fx.InvokeHomeAsync(home, "PausePipelineAsync");
+        Assert.Equal(PipelineRuntimePhase.Paused, fx.Pipeline.Phase);
+
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "window");
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(new SourceSelection(true, 0, "0x10"), fx.Pipeline.LastSource);
+        await fx.InvokeHomeAsync(home, "RestartPipelineAsync");
+        await fx.InvokeHomeAsync(home, "StopPipelineAsync");
+        Assert.Equal(PipelineRuntimePhase.Stopped, fx.Pipeline.Phase);
+
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+        Assert.Equal(new SourceSelection(true, 0, "0x10"), fx.Pipeline.LastSource);
+        await fx.InvokeHomeAsync(home, "RunPipelineAsync");
+        await fx.InvokeHomeAsync(home, "PausePipelineAsync");
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "screen");
+        Assert.Equal(2, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(new SourceSelection(false, 0, null), fx.Pipeline.LastSource);
+        await fx.InvokeHomeAsync(home, "RestartPipelineAsync");
+        await fx.InvokeHomeAsync(home, "StopPipelineAsync");
+
+        Assert.Equal(2, fx.Pipeline.RestartCalls);
+        Assert.Equal(2, fx.Pipeline.StopCalls);
+        Assert.Equal(PipelineRuntimePhase.Stopped, fx.Pipeline.Phase);
     }
 
     [Fact]
@@ -425,12 +613,14 @@ public class UiHomeContractTests
         Home home = await fx.RenderHomeAsync();
 
         await fx.InvokeHomeAsync(home, "StartPipelineAsync");
-        Assert.Equal(0, fx.Pipeline.StartCalls);
+        Assert.Equal(0, fx.Pipeline.StartCoreCalls);
 
         fx.Setup.IsComplete = true;
         await fx.InvokeHomeAsync(home, "StartPipelineAsync");
-        Assert.Equal(1, fx.Pipeline.StartCalls);
+        Assert.Equal(1, fx.Pipeline.StartCoreCalls);
         Assert.Equal(new SourceSelection(false, 0, null), fx.Pipeline.LastSource);
+        Assert.Equal(PipelineRuntimePhase.Ready, fx.Pipeline.Phase);
+        await fx.InvokeHomeAsync(home, "RunPipelineAsync");
         Assert.True(fx.Pipeline.IsRunning);
 
         await fx.InvokeHomeAsync(home, "ToggleOverlay");
@@ -609,45 +799,108 @@ public class UiHomeContractTests
 
     private sealed class FakePipeline : IPipelineUi
     {
-        public bool IsRunning { get; private set; }
-        public SourceSelection? ActiveSource { get; private set; }
-        public PipelineRuntimeSnapshot Runtime => new(
-            IsRunning ? PipelineRuntimePhase.Running : PipelineRuntimePhase.Stopped,
-            false, ActiveSource, ActiveSource, null);
+        private Action? _runtimeChanged;
+        private SourceSelection? _activeSource;
+
+        public PipelineRuntimePhase Phase { get; private set; } = PipelineRuntimePhase.Stopped;
+        public bool IsRunning => Phase == PipelineRuntimePhase.Running;
+        public SourceSelection? ActiveSource => Phase is
+            PipelineRuntimePhase.Ready or PipelineRuntimePhase.Running or PipelineRuntimePhase.Paused
+                ? _activeSource
+                : null;
+        public PipelineRuntimeSnapshot Runtime => new(Phase, false, ActiveSource, _activeSource, null);
         public SourceSelection? LastSource { get; private set; }
         public int StartCalls { get; private set; }
+        public int StartCoreCalls { get; private set; }
+        public int RunCalls { get; private set; }
+        public int PauseCalls { get; private set; }
+        public int RestartCalls { get; private set; }
+        public int ReplaceCalls { get; private set; }
         public int StopCalls { get; private set; }
+        public int RuntimeSubscriberCount => _runtimeChanged?.GetInvocationList().Length ?? 0;
         public List<string> HookEvents { get; } = [];
         public LlmStartupInfo? LlmStartup => null;
         public event Action? StateChanged;
-        public event Action? RuntimeChanged { add { } remove { } }
+        public event Action? RuntimeChanged
+        {
+            add => _runtimeChanged += value;
+            remove => _runtimeChanged -= value;
+        }
         public event Action<bool, string?>? PipelineStateChanged { add { } remove { } }
         public event Action? LlmStartupChanged { add { } remove { } }
+
+        public void SetPhase(PipelineRuntimePhase phase, SourceSelection? source)
+        {
+            Phase = phase;
+            _activeSource = phase is
+                PipelineRuntimePhase.Ready or PipelineRuntimePhase.Running or PipelineRuntimePhase.Paused
+                    ? source
+                    : null;
+            PublishRuntimeChanged();
+        }
 
         public Task StartAsync(SourceSelection source, CancellationToken ct)
         {
             StartCalls++;
             HookEvents.Add("start");
             LastSource = source;
-            ActiveSource = source;
-            IsRunning = true;
-            StateChanged?.Invoke();
+            SetPhase(PipelineRuntimePhase.Running, source);
             return Task.CompletedTask;
         }
 
-        public Task StartCoreAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
-        public Task RunAsync(CancellationToken ct) => throw new NotSupportedException();
-        public Task PauseAsync(CancellationToken ct) => throw new NotSupportedException();
-        public Task RestartAsync(CancellationToken ct) => throw new NotSupportedException();
-        public Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
+        public Task StartCoreAsync(SourceSelection source, CancellationToken ct)
+        {
+            StartCoreCalls++;
+            HookEvents.Add("start");
+            LastSource = source;
+            SetPhase(PipelineRuntimePhase.Ready, source);
+            return Task.CompletedTask;
+        }
+
+        public Task RunAsync(CancellationToken ct)
+        {
+            RunCalls++;
+            SetPhase(PipelineRuntimePhase.Running, RequireSession());
+            return Task.CompletedTask;
+        }
+
+        public Task PauseAsync(CancellationToken ct)
+        {
+            PauseCalls++;
+            SetPhase(PipelineRuntimePhase.Paused, RequireSession());
+            return Task.CompletedTask;
+        }
+
+        public Task RestartAsync(CancellationToken ct)
+        {
+            RestartCalls++;
+            SetPhase(Phase, RequireSession());
+            return Task.CompletedTask;
+        }
+
+        public Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct)
+        {
+            ReplaceCalls++;
+            RequireSession();
+            LastSource = source;
+            SetPhase(Phase, source);
+            return Task.CompletedTask;
+        }
 
         public Task StopAsync(CancellationToken ct)
         {
             StopCalls++;
-            ActiveSource = null;
-            IsRunning = false;
-            StateChanged?.Invoke();
+            SetPhase(PipelineRuntimePhase.Stopped, null);
             return Task.CompletedTask;
+        }
+
+        private SourceSelection RequireSession() =>
+            ActiveSource ?? throw new InvalidOperationException("no pipeline session");
+
+        private void PublishRuntimeChanged()
+        {
+            _runtimeChanged?.Invoke();
+            StateChanged?.Invoke();
         }
 
         public Task<(IReadOnlyList<MonitorInfo> Monitors, IReadOnlyList<WindowInfo> Windows)> ListSourcesAsync(CancellationToken ct) =>

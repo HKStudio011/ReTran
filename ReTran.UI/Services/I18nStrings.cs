@@ -41,6 +41,13 @@ public static class I18nStrings
         ["home.status.coreError"] = "Lỗi core: {0}",
         ["home.btn.start"] = "Bắt đầu",
         ["home.btn.stop"] = "Dừng",
+        ["home.control.start"] = "Khởi động",
+        ["home.control.run"] = "Chạy",
+        ["home.control.pause"] = "Tạm dừng",
+        ["home.control.restart"] = "Khởi động lại",
+        ["home.control.stop"] = "Dừng",
+        ["home.control.starting"] = "Đang khởi động",
+        ["home.control.replacingSource"] = "Đang thay nguồn",
         ["home.btn.refreshSources"] = "Làm mới danh sách",
         ["home.label.screen"] = "Màn hình:",
         ["home.label.window"] = "Cửa sổ:",
@@ -220,6 +227,7 @@ public static class I18nStrings
         ["settings.appearance.previewFailed"] = "Không cập nhật được bản xem trước giao diện.",
         ["deck.error.start"] = "Khởi động thất bại: {0}",
         ["deck.error.stop"] = "Dừng thất bại: {0}",
+        ["deck.error.replaceSource"] = "Thay nguồn thất bại: {0}",
         ["deck.error.pickWindow"] = "Chọn một cửa sổ trước khi bắt đầu.",
 
         // OCR model manager (task 7)
@@ -687,6 +695,13 @@ public static class I18nStrings
         ["home.status.coreError"] = "Core error: {0}",
         ["home.btn.start"] = "Start",
         ["home.btn.stop"] = "Stop",
+        ["home.control.start"] = "Start",
+        ["home.control.run"] = "Run",
+        ["home.control.pause"] = "Pause",
+        ["home.control.restart"] = "Restart",
+        ["home.control.stop"] = "Stop",
+        ["home.control.starting"] = "Starting",
+        ["home.control.replacingSource"] = "Replacing source",
         ["home.btn.refreshSources"] = "Refresh list",
         ["home.label.screen"] = "Screen:",
         ["home.label.window"] = "Window:",
@@ -866,6 +881,7 @@ public static class I18nStrings
         ["settings.appearance.previewFailed"] = "Could not update the appearance preview.",
         ["deck.error.start"] = "Start failed: {0}",
         ["deck.error.stop"] = "Stop failed: {0}",
+        ["deck.error.replaceSource"] = "Source replacement failed: {0}",
         ["deck.error.pickWindow"] = "Pick a window before starting.",
 
         // OCR model manager (task 7)
