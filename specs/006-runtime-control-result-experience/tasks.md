@@ -8,7 +8,7 @@ description: "Canonical task tracker for Runtime Control và Result Experience"
 
 **Execution rule:** This file is the only checkbox tracker. Each task's exact files, interfaces, RED/GREEN commands, review and commit steps live in the linked release plan. Do not create a competing Superpowers plan.
 
-**Current status:** Release 1 complete (T001–T005); Release 2 in progress. T032 from feature 005 remains open and out of scope.
+**Current status:** Release 1 complete (T001–T005); T006 complete; Release 2 in progress. T032 from feature 005 remains open and out of scope.
 
 ## Release 1 — Runtime lifecycle và session replacement
 
@@ -26,7 +26,7 @@ Plan: [release-1-runtime-lifecycle.md](release-1-runtime-lifecycle.md)
 
 Plan: [release-2-result-presentation.md](release-2-result-presentation.md)
 
-- [ ] T006 Measurement baseline and threshold evidence — build the deterministic 20–30 frame jitter harness and record raw/normalized/stabilized numbers before fixing constants.
+- [x] T006 Measurement baseline and threshold evidence — build the deterministic 20–30 frame jitter harness and record raw/normalized/stabilized numbers before fixing constants.
 - [ ] T007 Stabilizer and Core composer seam — implement session-scoped `IResultFrameComposer`, track matching, smoothing, grace/snap rules and wire it before `TranslateCycleSink`.
 - [ ] T008 Game style sampling and setting — implement contrast-safe background/foreground sampling, bounded track cache, `ResultGameStyle` persistence and VI/EN Settings toggle.
 - [ ] T009 Full-cover rendering on all surfaces — cover the exact stable OCR box in Core preview, Win32 overlay and OBS, with optional colors and compatible old payloads.
