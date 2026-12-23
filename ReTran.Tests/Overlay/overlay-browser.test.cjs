@@ -372,13 +372,24 @@ test("real Chromium composites the revisioned layer and preserves transparent ou
       const screenshotScale = Math.min(screenshot.width / 400, screenshot.height / 300);
       const contentX = (screenshot.width - 400 * screenshotScale) / 2;
       const contentY = (screenshot.height - 300 * screenshotScale) / 2;
-      const pillX = contentX + 0.1 * 400 * screenshotScale + 4;
-      const pillY = contentY + 0.1 * 300 * screenshotScale + 4;
+      const pillX = contentX + 0.1 * 400 * screenshotScale;
+      const pillY = contentY + 0.1 * 300 * screenshotScale;
       const outside = screenshot.pixel(5, 5);
-      const corner = screenshot.pixel(Math.floor(pillX), Math.floor(pillY));
+      const outsideBox = screenshot.pixel(
+        Math.floor(pillX - 3), Math.floor(pillY + 0.15 * 300 * screenshotScale));
       const wallpaper = screenshot.pixel(Math.floor(pillX + 8), Math.floor(pillY + 8));
+      const evidencePillX = expectedContent.x + 0.1 * expectedContent.width;
+      const evidencePillY = expectedContent.y + 0.1 * expectedContent.height;
+      assert.ok(Math.abs(evidence.pillRect.x - evidencePillX) <= 0.03125,
+        `pill x: expected ${evidencePillX}, got ${evidence.pillRect.x}`);
+      assert.ok(Math.abs(evidence.pillRect.y - evidencePillY) <= 0.03125,
+        `pill y: expected ${evidencePillY}, got ${evidence.pillRect.y}`);
+      assert.ok(Math.abs(evidence.pillRect.width - 0.3 * expectedContent.width) <= 0.03125,
+        `pill width: expected ${0.3 * expectedContent.width}, got ${evidence.pillRect.width}`);
+      assert.ok(Math.abs(evidence.pillRect.height - 0.3 * expectedContent.height) <= 0.03125,
+        `pill height: expected ${0.3 * expectedContent.height}, got ${evidence.pillRect.height}`);
       assert.equal(outside[3], 0, `outside stage/pill must be transparent: ${outside}`);
-      assert.equal(corner[3], 0, `rounded pill outside alpha must be zero: ${corner}`);
+      assert.equal(outsideBox[3], 0, `outside the full result box must be transparent: ${outsideBox}`);
       assert.ok(wallpaper[0] > 150 && wallpaper[3] > 150,
         `wallpaper must be visibly composited inside the pill: ${wallpaper}; ` +
         `screenshot=${screenshot.width}x${screenshot.height}; pill=${JSON.stringify(evidence.pillRect)}; ` +

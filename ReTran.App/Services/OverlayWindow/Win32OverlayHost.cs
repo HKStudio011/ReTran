@@ -668,15 +668,13 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
     }
 
     /// <summary>
-    /// Draws the overlay boxes onto an existing graphics surface: optional teal corner ticks on each
-    /// source box plus a dark rounded pill inside it holding the translation (font size = largest
-    /// that fits the box interior, wrapped without a line cap; the pill grows below the box when
-    /// even the floor size does not fit, and only truncates at the viewport edge). Exposed
-    /// internally so tests can pixel-check the real drawing path.
-    /// Vẽ các box overlay lên surface đã có: tick teal 4 góc tùy chọn trên box gốc kèm pill bo góc tối
-    /// bên trong chứa bản dịch (cỡ chữ = lớn nhất vừa lòng box, wrap không trần dòng; pill nở xuống
-    /// dưới box khi ngay cả cỡ sàn cũng không vừa, chỉ cắt khi chạm mép viewport). Mở nội bộ để
-    /// test kiểm tra pixel của đúng đường vẽ thật.
+    /// Draws the overlay boxes onto an existing graphics surface: optional teal corner ticks plus a
+    /// rounded full-cover result box holding the translation. The font shrinks to the floor size and
+    /// text that still cannot fit is truncated inside the exact box. Exposed internally so tests can
+    /// pixel-check the real drawing path.
+    /// Vẽ các box overlay lên surface đã có: tick teal 4 góc tùy chọn kèm box kết quả bo góc phủ
+    /// trọn chứa bản dịch. Chữ co về cỡ sàn; phần vẫn không vừa bị cắt trong box chính xác. Mở nội
+    /// bộ để test kiểm tra pixel của đúng đường vẽ thật.
     /// </summary>
     /// <param name="g">Target graphics surface. Surface đồ hoạ đích.</param>
     /// <param name="boxes">Boxes in viewport pixel coordinates. Các box theo toạ độ pixel viewport.</param>
@@ -687,8 +685,10 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
         DrawBoxes(g, boxes, viewportWidth, viewportHeight, null, default, null);
 
     /// <summary>
-    /// Draws result pills with an optional immutable session material over the capture content rectangle.
-    /// Vẽ các result pill với material session bất biến tùy chọn trên hình chữ nhật content capture.
+    /// Draws full-cover result boxes with an optional immutable session material over the capture
+    /// content rectangle.
+    /// Vẽ các box kết quả phủ trọn với material session bất biến tùy chọn trên hình chữ nhật content
+    /// capture.
     /// </summary>
     /// <param name="g">Target premultiplied graphics surface. Surface graphics premultiplied đích.</param>
     /// <param name="boxes">Boxes in viewport pixel coordinates. Các box theo tọa độ pixel viewport.</param>
@@ -729,70 +729,65 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
 
             string text = box.Text;
             bool hasText = !string.IsNullOrWhiteSpace(text);
-
-            // Pill follows the mockup (4 px inset left/top/bottom, flush right).
-            // Pill theo mockup (inset 4 px trái/trên/dưới, sát mép phải).
-            SD.RectangleF inner = BoxAnnotationStyle.InnerRect(rect);
-            float innerW = inner.Width, innerH = inner.Height;
-            bool canDrawPill = hasText && innerW >= 2f && innerH >= 2f;
-
-            // No-pill branches retain legacy decorations; normal material pills draw ticks once,
-            // after the border below. Các nhánh không có pill vẫn giữ decorations như legacy;
-            // pill material bình thường chỉ vẽ ticks một lần, sau border ở dưới.
-            if (box.CornerTicks && (!material || !canDrawPill))
-                BoxAnnotationStyle.DrawTicks(g, tickPen, rect, MathF.Max(3f, 7f * ui));
-
-            if (!hasText) continue;
-            if (innerW < 2f || innerH < 2f) continue;
+            if (!hasText || rect.Width < 2f || rect.Height < 2f)
+            {
+                if (box.CornerTicks)
+                    BoxAnnotationStyle.DrawTicks(g, tickPen, rect, MathF.Max(3f, 7f * ui));
+                continue;
+            }
 
             BoxAnnotationStyle.TextFit fit = BoxAnnotationStyle.Fit(
-                g, text, innerW, innerH, rect.Height, format,
+                g, text, rect.Width, rect.Height, rect.Height, format,
                 maxFontSize: BoxAnnotationStyle.MaxFontSize * ui);
-            SD.SizeF block = fit.Block;
-
-            float padX = BoxAnnotationStyle.PadX(fit.Size);
-            float padY = BoxAnnotationStyle.PadY(fit.Size);
-
-            // Grow the pill below the box when the text cannot fit at the floor size; truncate only
-            // when even a full-viewport pill would not fit (spec 2026-11-13).
-            // Nở pill xuống dưới box khi chữ không vừa ở cỡ sàn; chỉ cắt khi pill tràn cả viewport
-            // vẫn không đủ chỗ (spec 2026-11-13).
-            float need = block.Height + 2f * padY;
-            if (need > viewportHeight)
+            if (!fit.Fits)
             {
                 int maxLines = Math.Max(1, (int)MathF.Floor(
-                    (viewportHeight - 2f * padY) / BoxAnnotationStyle.GetFont(fit.Size).GetHeight(g)));
-                text = BoxAnnotationStyle.TruncateToFit(g, text, fit.Size, innerW, viewportHeight, format, maxLines);
-                block = BoxAnnotationStyle.MeasureBlock(g, text, fit.Size, innerW, format);
+                    (rect.Height - 2f * BoxAnnotationStyle.PadY(fit.Size))
+                    / BoxAnnotationStyle.GetFont(fit.Size).GetHeight(g)));
+                text = BoxAnnotationStyle.TruncateToFit(
+                    g, text, fit.Size, rect.Width, rect.Height, format, maxLines);
             }
-            float pillW = innerW;
-            float pillH = MathF.Max(innerH, block.Height + 2f * padY); // tiny-box fallback may overflow
-            float pillX = Math.Clamp(inner.X, 0f, MathF.Max(0f, viewportWidth - pillW));
-            float pillY = Math.Clamp(inner.Y, 0f, MathF.Max(0f, viewportHeight - pillH));
 
-            var pillRect = new SD.RectangleF(pillX, pillY, pillW, pillH);
-            BoxAnnotationStyle.BuildRoundedRect(pillPath, pillRect, 3f * ui);
+            bool hasSampledColors = BoxAnnotationStyle.TryGetColors(
+                box.BackgroundColor, box.TextColor, out SD.Color sampledFill, out SD.Color sampledText);
+            pillBrush.Color = hasSampledColors
+                ? ResultPillFill(appearance, material, sampledFill)
+                : ResultPillFill(appearance, material);
+            textBrush.Color = hasSampledColors ? sampledText : BoxAnnotationStyle.TextColor;
+            BoxAnnotationStyle.BuildRoundedRect(pillPath, rect, 3f * ui);
             g.FillPath(pillBrush, pillPath);
             DrawWallpaper(g, pillPath, wallpaper, contentRect);
             g.DrawPath(pillPen, pillPath);
-            if (material && box.CornerTicks)
+            if (box.CornerTicks)
                 BoxAnnotationStyle.DrawTicks(g, tickPen, rect, MathF.Max(3f, 7f * ui));
-            g.DrawString(text, BoxAnnotationStyle.GetFont(fit.Size), textBrush,
-                new SD.RectangleF(pillX + padX, pillY + padY,
-                    MathF.Max(1f, pillW - 2f * padX + 1f),
-                    MathF.Max(1f, pillH - 2f * padY + 1f)),
-                format);
+            SD.Drawing2D.GraphicsState textState = g.Save();
+            try
+            {
+                g.SetClip(pillPath);
+                g.DrawString(text, BoxAnnotationStyle.GetFont(fit.Size), textBrush,
+                    new SD.RectangleF(
+                        rect.X + BoxAnnotationStyle.PadX(fit.Size),
+                        rect.Y + BoxAnnotationStyle.PadY(fit.Size),
+                        MathF.Max(1f, rect.Width - 2f * BoxAnnotationStyle.PadX(fit.Size) + 1f),
+                        MathF.Max(1f, rect.Height - 2f * BoxAnnotationStyle.PadY(fit.Size) + 1f)),
+                    format);
+            }
+            finally
+            {
+                g.Restore(textState);
+            }
         }
     }
 
     // Off keeps the legacy solid fill; Transparent/Frosted only reduce base alpha by strength.
     // Off giữ nền solid legacy; Transparent/Frosted chỉ giảm alpha nền theo strength.
-    private static SD.Color ResultPillFill(OverlayAppearanceSnapshot? appearance, bool material)
+    private static SD.Color ResultPillFill(
+        OverlayAppearanceSnapshot? appearance, bool material, SD.Color? sampledFill = null)
     {
+        SD.Color baseFill = sampledFill ?? BoxAnnotationStyle.PillFill;
         if (!material || appearance?.Glass is not ("transparent" or "frosted"))
-            return BoxAnnotationStyle.PillFill;
+            return baseFill;
         float factor = 1f - appearance.Strength * 0.005f;
-        SD.Color baseFill = BoxAnnotationStyle.PillFill;
         return SD.Color.FromArgb((byte)(baseFill.A * factor), baseFill.R, baseFill.G, baseFill.B);
     }
 

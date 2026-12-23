@@ -415,11 +415,11 @@ public class FrameAnnotatorTests
     }
 
     /// <summary>
-    /// Long text in a tiny box grows the pill below the box instead of truncating at the floor size.
-    /// Chữ dài trong box nhỏ làm pill nở xuống dưới đáy box thay vì bị cắt tại cỡ sàn.
+    /// Long text in a tiny box stays inside the stable OCR box after shrinking to the floor size.
+    /// Chữ dài trong box nhỏ co về cỡ sàn và nằm trong box OCR ổn định.
     /// </summary>
     [Fact]
-    public void Annotate_TinyBox_LongText_PillGrowsBelowBox()
+    public void Annotate_TinyBox_LongText_TruncatesInsideStableBox()
     {
         using Frame frame = SolidFrame(640, 360, 255, 255, 255);
         const string longText =
@@ -429,16 +429,47 @@ public class FrameAnnotatorTests
 
         using Bitmap decoded = Decode(new FrameAnnotator().Annotate(frame, snapshot).Jpeg);
 
-        // Box is (64,36)-(288,57.6); the pill must grow below the box bottom (57.6) because the text
-        // cannot fit at the floor size. Box là (64,36)-(288,57,6); pill phải nở qua đáy box (57,6)
-        // vì chữ không thể vừa ở cỡ sàn.
+        // Box is (64,36)-(288,57.6). Allow the rounded edge's antialiased pixel, but no result
+        // surface may grow below the stable OCR rectangle.
+        // Box là (64,36)-(288,57,6). Cho phép pixel khử răng cưa ở mép bo, nhưng không bề mặt kết
+        // quả nào được nở xuống dưới hình chữ nhật OCR ổn định.
         int maxDarkY = -1;
         for (int y = 36; y <= 140; y++)
             for (int x = 60; x <= 300; x++)
                 if (IsDark(decoded.GetPixel(x, y))) maxDarkY = Math.Max(maxDarkY, y);
 
-        Assert.True(maxDarkY > 60,
-            $"expected pill pixels below the box bottom (57.6), got max dark y {maxDarkY}");
+        Assert.InRange(maxDarkY, 36, 60);
+    }
+
+    [Fact]
+    public void DrawBoxes_FullBoxCoversSourceAndUsesSampledColorPair()
+    {
+        AnnotBox box = new(64d / 640d, 36d / 360d, 192d / 640d, 36d / 360d,
+            "HELLO", "Xin chào", BackgroundColor: "#123456", TextColor: "#FEDCBA");
+
+        using Bitmap bitmap = new(640, 360, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(bitmap))
+        {
+            g.Clear(Color.White);
+            FrameAnnotator.DrawBoxes(g, new AnnotSnapshot(640, 360, [box], CornerTicks: false),
+                1f, 640, 360, null);
+        }
+
+        // The old inset pill started at x=68; x=66 proves the full stable box is covered while
+        // x=63 remains the untouched source frame.
+        // Pill inset cũ bắt đầu tại x=68; x=66 chứng minh toàn bộ box ổn định được phủ còn x=63
+        // vẫn là khung nguồn chưa chạm tới.
+        AssertColor(Color.FromArgb(255, 18, 52, 86), bitmap.GetPixel(66, 54));
+        AssertColor(Color.White, bitmap.GetPixel(63, 54));
+        bool sampledText = false;
+        for (int y = 36; y < 72; y++)
+            for (int x = 64; x < 256; x++)
+            {
+                Color pixel = bitmap.GetPixel(x, y);
+                if (Math.Abs(pixel.R - 254) <= 2 && Math.Abs(pixel.G - 220) <= 2
+                    && Math.Abs(pixel.B - 186) <= 2) sampledText = true;
+            }
+        Assert.True(sampledText, "expected the sampled text colour inside the full box");
     }
 
     [Fact]
@@ -488,6 +519,18 @@ public class FrameAnnotatorTests
 
         AssertColor(Color.FromArgb(111, 5, 12, 14), bitmap.GetPixel(110, 30), tolerance: 2);
         Assert.Equal(0, bitmap.GetPixel(0, 0).A);
+    }
+
+    [Fact]
+    public void SampledColorPair_GlassReducesOnlyFillAlpha()
+    {
+        OverlayAppearance appearance = Appearance("transparent", strength: 60, hasWallpaper: false);
+        AnnotBox box = new(20d / 200d, 20d / 200d, 104d / 200d, 48d / 200d,
+            "X", "X", BackgroundColor: "#123456", TextColor: "#FEDCBA");
+
+        using Bitmap bitmap = RenderBoxes(appearance, null, 200, 200, false, box);
+
+        AssertColor(Color.FromArgb(178, 18, 52, 86), bitmap.GetPixel(110, 30));
     }
 
     [Fact]
@@ -572,13 +615,13 @@ public class FrameAnnotatorTests
         // the split instead of restarting a wallpaper at its own left edge, on square and 16:9.
         AssertColor(Color.FromArgb(255, 255, 0, 0), bitmap.GetPixel(contentX + 86, 30));
         AssertColor(Color.FromArgb(255, 0, 0, 255), bitmap.GetPixel(split + 5, 30));
-        Assert.Equal(0, bitmap.GetPixel(contentX + 3, 24).A);
-        Assert.Equal(0, bitmap.GetPixel(contentX + 4, 23).A);
+        Assert.Equal(0, bitmap.GetPixel(contentX + 3, 19).A);
+        Assert.Equal(0, bitmap.GetPixel(contentX + 40, 19).A);
         Assert.Equal(0, bitmap.GetPixel(0, 0).A);
     }
 
     [Fact]
-    public void MaterialParagraph_PillGrowPreservesLegacyGeometryAndUsesFinalPillCrop()
+    public void MaterialParagraph_TruncatesInsideStableBoxAndUsesExactBoxCrop()
     {
         const string longText =
             "Đây là bản dịch tiếng Việt khá dài cho một đoạn hội thoại trong game, cần xuống dòng nhiều lần để hiển thị đầy đủ nội dung bên trong chiếc hộp này";
@@ -591,20 +634,13 @@ public class FrameAnnotatorTests
         using Bitmap material = RenderBoxes(appearance, wallpaper, 640, 360, false, box);
 
         AssertAlphaMaskEqual(legacy, material);
-        int maxLegacyY = -1;
-        bool changedBelowBox = false;
+        int maxMaterialY = -1;
         for (int y = 36; y <= 140; y++)
-        {
             for (int x = 60; x <= 300; x++)
-            {
-                if (legacy.GetPixel(x, y).A > 0) maxLegacyY = Math.Max(maxLegacyY, y);
-                if (y > 60 && material.GetPixel(x, y).A > 0
-                    && material.GetPixel(x, y).ToArgb() != legacy.GetPixel(x, y).ToArgb())
-                    changedBelowBox = true;
-            }
-        }
-        Assert.True(maxLegacyY > 60, $"expected pill growth below box bottom 57.6, got {maxLegacyY}");
-        Assert.True(changedBelowBox, "wallpaper must reach the final grown pill, not only the OCR box");
+                if (material.GetPixel(x, y).A > 0) maxMaterialY = Math.Max(maxMaterialY, y);
+
+        Assert.InRange(maxMaterialY, 36, 60);
+        AssertColor(Color.FromArgb(255, 255, 0, 0), material.GetPixel(66, 45));
     }
 
     [Fact]
@@ -624,19 +660,14 @@ public class FrameAnnotatorTests
     }
 
     [Theory]
-    [InlineData("off", false)]
-    [InlineData("transparent", false)]
-    [InlineData("frosted", false)]
-    [InlineData("off", true)]
-    [InlineData("transparent", true)]
-    [InlineData("frosted", true)]
-    public void MaterialCornerTicks_NoPill_MatchesLegacy(string glass, bool tinyBox)
+    [InlineData("off")]
+    [InlineData("transparent")]
+    [InlineData("frosted")]
+    public void MaterialCornerTicks_EmptyText_MatchesLegacyWithoutPill(string glass)
     {
         using Bitmap wallpaper = SplitSurface(200, 200, 100, Color.Red, Color.Blue);
         OverlayAppearance appearance = Appearance(glass, hasWallpaper: true);
-        AnnotBox box = tinyBox
-            ? Box(200, 200, 20, 20, 5, 9, "X")
-            : Box(200, 200, 20, 20, 104, 48, " ");
+        AnnotBox box = Box(200, 200, 20, 20, 104, 48, " ");
 
         using Bitmap legacy = RenderBoxes(null, null, 200, 200, true, box);
         using Bitmap material = RenderBoxes(appearance, wallpaper, 200, 200, true, box);

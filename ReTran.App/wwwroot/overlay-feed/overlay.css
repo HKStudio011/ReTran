@@ -23,18 +23,14 @@ body {
   background: transparent;
 }
 
-/* Pill sits 4 px inside the box left/top, stays flush right and grows downward when the text
-   needs more room than the inner height affords (font size and padding are set inline by the fit
-   algorithm — spec 2026-11-13). Pill nằm cách mép trái/trên box 4 px, sát mép phải và nở xuống
-   dưới khi chữ cần nhiều chỗ hơn chiều cao inner (cỡ chữ và đệm do thuật toán fit set inline —
-   spec 2026-11-13). */
+/* The result surface covers the full stable OCR box. Font size and padding are set inline by
+   the fit algorithm; text that cannot fit at the floor size is truncated inside this box.
+   Bề mặt kết quả phủ trọn box OCR ổn định. Cỡ chữ và đệm do thuật toán fit set inline; chữ không
+   vừa ở cỡ sàn sẽ bị cắt trong box này. */
 .box .pill {
   position: absolute;
-  left: 4px;
-  top: 4px;
-  right: 0;
-  bottom: auto;
-  min-height: calc(100% - 8px);
+  inset: 0;
+  min-height: 100%;
   display: flex;
   align-items: flex-start;
   justify-content: flex-start;

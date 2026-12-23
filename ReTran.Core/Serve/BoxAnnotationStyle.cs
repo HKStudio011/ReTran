@@ -6,12 +6,12 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 
 /// <summary>
-/// Geometry and typography shared by every annotation box: teal corner ticks, the dark pill
-/// behind the translation, and a font size derived from the box height (never from the frame
-/// width, so short boxes get small text and tall boxes get large text).
-/// Hình học và kiểu chữ dùng chung cho mọi box ghi chú: tick teal 4 góc, nền pill tối sau bản
-/// dịch, và cỡ chữ suy ra từ chiều cao box (không bao giờ từ chiều rộng khung, nhờ vậy box thấp
-/// có chữ nhỏ và box cao có chữ lớn).
+/// Geometry and typography shared by every result box: teal corner ticks, a full-cover surface
+/// behind the translation, and a font size derived from the box height (never from the frame width,
+/// so short boxes get small text and tall boxes get large text).
+/// Hình học và kiểu chữ dùng chung cho mọi box kết quả: tick teal 4 góc, nền phủ trọn sau bản dịch,
+/// và cỡ chữ suy ra từ chiều cao box (không bao giờ từ chiều rộng khung, nhờ vậy box thấp có chữ nhỏ
+/// và box cao có chữ lớn).
 /// </summary>
 /// <remarks>
 /// Kept in sync with <c>ReTran.App/Services/OverlayWindow/BoxAnnotationStyle.cs</c>. The App
@@ -49,6 +49,64 @@ internal static class BoxAnnotationStyle
 
     /// <summary>One-pixel fonts per integer size; bounded by <see cref="MinFontSize"/>..<see cref="MaxFontSize"/>.</summary>
     private static readonly ConcurrentDictionary<int, Font> FontCache = new();
+
+    /// <summary>
+    /// Resolves an all-or-none sampled color pair, falling back when either value is invalid.
+    /// Giải cặp màu đã lấy mẫu theo nguyên tắc tất cả hoặc không có, quay về mặc định khi một giá trị không hợp lệ.
+    /// </summary>
+    /// <param name="backgroundColor">Candidate <c>#RRGGBB</c> background, or <see langword="null"/>. Màu nền <c>#RRGGBB</c> ứng viên, hoặc <see langword="null"/>.</param>
+    /// <param name="textColor">Candidate <c>#RRGGBB</c> text color, or <see langword="null"/>. Màu chữ <c>#RRGGBB</c> ứng viên, hoặc <see langword="null"/>.</param>
+    /// <param name="fill">Resolved opaque fill color. Màu nền đặc đã giải.</param>
+    /// <param name="text">Resolved opaque text color. Màu chữ đặc đã giải.</param>
+    /// <returns>True only when both candidates are valid six-digit hex colors. Chỉ đúng khi cả hai giá trị ứng viên là màu hex sáu chữ số hợp lệ.</returns>
+    internal static bool TryGetColors(
+        string? backgroundColor, string? textColor, out Color fill, out Color text)
+    {
+        fill = default;
+        text = default;
+        return IsValidColor(backgroundColor) && IsValidColor(textColor)
+            && TryParseColor(backgroundColor, out fill)
+            && TryParseColor(textColor, out text);
+    }
+
+    /// <summary>
+    /// Whether the value is exactly a six-digit <c>#RRGGBB</c> color.
+    /// Giá trị có đúng dạng màu <c>#RRGGBB</c> sáu chữ số hay không.
+    /// </summary>
+    /// <param name="value">Candidate color, or <see langword="null"/>. Màu ứng viên, hoặc <see langword="null"/>.</param>
+    /// <returns>True for a syntactically valid RGB color; true khi màu RGB hợp lệ về cú pháp.</returns>
+    internal static bool IsValidColor(string? value)
+    {
+        if (value is null || value.Length != 7 || value[0] != '#') return false;
+        for (int index = 1; index < value.Length; index++)
+            if (!Uri.IsHexDigit(value[index])) return false;
+        return true;
+    }
+
+    private static bool TryParseColor(string? value, out Color color)
+    {
+        if (!IsValidColor(value))
+        {
+            color = default;
+            return false;
+        }
+
+        color = Color.FromArgb(255,
+            ParseHexByte(value!, 1),
+            ParseHexByte(value!, 3),
+            ParseHexByte(value!, 5));
+        return true;
+    }
+
+    private static byte ParseHexByte(string value, int start) =>
+        (byte)((HexDigit(value[start]) << 4) | HexDigit(value[start + 1]));
+
+    private static int HexDigit(char value) =>
+        value is >= '0' and <= '9'
+            ? value - '0'
+            : value is >= 'A' and <= 'F'
+                ? value - 'A' + 10
+                : value - 'a' + 10;
 
     /// <summary>
     /// Horizontal padding inside the pill for a font size. Đệm ngang trong pill theo cỡ chữ.
@@ -94,9 +152,8 @@ internal static class BoxAnnotationStyle
     public static float DecorationScale(float viewportWidth) => MathF.Max(0.5f, viewportWidth / 1280f);
 
     /// <summary>
-    /// Inner pill rectangle matching the mockup: 4 px inset on the left/top/bottom and flush
-    /// with the right edge of the source box. Hình chữ nhật pill bên trong khớp mockup: inset
-    /// 4 px trái/trên/dưới và sát mép phải của box gốc.
+    /// Legacy inset rectangle kept for cross-surface verification tooling. Hình chữ nhật inset cũ
+    /// được giữ cho công cụ đối chiếu giữa các bề mặt.
     /// </summary>
     /// <param name="box">Source box in pixels. Box gốc theo pixel.</param>
     public static RectangleF InnerRect(RectangleF box) => new(
@@ -119,15 +176,15 @@ internal static class BoxAnnotationStyle
 
     /// <summary>
     /// Finds the largest font size (from the box-height base down to <see cref="MinFontSize"/>)
-    /// whose wrapped block fits the whole inner rectangle — no line budget: the box height is the
+    /// whose wrapped block fits the whole result rectangle — no line budget: the box height is the
     /// only vertical constraint, so the translation uses every line the box affords. When even the
     /// floor size does not fit, the floor size is returned with <see cref="TextFit.Fits"/> false and
-    /// the caller grows the pill instead of truncating (spec 2026-11-13).
+    /// the caller truncates inside the exact box.
     /// Tìm cỡ chữ lớn nhất (từ cỡ cơ sở theo chiều cao box xuống <see cref="MinFontSize"/>) mà
-    /// khối chữ sau khi wrap vừa trọn hình chữ nhật trong — không còn ngân sách dòng: chiều cao
+    /// khối chữ sau khi wrap vừa trọn hình chữ nhật kết quả — không còn ngân sách dòng: chiều cao
     /// box là ràng buộc dọc duy nhất, nhờ vậy bản dịch dùng hết số dòng mà box cho phép. Khi ngay
     /// cả cỡ sàn cũng không vừa, trả về cỡ sàn với <see cref="TextFit.Fits"/> false và nơi gọi sẽ
-    /// nở pill thay vì cắt (spec 2026-11-13).
+    /// cắt trong box chính xác.
     /// </summary>
     /// <param name="g">Target graphics (measurement only). Graphics đích (chỉ để đo).</param>
     /// <param name="text">Text to fit. Chữ cần fit.</param>
@@ -177,12 +234,9 @@ internal static class BoxAnnotationStyle
         g.MeasureString(text, GetFont(size), new SizeF(MathF.Max(1f, innerWidth - 2f * PadX(size)), 1_000_000f), format);
 
     /// <summary>
-    /// Truncates the text with an ellipsis so it fits the inner rectangle in at most
-    /// <paramref name="maxLines"/> lines at the given size (both the height and the line budget
-    /// apply; the renderer now calls it only as its viewport guard — spec 2026-11-13). Cắt chữ
-    /// kèm ellipsis để vừa hình chữ nhật trong, tối đa <paramref name="maxLines"/> dòng ở cỡ cho
-    /// trước (áp dụng cả ngân sách chiều cao lẫn số dòng; renderer giờ chỉ gọi nó làm chốt
-    /// viewport — spec 2026-11-13).
+    /// Truncates the text with an ellipsis so it fits the result rectangle in at most
+    /// <paramref name="maxLines"/> lines at the given size. Cắt chữ kèm ellipsis để vừa hình chữ
+    /// nhật kết quả, tối đa <paramref name="maxLines"/> dòng ở cỡ cho trước.
     /// </summary>
     /// <param name="g">Target graphics. Graphics đích.</param>
     /// <param name="text">Text to truncate. Chữ cần cắt.</param>

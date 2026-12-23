@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using ReTran_App.Services;
 using ReTran_App.Services.Appearance;
+using ReTran_App.Services.OverlayWindow;
 using ReTran_App.Services.Preview;
 
 namespace ReTran_App.Core;
@@ -2162,6 +2163,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                 string translated = ReadString(box, "translated", text);
                 // Core gộp nhiều dòng thành một khối sẽ đánh dấu "paragraph":true; key vắng → false.
                 bool paragraph = box["paragraph"] is JsonValue pv && pv.GetValueKind() == JsonValueKind.True;
+                string? backgroundColor = ReadNullableString(box, "backgroundColor");
+                string? textColor = ReadNullableString(box, "textColor");
+                bool hasColors = BoxAnnotationStyle.IsValidColor(backgroundColor)
+                    && BoxAnnotationStyle.IsValidColor(textColor);
                 boxes.Add(new OverlayBox(
                     ReadDouble(box, "x"),
                     ReadDouble(box, "y"),
@@ -2169,7 +2174,9 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                     ReadDouble(box, "h"),
                     text,
                     translated,
-                    paragraph));
+                    paragraph,
+                    hasColors ? backgroundColor : null,
+                    hasColors ? textColor : null));
             }
         }
         _overlay.Publish(new OverlayFrame(
