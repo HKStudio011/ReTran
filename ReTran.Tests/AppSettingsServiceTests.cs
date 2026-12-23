@@ -49,6 +49,42 @@ public class AppSettingsServiceTests : IDisposable
     }
 
     [Fact]
+    public void ResultGameStyle_DefaultAndOldPositionalCall_DefaultFalse()
+    {
+        var positional = new AppSettings("deepl", "en", "ja", "secret-key");
+
+        Assert.False(AppSettings.Default.ResultGameStyle);
+        Assert.False(positional.ResultGameStyle);
+    }
+
+    [Fact]
+    public void ResultGameStyle_SaveThenLoad_RoundTripsTrue()
+    {
+        var service = new AppSettingsService(_path);
+        var saved = AppSettings.Default with { ResultGameStyle = true };
+
+        service.Save(saved);
+        AppSettings loaded = service.Load();
+
+        using JsonDocument json = JsonDocument.Parse(File.ReadAllText(_path));
+        Assert.True(json.RootElement.GetProperty("resultGameStyle").GetBoolean());
+        Assert.True(loaded.ResultGameStyle);
+        Assert.Equal(saved, loaded);
+    }
+
+    [Fact]
+    public void LegacyFile_WithoutResultGameStyle_DefaultsFalse()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(_path, """{"provider":"google","src":"auto","dst":"vi"}""");
+        var service = new AppSettingsService(_path);
+
+        AppSettings settings = service.Load();
+
+        Assert.False(settings.ResultGameStyle);
+    }
+
+    [Fact]
     public void AppearanceDefaults_OldPositionalCall_MatchesCompatibilityDefault()
     {
         var positional = new AppSettings("deepl", "en", "ja", "secret-key");

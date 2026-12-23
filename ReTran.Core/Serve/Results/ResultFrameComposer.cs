@@ -16,7 +16,7 @@ public interface IResultFrameComposer
     /// <param name="frame">Captured frame that owns the coordinate space. Khung đã chụp sở hữu hệ toạ độ.</param>
     /// <param name="spotResult">Pipeline result with a <c>spots</c> array. Kết quả pipeline có mảng <c>spots</c>.</param>
     /// <param name="options">Composition options for this session frame. Tùy chọn ghép cho khung của phiên này.</param>
-    /// <returns>A new result object with stabilized, 1/1000-rounded geometry. Một object mới với geometry đã ổn định và làm tròn 1/1000.</returns>
+    /// <returns>A new result object with stabilized, 1/1000-rounded geometry and optional validated colors. Một object mới với geometry đã ổn định, làm tròn 1/1000 và màu đã kiểm tra tùy chọn.</returns>
     /// <exception cref="ArgumentNullException">Thrown when a reference parameter is null. Ném khi tham số tham chiếu nào đó là null.</exception>
     JsonObject Compose(Frame frame, JsonObject spotResult, ResultCompositionOptions options);
 }
@@ -25,7 +25,7 @@ public interface IResultFrameComposer
 /// Options for one result composition.
 /// Tùy chọn cho một lần ghép kết quả.
 /// </summary>
-/// <param name="AdaptiveStyle">Reserved for the T008 game-color sampler; T007 never emits colors. Dành cho bộ lấy màu game ở T008; T007 không phát màu.</param>
+/// <param name="AdaptiveStyle">Whether this session samples game-matched result colors from the captured frame. Phiên này có lấy màu kết quả bám game từ khung đã chụp hay không.</param>
 /// <param name="Stabilization">Reserved extension point; T007 uses the recorded internal constants. Điểm mở rộng để dành; T007 dùng các hằng số nội bộ đã ghi nhận.</param>
 public sealed record ResultCompositionOptions(
     bool AdaptiveStyle,
@@ -45,6 +45,7 @@ public sealed class ResultFrameComposer : IResultFrameComposer
 {
     private const double RoundDenominator = 1000d;
     private readonly ResultBoxTracker _tracker = new();
+    private readonly GameResultStyleSampler _styleSampler = new();
 
     /// <summary>
     /// Creates a composer whose tracks begin empty and never outlive this instance.
@@ -87,6 +88,18 @@ public sealed class ResultFrameComposer : IResultFrameComposer
 
         IReadOnlyList<TrackedResultBox> tracked = _tracker.Update(observations);
         var bySource = new Dictionary<JsonObject, TrackedResultBox>(ReferenceComparer.Instance);
+        Dictionary<int, GameResultStyle>? styles = null;
+        if (options.AdaptiveStyle)
+        {
+            styles = new Dictionary<int, GameResultStyle>(tracked.Count);
+            foreach (TrackedResultBox result in tracked)
+            {
+                GameResultStyle? style = _styleSampler.Sample(
+                    frame, result.Id, result.X, result.Y, result.W, result.H, result.Snapped);
+                if (style is not null) styles[result.Id] = style.Value;
+            }
+            _styleSampler.Retain(tracked.Select(static result => result.Id));
+        }
         foreach (TrackedResultBox result in tracked)
         {
             if (result.Source is not null)
@@ -98,8 +111,12 @@ public sealed class ResultFrameComposer : IResultFrameComposer
             if (node is not JsonObject spot)
                 continue;
 
+            RemoveColorFields(spot);
             if (bySource.TryGetValue(spot, out TrackedResultBox result))
+            {
                 spot["box"] = RoundedBox(result, frame.Width, frame.Height);
+                ApplyStyle(spot, styles, result.Id);
+            }
         }
 
         foreach (TrackedResultBox result in tracked)
@@ -111,11 +128,26 @@ public sealed class ResultFrameComposer : IResultFrameComposer
                 ["text"] = result.Text,
             };
             retained["box"] = RoundedBox(result, frame.Width, frame.Height);
+            RemoveColorFields(retained);
+            ApplyStyle(retained, styles, result.Id);
             spots.Add(retained);
         }
 
         return composed;
-        // shortcut: adaptive color sampling lands in T008; T007 must not emit color fields.
+    }
+
+    private static void ApplyStyle(
+        JsonObject spot, Dictionary<int, GameResultStyle>? styles, int trackId)
+    {
+        if (styles is null || !styles.TryGetValue(trackId, out GameResultStyle style)) return;
+        spot["backgroundColor"] = style.BackgroundColor;
+        spot["textColor"] = style.TextColor;
+    }
+
+    private static void RemoveColorFields(JsonObject spot)
+    {
+        spot.Remove("backgroundColor");
+        spot.Remove("textColor");
     }
 
     private static JsonArray RoundedBox(TrackedResultBox box, int frameWidth, int frameHeight)

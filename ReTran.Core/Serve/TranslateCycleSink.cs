@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ReTran.Core.Cli;
 using ReTran.Core.JsonRpc;
+using ReTran.Core.Serve.Results;
 using ReTran.Core.Translate;
 
 /// <summary>
@@ -18,7 +19,10 @@ using ReTran.Core.Translate;
 /// translated text (spec §3.3). A box may be a merged multi-line paragraph block flagged
 /// <c>paragraph</c> on the wire and via <see cref="AnnotBox.IsParagraph"/> (spec 2026-11-01).
 /// A text is queued at most once per session — once translated (session hit) or while its
-/// translation is in flight it is never scheduled again.
+/// translation is in flight it is never scheduled again. A composer-supplied pair of valid
+/// <c>#RRGGBB</c> colors is forwarded on the wire and snapshot; any other color input is omitted.
+/// Một cặp màu <c>#RRGGBB</c> hợp lệ do composer cấp được chuyển tiếp trên wire và snapshot;
+/// mọi đầu vào màu khác đều bị bỏ qua.
 /// Toạ độ box được chuẩn hoá về 0–1 và mọi box đều có field <c>translated</c> tường minh:
 /// <see langword="null"/> khi chưa có bản dịch, sau đó là text đã dịch từ cache hoặc vừa dịch
 /// (spec §3.3). Box có thể là block đoạn văn gộp nhiều dòng, đánh dấu bằng cờ <c>paragraph</c>
@@ -156,9 +160,12 @@ public sealed class TranslateCycleSink : ICycleSink
                 double w = RoundNormalized(normalizedW);
                 double h = RoundNormalized(normalizedH);
                 bool paragraph = spot["paragraph"] is JsonValue pv && pv.GetValueKind() == JsonValueKind.True;
+                string? backgroundColor = ReadColor(spot["backgroundColor"]);
+                string? textColor = ReadColor(spot["textColor"]);
+                bool hasColors = backgroundColor is not null && textColor is not null;
                 string? translated;
                 lock (_sync) _session.TryGetValue(text, out translated);
-                boxes.Add(new JsonObject
+                JsonObject box = new()
                 {
                     ["x"] = x,
                     ["y"] = y,
@@ -170,8 +177,17 @@ public sealed class TranslateCycleSink : ICycleSink
                     // Merged multi-line block flag; the App reads it to style paragraph boxes (spec 2026-11-01).
                     // Cờ block gộp nhiều dòng; App đọc để hiển thị box đoạn văn (spec 2026-11-01).
                     ["paragraph"] = paragraph,
-                });
-                annotBoxes.Add(new AnnotBox(x, y, w, h, text, translated, paragraph));
+                };
+                if (hasColors)
+                {
+                    box["backgroundColor"] = backgroundColor;
+                    box["textColor"] = textColor;
+                }
+                boxes.Add(box);
+                annotBoxes.Add(new AnnotBox(
+                    x, y, w, h, text, translated, paragraph,
+                    hasColors ? backgroundColor : null,
+                    hasColors ? textColor : null));
             }
         }
 
@@ -466,6 +482,12 @@ public sealed class TranslateCycleSink : ICycleSink
         node is JsonValue value && value.TryGetValue<string>(out string? text) && text is not null
             ? text
             : string.Empty;
+
+    private static string? ReadColor(JsonNode? node) =>
+        node is JsonValue value && value.TryGetValue<string>(out string? color)
+            && GameResultStyle.IsValidColor(color)
+                ? color
+                : null;
 
     /// <summary>
     /// Rounds normalized geometry to the wire and annotation precision of 1/1000.

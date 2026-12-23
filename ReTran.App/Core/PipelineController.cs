@@ -1252,6 +1252,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                 ["cornerTicks"] = settings.OverlayCornerTicks,
                 ["appearance"] = appearance,
             },
+            ["result"] = new JsonObject
+            {
+                ["gameStyle"] = settings.ResultGameStyle,
+            },
             ["ocrFps"] = settings.OcrFps,
             ["captureFps"] = settings.CaptureFps,
         };

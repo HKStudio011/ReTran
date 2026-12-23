@@ -162,6 +162,32 @@ public class PipelineControllerTests : IDisposable
     }
 
     [Fact]
+    public async Task Start_ResultGameStyleChange_AppliesOnlyToNextSession()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { ResultGameStyle = false });
+        PipelineController controller = CreateController(peer, new OverlayState());
+        var source = new SourceSelection(UseWindow: false, Monitor: 0, HwndHex: null);
+
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonObject firstStart = Assert.Single(peer.Calls).Params!.AsObject();
+        Assert.False(firstStart["result"]!["gameStyle"]!.GetValue<bool>());
+
+        settings.Save(settings.Load() with { ResultGameStyle = true });
+        Assert.Single(peer.Calls, call => call.Method == "core.start");
+        Assert.False(firstStart["result"]!["gameStyle"]!.GetValue<bool>());
+
+        await controller.StopAsync(CancellationToken.None);
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonObject nextStart = peer.Calls.Last(call => call.Method == "core.start").Params!.AsObject();
+        Assert.True(nextStart["result"]!["gameStyle"]!.GetValue<bool>());
+        Assert.False(firstStart["result"]!["gameStyle"]!.GetValue<bool>());
+    }
+
+    [Fact]
     public async Task Start_SendsConfiguredOcrPair_FromSettings()
     {
         var peer = new FakeCorePeer { IsStarted = true };

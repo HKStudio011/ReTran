@@ -1050,6 +1050,48 @@ public class UiSettingsContractTests
     }
 
     [Fact]
+    public async Task SettingsPanel_ResultGameStyle_PersistsAndRollsBackOnFailure()
+    {
+        await using var fx = new SettingsTestHarness();
+        SettingsPanel panel = await fx.RenderPanelAsync();
+        await fx.WaitUntilAsync(async () => await fx.GetFieldAsync<bool>(panel, "_appearanceLoaded"));
+
+        await fx.SetFieldAsync(panel, "_resultGameStyle", true);
+        await fx.InvokePanelAsync(panel, "SaveResultGameStyle");
+        Assert.True(fx.Settings.Load().ResultGameStyle);
+        Assert.True(await fx.GetFieldAsync<bool>(panel, "_resultGameStylePersisted"));
+
+        fx.Settings.FailUpdates = true;
+        await fx.SetFieldAsync(panel, "_resultGameStyle", false);
+        await fx.InvokePanelAsync(panel, "SaveResultGameStyle");
+        Assert.True(await fx.GetFieldAsync<bool>(panel, "_resultGameStyle"));
+        Assert.True(fx.Settings.Load().ResultGameStyle);
+        Assert.Contains(fx.Toasts, toast => toast.Severity == ToastSeverity.Error);
+    }
+
+    [Fact]
+    public void SettingsOverlayLocalization_ResultGameStyleExplainsScopeAndReplacement()
+    {
+        string[] keys =
+        [
+            "deck.settings.overlay.resultGameStyle",
+            "deck.settings.overlay.resultGameStyleHint",
+        ];
+        foreach (string key in keys)
+        {
+            Assert.True(I18nStrings.Vi.TryGetValue(key, out string? vi) && !string.IsNullOrWhiteSpace(vi),
+                $"Missing vi key {key}");
+            Assert.True(I18nStrings.En.TryGetValue(key, out string? en) && !string.IsNullOrWhiteSpace(en),
+                $"Missing en key {key}");
+        }
+
+        Assert.Contains("ổn định", I18nStrings.Vi["deck.settings.overlay.resultGameStyleHint"], StringComparison.Ordinal);
+        Assert.Contains("thay thế", I18nStrings.Vi["deck.settings.overlay.resultGameStyleHint"], StringComparison.Ordinal);
+        Assert.Contains("stability", I18nStrings.En["deck.settings.overlay.resultGameStyleHint"], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("replaced", I18nStrings.En["deck.settings.overlay.resultGameStyleHint"], StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task AppearancePanel_ThemeAndLanguageCallbacks_RefreshSelectionParameters()
     {
         await using var fx = new SettingsTestHarness();

@@ -7,12 +7,14 @@ namespace ReTran_App.Services;
 /// optional API key for providers that need one, plus game-overlay display options, the OCR
 /// model pair and engine parameter overrides requested on start, the pipeline rhythm, the
 /// merge-lines toggle and its thresholds, the floating desktop menu state, the last capture
-/// source, glass/wallpaper preferences with their revision, and the last-seen What's New version.
+/// source, glass/wallpaper preferences with their revision, the game-matched result color
+/// toggle, and the last-seen What's New version.
 /// Cài đặt dịch thuật lưu trong <c>settings.json</c>: nhà cung cấp, cặp ngôn ngữ và API key tùy
 /// chọn cho các nhà cung cấp cần key, kèm tùy chọn hiển thị overlay trên game, cặp model OCR,
 /// các tham số engine ghi đè yêu cầu khi start, nhịp pipeline, công tắc gộp dòng cùng các ngưỡng
 /// gộp, trạng thái menu nổi trên desktop, nguồn capture đã dùng lần cuối, các tùy chọn
-/// glass/wallpaper cùng revision của chúng, và phiên bản What's New đã xem lần cuối.
+/// glass/wallpaper cùng revision của chúng, công tắc màu kết quả bám game, và phiên bản
+/// What's New đã xem lần cuối.
 /// </summary>
 /// <param name="Provider">Provider name, e.g. <c>google</c>. Tên nhà cung cấp, ví dụ <c>google</c>.</param>
 /// <param name="Src">Source language code, or <c>auto</c>. Mã ngôn ngữ nguồn, hoặc <c>auto</c>.</param>
@@ -76,6 +78,7 @@ namespace ReTran_App.Services;
 /// <param name="WallpaperFade">Whether wallpaper fades into the base surface at its edges; defaults to <see langword="true"/> when omitted. Có làm wallpaper nhạt dần vào nền ở các cạnh hay không; mặc định <see langword="true"/> khi bị bỏ qua.</param>
 /// <param name="AppearanceRevision">Revision of effective appearance changes, defaulting to 0; negative values become 0 when sanitized. Revision của các thay đổi appearance hiệu lực, mặc định 0; giá trị âm trở thành 0 khi chuẩn hóa.</param>
 /// <param name="LastSeenWhatsNewVersion">Full assembly version explicitly marked as seen in What's New, or <see langword="null"/> when unseen; loading legacy settings does not persist this default. Full assembly version được đánh dấu đã xem trong What's New, hoặc <see langword="null"/> khi chưa xem; load settings legacy không lưu giá trị mặc định này.</param>
+/// <param name="ResultGameStyle">Whether result boxes sample game-matched background and text colors; defaults to <see langword="false"/> so legacy settings keep the fixed palette. Ô kết quả có lấy màu nền/chữ bám theo game hay không; mặc định <see langword="false"/> để settings cũ giữ bảng màu cố định.</param>
 public sealed record AppSettings(
     string Provider, string Src, string Dst, string? ApiKey,
     bool OverlayOnGame = false,
@@ -111,7 +114,8 @@ public sealed record AppSettings(
     int WallpaperBlur = 8,
     bool WallpaperFade = true,
     int AppearanceRevision = 0,
-    string? LastSeenWhatsNewVersion = null)
+    string? LastSeenWhatsNewVersion = null,
+    bool ResultGameStyle = false)
 {
     /// <summary>
     /// Factory default: Google Translate, auto source, Vietnamese target, no API key, glass Off and no wallpaper.

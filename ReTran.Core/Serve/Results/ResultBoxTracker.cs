@@ -32,6 +32,7 @@ internal readonly record struct ResultBoxObservation(
 /// <param name="W">Pre-rounding smoothed width. Chiều rộng đã làm mượt, chưa làm tròn.</param>
 /// <param name="H">Pre-rounding smoothed height. Chiều cao đã làm mượt, chưa làm tròn.</param>
 /// <param name="Source">Spot node used to build the output. Spot được dùng để dựng đầu ra.</param>
+/// <param name="Snapped">True when this cycle replaced smoothed geometry with a snap. Đúng khi chu kỳ này thay geometry đã làm mượt bằng một cú snap.</param>
 internal readonly record struct TrackedResultBox(
     int Id,
     string Text,
@@ -39,7 +40,8 @@ internal readonly record struct TrackedResultBox(
     double Y,
     double W,
     double H,
-    JsonObject? Source);
+    JsonObject? Source,
+    bool Snapped = false);
 
 /// <summary>
 /// Matches detector boxes across frames in one composer session and smooths their geometry.
@@ -130,7 +132,7 @@ internal sealed class ResultBoxTracker
                     snapped.SmoothedH = observation.H;
                     snapped.Samples.Clear();
                     snapped.Samples.Add(Clone(observation));
-                    current.Add(Result(snapped, observation));
+                    current.Add(Result(snapped, observation, snapped: true));
                     continue;
                 }
             }
@@ -218,7 +220,8 @@ internal sealed class ResultBoxTracker
         observation.H,
         observation.Source);
 
-    private static TrackedResultBox Result(Track track, ResultBoxObservation observation)
+    private static TrackedResultBox Result(
+        Track track, ResultBoxObservation observation, bool snapped = false)
     {
         track.LastSource = observation.Source;
         return new TrackedResultBox(
@@ -228,7 +231,8 @@ internal sealed class ResultBoxTracker
             track.SmoothedY,
             track.SmoothedW,
             track.SmoothedH,
-            observation.Source);
+            observation.Source,
+            snapped);
     }
 
     private static (double X, double Y, double W, double H) Median(IReadOnlyList<ResultBoxObservation> samples)

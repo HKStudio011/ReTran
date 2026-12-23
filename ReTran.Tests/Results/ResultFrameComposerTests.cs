@@ -51,15 +51,35 @@ public class ResultFrameComposerTests
     }
 
     [Fact]
-    public void AdaptiveStyle_CannotEmitColorFields_BeforeT008()
+    public void AdaptiveStyleTrue_EmitsValidatedSampledColors()
     {
-        using Frame frame = FrameFromBgra(100, 100);
+        using Frame frame = FrameWithBox(100, 100, background: (255, 255, 255), box: (0, 0, 0));
         ResultFrameComposer composer = new();
 
         JsonObject composed = composer.Compose(
             frame,
-            Result("X", 10d, 10d, 30d, 30d),
+            Result("X", 20d, 20d, 60d, 60d),
             new ResultCompositionOptions(AdaptiveStyle: true));
+
+        JsonObject spot = Assert.Single(composed["spots"]!.AsArray())!.AsObject();
+        Assert.Equal("#FFFFFF", spot["backgroundColor"]!.GetValue<string>());
+        Assert.Equal("#000000", spot["textColor"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void AdaptiveStyleFalse_EmitsNoColorFields_EvenWhenInputContainsThem()
+    {
+        using Frame frame = FrameFromBgra(100, 100);
+        JsonObject original = Result("X", 10d, 10d, 30d, 30d);
+        JsonObject originalSpot = Assert.Single(original["spots"]!.AsArray())!.AsObject();
+        originalSpot["backgroundColor"] = "#123456";
+        originalSpot["textColor"] = "#654321";
+        ResultFrameComposer composer = new();
+
+        JsonObject composed = composer.Compose(
+            frame,
+            original,
+            new ResultCompositionOptions(AdaptiveStyle: false));
 
         JsonObject spot = Assert.Single(composed["spots"]!.AsArray())!.AsObject();
         Assert.DoesNotContain("backgroundColor", spot);
@@ -86,6 +106,28 @@ public class ResultFrameComposerTests
 
     private static Frame FrameFromBgra(int width, int height) =>
         Frame.FromBgra(width, height, new byte[width * height * 4]);
+
+    private static Frame FrameWithBox(
+        int width, int height,
+        (byte B, byte G, byte R) background,
+        (byte B, byte G, byte R) box)
+    {
+        byte[] pixels = new byte[width * height * 4];
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                (byte B, byte G, byte R) = x is >= 20 and < 60 && y is >= 20 and < 60 ? box : background;
+                int offset = (y * width + x) * 4;
+                pixels[offset] = B;
+                pixels[offset + 1] = G;
+                pixels[offset + 2] = R;
+                pixels[offset + 3] = 255;
+            }
+        }
+
+        return Frame.FromBgra(width, height, pixels);
+    }
 
     private static JsonObject Result(
         string text, double x, double y, double right, double bottom, bool paragraph = false)

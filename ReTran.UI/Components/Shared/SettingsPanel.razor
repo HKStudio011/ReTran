@@ -512,6 +512,12 @@
                aria-label="@(L["deck.settings.overlay.cornerTicks"])" />
         <p class="rt-hint">@(L["deck.settings.overlay.cornerTicksHint"])</p>
     </div>
+    <div class="rt-srow">
+        <span>@(L["deck.settings.overlay.resultGameStyle"])</span>
+        <input type="checkbox" @bind="_resultGameStyle" @bind:after="SaveResultGameStyle"
+               aria-label="@(L["deck.settings.overlay.resultGameStyle"])" />
+        <p class="rt-hint">@(L["deck.settings.overlay.resultGameStyleHint"])</p>
+    </div>
 </section>
 
 <section class="rt-sect" id="settings-panel-appearance" role="tabpanel"
@@ -619,6 +625,8 @@
     private int _wallpaperPreviewVersion;
     private bool _overlayCornerTicks = true;
     private bool _overlayCornerTicksPersisted = true;
+    private bool _resultGameStyle;
+    private bool _resultGameStylePersisted;
 
     // OCR model manager: null = chưa nạp catalog; _ocrBusy chặn bấm chồng khi RPC đang chạy.
     private static readonly TimeSpan OcrDownloadPollInterval = TimeSpan.FromSeconds(2);
@@ -718,6 +726,8 @@
         _mergeOverlapText = FormatThreshold(current.OcrMergeOverlap);
         _overlayCornerTicks = current.OverlayCornerTicks;
         _overlayCornerTicksPersisted = current.OverlayCornerTicks;
+        _resultGameStyle = current.ResultGameStyle;
+        _resultGameStylePersisted = current.ResultGameStyle;
         _llmMode = current.LlmMode;
         _llmBaseUrl = current.LlmBaseUrl;
         _llmApiKey = current.LlmApiKey ?? string.Empty;
@@ -829,6 +839,31 @@
             return;
         }
         Toast.Show(L["settings.status.saveFailed"], ToastSeverity.Error);
+    }
+
+    // Only a persisted choice advances the baseline; failure restores it like corner ticks above.
+    private void SaveResultGameStyle()
+    {
+        bool value = _resultGameStyle;
+        bool saved = false;
+        try
+        {
+            AppSettings updated = SettingsStore.Update(current => current with
+            {
+                ResultGameStyle = value,
+            });
+            value = updated.ResultGameStyle;
+            saved = true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or System.Text.Json.JsonException or InvalidOperationException)
+        {
+            value = _resultGameStylePersisted;
+            Toast.Show(L["settings.status.saveFailed"], ToastSeverity.Error);
+        }
+
+        _resultGameStyle = value;
+        if (saved) _resultGameStylePersisted = value;
     }
 
     private string FormatHookConsentDate(DateTime consentedAtUtc) =>

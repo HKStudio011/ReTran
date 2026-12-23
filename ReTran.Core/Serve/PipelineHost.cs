@@ -186,17 +186,19 @@ public sealed class PipelineHost : IAsyncDisposable
     /// <param name="@params">
     /// <c>{source:{kind:"screen",monitor}|{kind:"window",hwnd}|{kind:"hook",processId,hwnd,permit}, translate:{provider,src,dst},
     /// mode?, ocr?:{det,rec,params,mergeLines?,mergeGapRatio?,mergeHeightRatio?,mergeOverlapRatio?},
-    /// ocrFps?, captureFps?, overlay?:{cornerTicks?}}</c> — missing fps values fall
+    /// ocrFps?, captureFps?, overlay?:{cornerTicks?}, result?:{gameStyle?}}</c> — missing fps values fall
     /// back to <see cref="CoreConfig"/> defaults; a missing <c>ocr</c> keeps the sidecar's
     /// current pair and engine config (no <c>ocr.models.*</c>/<c>ocr.config.set</c> call); a
     /// missing merge threshold keeps the shipped default (0.6 / 1.35 / 0.5). A missing overlay
-    /// flag defaults to <see langword="true"/>; a present flag must be a JSON boolean.
+    /// flag defaults to <see langword="true"/>; a present flag must be a JSON boolean. A missing
+    /// <c>result.gameStyle</c> defaults to <see langword="false"/>; a present flag must be a JSON boolean.
     /// <c>mode</c> is <c>"full"</c> (default) or <c>"preview"</c>; JSON null counts as absent.
     /// Tham số theo hợp đồng spec §3.1 — fps thiếu thì lấy default từ
     /// <see cref="CoreConfig"/>; thiếu <c>ocr</c> thì giữ cặp model và cấu hình engine hiện
     /// tại của sidecar (không gọi <c>ocr.models.*</c>/<c>ocr.config.set</c>); thiếu ngưỡng gộp
     /// thì giữ mặc định gốc (0.6 / 1.35 / 0.5). Cờ overlay thiếu mặc định là
-    /// <see langword="true"/>; nếu có thì phải là boolean JSON.
+    /// <see langword="true"/>; nếu có thì phải là boolean JSON. <c>result.gameStyle</c> thiếu mặc định
+    /// <see langword="false"/>; nếu có thì phải là boolean JSON.
     /// <c>mode</c> là <c>"full"</c> (mặc định) hoặc <c>"preview"</c>; JSON null được tính là thiếu.
     /// </param>
     /// <param name="ct">Caller token; the session runs on its own token. Token của caller; phiên chạy bằng token riêng.</param>
@@ -1142,6 +1144,23 @@ public sealed class PipelineHost : IAsyncDisposable
             }
         }
 
+        bool resultGameStyle = false;
+        if (p.TryGetPropertyValue("result", out JsonNode? resultNode) && resultNode is not null)
+        {
+            if (resultNode is not JsonObject result)
+                throw new RpcMethodException(RpcErrorCodes.InvalidParams,
+                    "'result' must be an object ({gameStyle?}).");
+            if (result.TryGetPropertyValue("gameStyle", out JsonNode? gameStyleNode) && gameStyleNode is not null)
+            {
+                if (gameStyleNode is not JsonValue gameStyleValue
+                    || !gameStyleValue.TryGetValue<bool>(out resultGameStyle))
+                {
+                    throw new RpcMethodException(RpcErrorCodes.InvalidParams,
+                        "'result.gameStyle' must be a boolean.");
+                }
+            }
+        }
+
         CoreConfig config = CoreConfig.LoadFrom(CoreConfig.DefaultPath);
         int ocrFps = config.OcrFps;
         if (p["ocrFps"] is JsonValue fpsValue
@@ -1227,7 +1246,8 @@ public sealed class PipelineHost : IAsyncDisposable
 
         return new StartSpec(useWindow, monitor, hwnd, provider, src, dst, translator, ocrFps,
             captureFps, detModel, recModel, ocrParams, mergeLines, merge, cornerTicks,
-            appearanceRequest.Appearance, appearanceRequest.WallpaperPath, hook, hookPermit, mode);
+            appearanceRequest.Appearance, appearanceRequest.WallpaperPath, hook, hookPermit, mode,
+            resultGameStyle);
     }
 
     /// <summary>
@@ -2076,7 +2096,8 @@ public sealed class PipelineHost : IAsyncDisposable
         string? WallpaperPath = null,
         HookTarget? Hook = null,
         Guid? HookPermit = null,
-        SessionMode Mode = SessionMode.Full)
+        SessionMode Mode = SessionMode.Full,
+        bool ResultGameStyle = false)
     {
         /// <summary>
         /// Builds the loop options; <see cref="StartSpec.CaptureFps"/> only cadences the capture
@@ -2084,7 +2105,9 @@ public sealed class PipelineHost : IAsyncDisposable
         /// Tạo tùy chọn loop; <see cref="StartSpec.CaptureFps"/> chỉ nhịp capture source — vòng ghi
         /// chú giữ <c>annotatorFps</c> từ lúc serve start.
         /// </summary>
-        public OcrLoopOptions ToOptions() => new(UseWindow, Monitor, Hwnd, OcrFps, 0, CaptureFps, MergeLines, Merge);
+        public OcrLoopOptions ToOptions() => new(
+            UseWindow, Monitor, Hwnd, OcrFps, 0, CaptureFps, MergeLines, Merge,
+            new ResultCompositionOptions(ResultGameStyle));
 
         /// <summary>
         /// Wire name of the mode reported in the start/replace response.

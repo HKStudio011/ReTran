@@ -34,7 +34,10 @@ namespace ReTran.Core.Cli;
 /// không phải hằng số lúc biên dịch nên không làm giá trị mặc định của tham số được (CS1736), và
 /// <c>default(MergeThresholds)</c> (0/0/0) thì ngoài dải cho phép.
 /// </param>
-public sealed record OcrLoopOptions(bool UseWindow, int Monitor, nint Hwnd, int Fps, int MaxFrames, int CaptureFps = 10, bool MergeLines = false, MergeThresholds? Merge = null);
+/// <param name="Composition">Optional result-composition policy for this session; <see langword="null"/> keeps the fixed-palette default. Chính sách ghép kết quả tùy chọn cho phiên này; <see langword="null"/> giữ mặc định bảng màu cố định.</param>
+public sealed record OcrLoopOptions(
+    bool UseWindow, int Monitor, nint Hwnd, int Fps, int MaxFrames, int CaptureFps = 10,
+    bool MergeLines = false, MergeThresholds? Merge = null, ResultCompositionOptions? Composition = null);
 
 /// <summary>
 /// Continuous OCR loop engine: capture buffer -> periodic tick -> pipeline -> cycle sink.
@@ -381,7 +384,8 @@ public static class OcrLoop
                     {
                         long frameSeq = writer.Publish(frame);
                         JsonObject result = await pipeline.SpotAsync(frameSeq, frame.Width, frame.Height, ct);
-                        JsonObject cycleResult = composer?.Compose(frame, result, DefaultCompositionOptions) ?? result;
+                        JsonObject cycleResult = composer?.Compose(
+                            frame, result, options.Composition ?? DefaultCompositionOptions) ?? result;
                         seq++;
                         await sink.OnCycleAsync(seq, frame.Width, frame.Height, cycleResult, ct);
                         if (options.MaxFrames > 0 && seq >= options.MaxFrames)

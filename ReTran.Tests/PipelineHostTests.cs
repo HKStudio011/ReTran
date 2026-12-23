@@ -363,6 +363,26 @@ public class PipelineHostTests
 
     private static Frame TinyFrame() => Frame.FromBgra(2, 2, new byte[16]);
 
+    private static Frame StyleFrame()
+    {
+        byte[] pixels = new byte[100 * 100 * 4];
+        for (int y = 0; y < 100; y++)
+        {
+            for (int x = 0; x < 100; x++)
+            {
+                bool inside = x is >= 20 and < 60 && y is >= 20 and < 60;
+                byte value = (byte)(inside ? 0 : 255);
+                int offset = (y * 100 + x) * 4;
+                pixels[offset] = value;
+                pixels[offset + 1] = value;
+                pixels[offset + 2] = value;
+                pixels[offset + 3] = 255;
+            }
+        }
+
+        return Frame.FromBgra(100, 100, pixels);
+    }
+
     private static string CreatePngFile(string root)
     {
         Directory.CreateDirectory(root);
@@ -389,6 +409,19 @@ public class PipelineHostTests
         }
         return new JsonObject { ["spots"] = spots, ["elapsed_ms"] = 5 };
     }
+
+    private static JsonObject StyleSpotResult() => new()
+    {
+        ["spots"] = new JsonArray(new JsonObject
+        {
+            ["box"] = new JsonArray(
+                new JsonArray(20d, 20d), new JsonArray(60d, 20d),
+                new JsonArray(60d, 60d), new JsonArray(20d, 60d)),
+            ["text"] = "X",
+            ["score"] = 0.9,
+        }),
+        ["elapsed_ms"] = 5,
+    };
 
     /// <summary>
     /// Builds an <c>ocr.models.list</c> reply with one catalog entry per model (only the
@@ -637,6 +670,45 @@ public class PipelineHostTests
 
         Assert.Equal(RpcErrorCodes.InvalidParams, ex.Code);
         Assert.Contains("overlay.cornerTicks", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Start_ResultGameStyleTrue_SampledColorsReachFrameTranslated()
+    {
+        await using var peer = new Peer();
+        var sources = new List<FakeCaptureSource>();
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = StyleSpotResult() },
+            RegistryWith(new CountingTranslator()), peer.Server, sources);
+
+        JsonObject parameters = StartParams();
+        parameters["result"] = new JsonObject { ["gameStyle"] = true };
+        JsonNode? started = await host.StartAsync(parameters, CancellationToken.None);
+        Assert.True(started!["running"]!.GetValue<bool>());
+        await Task.Delay(400, TestContext.Current.CancellationToken);
+        sources[^1].Raise(StyleFrame());
+
+        JsonNode? frame = await WaitForNotificationAsync(peer, "frame.translated");
+        JsonObject box = Assert.Single(frame!["boxes"]!.AsArray())!.AsObject();
+        Assert.Equal("#FFFFFF", box["backgroundColor"]!.GetValue<string>());
+        Assert.Equal("#000000", box["textColor"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Start_ResultGameStyleNonBoolean_InvalidParams()
+    {
+        await using var host = CreateHost(
+            new FakeSidecarRpc { NextResult = SpotResult() },
+            RegistryWith(new CountingTranslator()), new JsonRpcServer(),
+            sourceFactory: _ => new FakeCaptureSource());
+
+        JsonObject parameters = StartParams();
+        parameters["result"] = new JsonObject { ["gameStyle"] = "true" };
+        var ex = await Assert.ThrowsAsync<RpcMethodException>(
+            () => host.StartAsync(parameters, CancellationToken.None));
+
+        Assert.Equal(RpcErrorCodes.InvalidParams, ex.Code);
+        Assert.Contains("result.gameStyle", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
