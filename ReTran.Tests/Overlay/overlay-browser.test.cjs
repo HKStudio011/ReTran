@@ -130,12 +130,12 @@ function decodePng(bytes) {
   };
 }
 
-function fixtureHtml() {
+function fixtureHtml({ cornerTicks = true, squareCorners = false } = {}) {
   const payload = {
     seq: 1,
     frameWidth: 400,
     frameHeight: 300,
-    cornerTicks: true,
+    cornerTicks,
     appearance: {
       revision: 3,
       glass: "frosted",
@@ -153,7 +153,9 @@ function fixtureHtml() {
     })),
   };
   return `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><link rel="stylesheet" href="/overlay/overlay.css"></head>
+<html><head><meta charset="utf-8"><link rel="stylesheet" href="/overlay/overlay.css">${
+    squareCorners ? '<style>.box .pill { border-radius: 0 !important; }</style>' : ''
+  }</head>
 <body><div id="stage"></div>
 <script>
 window.EventSource = class FixtureEventSource {
@@ -244,7 +246,10 @@ async function startFixtureServer() {
       return;
     }
     if (url.pathname === "/fixture") {
-      const bytes = Buffer.from(fixtureHtml());
+      const bytes = Buffer.from(fixtureHtml({
+        cornerTicks: url.searchParams.get("cornerTicks") !== "false",
+        squareCorners: url.searchParams.get("squareCorners") === "1",
+      }));
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       response.end(bytes);
       return;
@@ -305,7 +310,7 @@ async function runChrome(arguments_, tempRoot) {
   }
 }
 
-test("real Chromium composites the revisioned layer and preserves transparent outside alpha", {
+test("real Chromium composites the revisioned layer, rounds corners and preserves transparent outside alpha", {
   timeout: 45000,
   skip: chromePath ? false : "No local Chrome/Edge executable is available for the Chromium fixture.",
 }, async () => {
@@ -360,13 +365,16 @@ test("real Chromium composites the revisioned layer and preserves transparent ou
     const screenshotPath = path.join(tempRoot,
       `retran-overlay-${process.pid}-${Date.now()}.png`);
     try {
+      // The pixel run uses a 2560px viewport so the material radius is 6px. Corner ticks are
+      // disabled only here because their 2px stroke would cover the rounded cutout; the DOM run
+      // above still proves tick rendering and z-order.
       await runChrome([
-        "--window-size=500,300",
+        "--window-size=2560,300",
         "--force-device-scale-factor=1",
         "--default-background-color=00000000",
         "--virtual-time-budget=3000",
         `--screenshot=${screenshotPath}`,
-        url,
+        `${fixture.origin}/fixture?cornerTicks=false`,
       ], tempRoot);
       const screenshot = decodePng(fs.readFileSync(screenshotPath));
       const screenshotScale = Math.min(screenshot.width / 400, screenshot.height / 300);
@@ -377,6 +385,7 @@ test("real Chromium composites the revisioned layer and preserves transparent ou
       const outside = screenshot.pixel(5, 5);
       const outsideBox = screenshot.pixel(
         Math.floor(pillX - 3), Math.floor(pillY + 0.15 * 300 * screenshotScale));
+      const roundedCorner = screenshot.pixel(Math.floor(pillX), Math.floor(pillY));
       const wallpaper = screenshot.pixel(Math.floor(pillX + 8), Math.floor(pillY + 8));
       const evidencePillX = expectedContent.x + 0.1 * expectedContent.width;
       const evidencePillY = expectedContent.y + 0.1 * expectedContent.height;
@@ -388,12 +397,39 @@ test("real Chromium composites the revisioned layer and preserves transparent ou
         `pill width: expected ${0.3 * expectedContent.width}, got ${evidence.pillRect.width}`);
       assert.ok(Math.abs(evidence.pillRect.height - 0.3 * expectedContent.height) <= 0.03125,
         `pill height: expected ${0.3 * expectedContent.height}, got ${evidence.pillRect.height}`);
+      const assertRoundedCornerTransparent = (pixel, source) => {
+        assert.equal(pixel[3], 0,
+          `${source} rounded result-box corner must be transparent: ${pixel}`);
+      };
       assert.equal(outside[3], 0, `outside stage/pill must be transparent: ${outside}`);
       assert.equal(outsideBox[3], 0, `outside the full result box must be transparent: ${outsideBox}`);
+      assertRoundedCornerTransparent(roundedCorner, "rounded fixture:");
       assert.ok(wallpaper[0] > 150 && wallpaper[3] > 150,
         `wallpaper must be visibly composited inside the pill: ${wallpaper}; ` +
         `screenshot=${screenshot.width}x${screenshot.height}; pill=${JSON.stringify(evidence.pillRect)}; ` +
         `viewport=${JSON.stringify(evidence.viewport)}`);
+
+      // Negative control: the same rendered pixel must become opaque when only the fixture CSS
+      // removes the corner radius. This proves the assertion above distinguishes square corners.
+      await runChrome([
+        "--window-size=2560,300",
+        "--force-device-scale-factor=1",
+        "--default-background-color=00000000",
+        "--virtual-time-budget=3000",
+        `--screenshot=${screenshotPath}`,
+        `${fixture.origin}/fixture?cornerTicks=false&squareCorners=1`,
+      ], tempRoot);
+      const squareScreenshot = decodePng(fs.readFileSync(screenshotPath));
+      const squareScale = Math.min(squareScreenshot.width / 400, squareScreenshot.height / 300);
+      const squareContentX = (squareScreenshot.width - 400 * squareScale) / 2;
+      const squareContentY = (squareScreenshot.height - 300 * squareScale) / 2;
+      const squareCorner = squareScreenshot.pixel(
+        Math.floor(squareContentX + 0.1 * 400 * squareScale),
+        Math.floor(squareContentY + 0.1 * 300 * squareScale));
+      assert.throws(
+        () => assertRoundedCornerTransparent(squareCorner, "square-corner control:"),
+        /square-corner control: rounded result-box corner must be transparent/,
+        "the square-corner control must fail the same rounded-corner assertion");
     } finally {
       fs.rmSync(screenshotPath, { force: true });
     }
