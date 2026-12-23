@@ -1976,7 +1976,7 @@ Mỗi hàng là 3 warm-up + 20 mẫu. “Combined avg” là avg của stabilize
 
 Tất cả six run có JPEG 78.336 B. Chín mẫu CPU của Window B: mean **23,509%**, min **16,6262%**, max **37,1248%**. Window A không có mẫu đồng thời nên không suy ra tải nền từ số timing.
 
-### Verdict gate
+### Initial verdict gate (superseded by the controlled protocol below)
 
 - **Annotate-only average gate ≤40 ms:** 5/6 run đạt; Window A run 2 là **40,019015 ms**, vượt 0,019015 ms. Vì vậy không thể tuyên bố gate ổn định trên toàn bộ evidence đã ghi.
 - **Nếu gate được hiểu là stabilizer+sampler+annotate:** Window A run 1/run 2 là **43,120890 / 58,456255 ms**, đều vượt; Window B đạt 19,802040–20,660875 ms. Cách hiểu rộng này cũng không đạt ổn định.
@@ -2010,3 +2010,107 @@ dotnet build "ReTran Project.slnx" -c Release
 ```
 
 Raw evidence tạm: `%LOCALAPPDATA%\Temp\opencode\retran-t010-perf\`, `retran-t010-perf-cpu\`, `retran-t010-cross-surface\` (đã xóa sau khi đọc số liệu), `retran-t010-fullsuite\`, `retran-t010-node\`, `retran-t010-frontend\`, `retran-t010-release\`; không commit các file này.
+
+---
+
+## T010 follow-up — controlled six-batch protocol (2026-12-24)
+
+### Ruling và gate binding
+
+- Tổng avg của stabilizer+sampler và annotate chỉ là **diagnostic**, không phải gate mới.
+- Gate binding được đo riêng từng rendering segment: **mỗi batch phải có annotate-only avg ≤40 ms và stabilizer+sampler avg ≤40 ms**. Không cộng p95 của hai đoạn tuần tự.
+- Window A/B ở trên được giữ nguyên làm evidence lịch sử. Window A vẫn thiếu CPU sample đồng thời nên không được dùng làm controlled evidence; Window B có nine samples.
+- Protocol mới gồm sáu batch; mỗi batch là một `dotnet` test-host process mới, isolated `TEMP`/`TMP`, một test method và `-parallelMode none`.
+
+### Binary state và harness switch
+
+Build test project một lần trước protocol:
+
+```powershell
+dotnet build "ReTran.Tests/ReTran.Tests.csproj" --nologo -p:WindowsAppSdkBootstrapInitialize=false -clp:ErrorsOnly
+```
+
+Kết quả: **0 errors, 399 warnings**. Git HEAD tại thời điểm build: `ecf0b06bbef8f0c56cee2321f7f774088105da22`; working tree chứa thay đổi harness chưa commit của follow-up này. SHA256 của `ReTran.Tests.dll`: `8A9A6EB9F635CB1B137DA94FCCC75C4D13601776BF00B4C8D9ECA77E8FC4C011`.
+
+`ResultStabilityHarness.Baseline_MeasuresAndWritesRequiredEvidence` có test-only switch `RETRAN_T010_ORDERED=ordered`. Khi bật, nó ghi `result-stability-t010-protocol.json` với thứ tự:
+
+1. annotate-only trước mọi composer work trong process;
+2. stabilizer-only;
+3. stabilizer+sampler;
+4. annotate sau composer.
+
+Mỗi segment ghi distribution, GC generation counts, allocated bytes, private/working set và total processor time trước/sau. Đường đo production không đổi; chỉ harness được mở rộng.
+
+Driver tạm: `%LOCALAPPDATA%\Temp\opencode\retran-t010-protocol\invoke-batch.ps1`, SHA256 `ECF80B6FBC442873F87ED0C5F35F82AC25A5E5A034CA321A222D8A78C92D8DA3`. Driver không dùng `Start-Job`/`Receive-Job`; nó gọi `Get-Counter` trực tiếp, ghi `cpu-samples.json`, đọc lại và yêu cầu ít nhất seven samples trước khi ghi summary.
+
+Lệnh gọi Batch 1:
+
+```powershell
+& "C:\Users\trucn\AppData\Local\Temp\opencode\retran-t010-protocol\invoke-batch.ps1" `
+  -Batch 1 `
+  -Root "C:\Users\trucn\AppData\Local\Temp\opencode\retran-t010-controlled" `
+  -Repository "D:\Code\ReTran Project" `
+  -Dll "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" `
+  -BinaryHash "8A9A6EB9F635CB1B137DA94FCCC75C4D13601776BF00B4C8D9ECA77E8FC4C011" `
+  -GitHead "ecf0b06bbef8f0c56cee2321f7f774088105da22"
+```
+
+Batches 2–6 dùng cùng script/arguments với `-Batch 2..6`, chạy tuần tự; mỗi lần đều là fresh test-host process.
+
+### Sáu kết quả controlled
+
+Mỗi hàng: 3 warm-up + 20 mẫu cho từng distribution. CPU là eight samples/batch: 3 trước, 2 trong và 3 sau.
+
+| Batch | Process wall | CPU avg / min / max | Annotate-only avg / p95 | Stabilizer-only avg / p95 | Stabilizer+sampler avg / p95 | Annotate sau composer avg / p95 | Sau − trước |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2046.411 ms | 17.2701 / 9.2584 / 25.5816 % | 14.415795 / 15.5021 ms | 7.530400 / 9.6081 ms | 7.264220 / 10.4854 ms | 14.831730 / 17.6209 ms | +0.415935 ms |
+| 2 | 2038.539 ms | 21.1172 / 9.5679 / 32.0664 % | 15.301475 / 15.9059 ms | 5.380975 / 7.1867 ms | 5.433650 / 8.1253 ms | 14.793325 / 15.6477 ms | −0.508150 ms |
+| 3 | 2015.856 ms | 16.1183 / 11.1114 / 25.1570 % | 14.905055 / 15.3223 ms | 4.797890 / 5.8381 ms | 6.007110 / 10.0785 ms | 16.184395 / 22.4907 ms | +1.279340 ms |
+| 4 | 2010.379 ms | 21.8266 / 12.2758 / 45.6221 % | 15.790030 / 17.8469 ms | 5.112945 / 6.4257 ms | 5.800800 / 8.2020 ms | 18.326625 / 22.7103 ms | +2.536595 ms |
+| 5 | 2020.693 ms | 18.1294 / 11.5466 / 26.6480 % | 14.657745 / 15.4544 ms | 7.369710 / 8.8983 ms | 7.587580 / 10.8642 ms | 15.259700 / 18.0368 ms | +0.601955 ms |
+| 6 | 2030.630 ms | 15.7555 / 11.1412 / 19.3729 % | 15.294215 / 18.2497 ms | 7.879685 / 9.7552 ms | 8.712740 / 12.8946 ms | 14.744950 / 15.4221 ms | −0.549265 ms |
+
+Tất cả six batches exit 0. JPEG luôn 78.336 B. Aggregate:
+
+- Annotate-only avg: min **14.415795 ms**, max **15.790030 ms**, mean **15.060719 ms**; p95 range **15.3223–18.2497 ms**.
+- Stabilizer+sampler avg: min **5.433650 ms**, max **8.712740 ms**, mean **6.801017 ms**; p95 range **8.1253–12.8946 ms**.
+- Stabilizer-only p95 range: **5.8381–9.7552 ms**.
+- Annotate sau trừ trước: mean **+0.629402 ms**, range **−0.549265 đến +2.536595 ms**.
+- 48 CPU samples: mean **18.3695%**, min **9.2584%**, max **45.6221%**; phase means before/during/after là **16.2697 / 24.1229 / 16.6337%**.
+
+### CPU persistence proof
+
+Mỗi batch có `cpu-samples.json` riêng, đọc lại thành công và chứa đúng 3 before + 2 during + 3 after samples:
+
+| Batch | Bytes | SHA256 |
+| ---: | ---: | --- |
+| 1 | 1408 | `052417DB4003B514BEB20D1699FEC435894A5398EDB9E1DA9AFFA42EAB661CA5` |
+| 2 | 1409 | `45F1FBB8306F1A8F114ACD95DC01C36A7730AA1BEF1E67E190311A909BC46F15` |
+| 3 | 1408 | `A2407BFF6B404773165E5079519D2161A948F0F4135D0A547FFFA9A2564A38E7` |
+| 4 | 1410 | `646F0FB0E6DB40CF1163F6C5BED3F1DD3967A33B299812F2774601F3E3E679BB` |
+| 5 | 1408 | `2A08727F81647AECC1EA387CB8C08B1A7F87BC239095D2558F4BE2107466FD73` |
+| 6 | 1410 | `04AF55A42B490D08558C70D9703D2242FDA0CD2F490877FA13CE00C52DB3CF4A` |
+
+### Root-cause của Window A/B variance
+
+- Ordered probe cùng binary loại giả thuyết **prior composer work/GC/order** là nguyên nhân chính: annotate sau composer chỉ chậm hơn annotate trước trung bình **0.629 ms**, cực đại **2.537 ms**; cả hai đều xa ngưỡng 40 ms.
+- Annotate trước composer ghi nhận xấp xỉ cùng lượng allocation (**22.470–22.477 MiB**) và GC delta **1/1/1**; annotate sau composer ghi nhận **22.365–22.370 MiB** và **0/0/0**. Sampler ghi nhận **32.075–32.114 MiB** và thường **3/1/0**. Private/working set delta trong summary bằng 0. Không có dấu hiệu composer để lại GC pressure đủ lớn làm annotate chậm như Window A.
+- Window B (annotate avg 14.217710–14.885680 ms) phù hợp với controlled protocol (14.415795–15.790030 ms). Window A (27.890005–40.019015 ms) chậm hơn xấp xỉ 1.9–2.6 lần nhưng không có CPU sample đồng thời.
+- Kết luận có bằng chứng: variance không đến từ thứ tự composer/GC trong test host. Nguyên nhân còn lại nằm ở môi trường/tải nền hoặc trạng thái máy thời điểm Window A, nhưng không thể xác định chính vì CPU evidence đã mất do `Start-Job`/`Receive-Job` path. Đây là methodology defect đã được ghi rõ và không được sửa bằng cách bỏ run.
+
+### Final gate verdict
+
+- **PASS theo corrected controlled protocol:** 6/6 annotate-only avg ≤40 ms và 6/6 stabilizer+sampler avg ≤40 ms.
+- P95 đã được ghi cho từng segment, không dùng median/best-of/cherry-picking.
+- Verdict **BLOCKED** ban đầu được thay thế bằng PASS của protocol có kiểm soát này; Window A/B vẫn được giữ làm historical evidence và Window A vẫn bị đánh dấu thiếu controlled CPU evidence.
+- Không sửa production behavior/constants để chạy lại.
+
+### Verify sau harness follow-up
+
+- Full C#: **1959 total, 0 errors, 0 failed, 2 skipped, 2 not run, 60.866 s**.
+- Full Node: **122 tests, 122 pass, 0 fail, 0 skip, 9.2305 s**.
+- Frontend build: **exit 0**, vẫn còn các font/Vite config warnings có sẵn.
+- Release solution build: **0 errors, 399 warnings, 16.84 s**.
+- PaddleOCR vẫn unavailable; hai skip không tính pass. Không chạy game/streaming/T032.
+
+Raw evidence controlled: `%LOCALAPPDATA%\Temp\opencode\retran-t010-controlled\`, `%LOCALAPPDATA%\Temp\opencode\retran-t010-controlled-fullsuite\`, `retran-t010-controlled-node\`, `retran-t010-controlled-frontend\`, `retran-t010-controlled-release\`; không commit các file này.

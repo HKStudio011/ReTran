@@ -96,8 +96,31 @@ public sealed class ResultStabilityHarness
         string evidenceRoot = Environment.GetEnvironmentVariable("RETRAN_T006_EVIDENCE")
             ?? Path.Combine(Path.GetTempPath(), $"retran-result-stability-{Guid.NewGuid():N}");
         Directory.CreateDirectory(evidenceRoot);
-        string evidencePath = Path.Combine(evidenceRoot, "result-stability-t006.json");
 
+        if (string.Equals(
+                Environment.GetEnvironmentVariable("RETRAN_T010_ORDERED"),
+                "ordered",
+                StringComparison.Ordinal))
+        {
+            string protocolPath = Path.Combine(evidenceRoot, "result-stability-t010-protocol.json");
+            ResultStabilityProtocolReport protocol = RunOrderedProtocol();
+            File.WriteAllText(protocolPath, JsonSerializer.Serialize(protocol, IndentedJson));
+
+            Assert.Equal(AnnotateSampleCount, protocol.AnnotateBeforeComposer.Distribution.Count);
+            Assert.True(protocol.AnnotateBeforeComposer.Distribution.AverageMs > 0d);
+            Assert.Equal(AnnotateSampleCount, protocol.StabilizerOnly.Distribution.Count);
+            Assert.True(protocol.StabilizerOnly.Distribution.AverageMs > 0d);
+            Assert.Equal(AnnotateSampleCount, protocol.StabilizerSampler.Distribution.Count);
+            Assert.True(protocol.StabilizerSampler.Distribution.AverageMs > 0d);
+            Assert.Equal(AnnotateSampleCount, protocol.AnnotateAfterComposer.Distribution.Count);
+            Assert.True(protocol.AnnotateAfterComposer.Distribution.AverageMs > 0d);
+            Assert.True(protocol.AnnotateBeforeComposer.Distribution.JpegBytes > 0);
+            Assert.True(protocol.AnnotateAfterComposer.Distribution.JpegBytes > 0);
+            Assert.True(File.Exists(protocolPath));
+            return;
+        }
+
+        string evidencePath = Path.Combine(evidenceRoot, "result-stability-t006.json");
         ResultStabilityReport report = RunBaseline();
         File.WriteAllText(evidencePath, JsonSerializer.Serialize(report, IndentedJson));
 
@@ -262,6 +285,59 @@ public sealed class ResultStabilityHarness
         ValidateReport(report);
         return report;
     }
+
+    /// <summary>
+    /// Runs the controlled T010 order probe: annotate before composer work, both composer modes, then annotate again.
+    /// Chạy probe thứ tự T010 có kiểm soát: annotate trước khi composer chạy, cả hai chế độ composer, rồi annotate lần nữa.
+    /// </summary>
+    internal static ResultStabilityProtocolReport RunOrderedProtocol()
+    {
+        using Process process = Process.GetCurrentProcess();
+        DateTimeOffset startedUtc = DateTimeOffset.UtcNow;
+        Stopwatch stopwatch = Stopwatch.StartNew();
+
+        ProtocolSegment<AnnotateDistribution> annotateBeforeComposer = MeasureSegment(
+            process, "annotate-before-composer", MeasureAnnotate);
+        ProtocolSegment<CompositionDistribution> stabilizerOnly = MeasureSegment(
+            process, "stabilizer-only", () => MeasureComposition(adaptiveStyle: false));
+        ProtocolSegment<CompositionDistribution> stabilizerSampler = MeasureSegment(
+            process, "stabilizer-sampler", () => MeasureComposition(adaptiveStyle: true));
+        ProtocolSegment<AnnotateDistribution> annotateAfterComposer = MeasureSegment(
+            process, "annotate-after-composer", MeasureAnnotate);
+
+        stopwatch.Stop();
+        return new ResultStabilityProtocolReport(
+            Protocol: "t010-ordered-v1",
+            StartedUtc: startedUtc,
+            CompletedUtc: DateTimeOffset.UtcNow,
+            ElapsedMs: stopwatch.Elapsed.TotalMilliseconds,
+            ProcessId: process.Id,
+            AnnotateBeforeComposer: annotateBeforeComposer,
+            StabilizerOnly: stabilizerOnly,
+            StabilizerSampler: stabilizerSampler,
+            AnnotateAfterComposer: annotateAfterComposer,
+            Candidates: Candidates);
+    }
+
+    private static ProtocolSegment<T> MeasureSegment<T>(
+        Process process,
+        string name,
+        Func<T> measure)
+    {
+        GcSnapshot before = CaptureGcSnapshot(process);
+        T distribution = measure();
+        GcSnapshot after = CaptureGcSnapshot(process);
+        return new ProtocolSegment<T>(name, distribution, before, after);
+    }
+
+    private static GcSnapshot CaptureGcSnapshot(Process process) => new(
+        GC.CollectionCount(0),
+        GC.CollectionCount(1),
+        GC.CollectionCount(2),
+        GC.GetTotalAllocatedBytes(),
+        process.PrivateMemorySize64,
+        process.WorkingSet64,
+        process.TotalProcessorTime.TotalMilliseconds);
 
     internal static IReadOnlyList<DetectorFrame> CreateStaticFrames(int count = StaticFrameCount)
     {
@@ -985,6 +1061,33 @@ public sealed class ResultStabilityHarness
         double MinMs,
         double MaxMs,
         long JpegBytes);
+
+    internal readonly record struct GcSnapshot(
+        int Gen0Collections,
+        int Gen1Collections,
+        int Gen2Collections,
+        long TotalAllocatedBytes,
+        long PrivateMemoryBytes,
+        long WorkingSetBytes,
+        double TotalProcessorMs);
+
+    internal sealed record ProtocolSegment<T>(
+        string Name,
+        T Distribution,
+        GcSnapshot Before,
+        GcSnapshot After);
+
+    internal sealed record ResultStabilityProtocolReport(
+        string Protocol,
+        DateTimeOffset StartedUtc,
+        DateTimeOffset CompletedUtc,
+        double ElapsedMs,
+        int ProcessId,
+        ProtocolSegment<AnnotateDistribution> AnnotateBeforeComposer,
+        ProtocolSegment<CompositionDistribution> StabilizerOnly,
+        ProtocolSegment<CompositionDistribution> StabilizerSampler,
+        ProtocolSegment<AnnotateDistribution> AnnotateAfterComposer,
+        CandidateStabilityConstants Candidates);
 
     internal readonly record struct DuplicateBaseline(int AmbiguousFrames, int MergeEvents);
 
