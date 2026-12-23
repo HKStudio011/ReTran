@@ -50,12 +50,30 @@ public class GameResultStyleSamplerTests
     [Fact]
     public void PeriodicBackgroundWhosePeriodDividesStride_FallsBackWithoutThrowing()
     {
-        using Frame frame = CreateFrame(100, 100, static (x, y) =>
-            ((x + y) % 3) == 0 ? Black : White);
+        const int frameSize = 100;
+        const int patternPeriod = 3;
+        const double x = 0.2d;
+        const double y = 0.2d;
+        const double w = 0.3d;
+        const double h = 0.3d;
+        int boxLeft = (int)Math.Floor(x * frameSize);
+        int boxTop = (int)Math.Floor(y * frameSize);
+        int boxRight = (int)Math.Ceiling((x + w) * frameSize) - 1;
+        int boxBottom = (int)Math.Ceiling((y + h) * frameSize) - 1;
+        int ringSpan = boxRight - boxLeft + 1 + (2 * GameResultStyleSampler.RingThickness);
+        int step = GameResultStyleSampler.SamplingStep(ringSpan, ringSpan);
+
+        // Box 20..49 plus the 4 px ring on each side is 16..53: span 38, stride 3.
+        Assert.Equal(38, ringSpan);
+        Assert.Equal(3, step);
+        Assert.Equal(0, step % patternPeriod);
+
+        using Frame frame = CreateFrame(frameSize, frameSize, static (px, py) =>
+            ((px + py) % patternPeriod) == 0 ? Black : White);
         GameResultStyleSampler sampler = new();
 
         GameResultStyle? style = sampler.Sample(
-            frame, trackId: 1, x: 0.3d, y: 0.3d, w: 0.2d, h: 0.2d, snapped: false);
+            frame, trackId: 1, x: x, y: y, w: w, h: h, snapped: false);
 
         Assert.Null(style);
     }

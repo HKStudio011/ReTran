@@ -122,23 +122,36 @@ internal sealed class GameResultStyleSampler
         return new GameResultStyle(Format(background.Value), Format(foreground.Value));
     }
 
+    /// <summary>
+    /// Returns the bounded grid stride used for one sampling region.
+    /// Trả về grid stride có giới hạn cho một vùng lấy mẫu.
+    /// </summary>
+    /// <param name="regionWidth">Region width in pixels. Chiều rộng vùng tính theo pixel.</param>
+    /// <param name="regionHeight">Region height in pixels. Chiều cao vùng tính theo pixel.</param>
+    /// <returns>A stride of at least 1 whose grid stays within the sampled-pixel budget. Stride ít nhất 1 với grid nằm trong ngân sách mẫu.</returns>
+    internal static int SamplingStep(int regionWidth, int regionHeight)
+    {
+        long area = (long)regionWidth * regionHeight;
+        return Math.Max(1, (int)Math.Ceiling(Math.Sqrt(area / (double)MaxSamples)));
+    }
+
     private static List<Pixel> SampleRegion(
         Frame frame, int regionLeft, int regionTop, int regionRight, int regionBottom,
         int left, int top, int right, int bottom, bool includeOutsideBox)
     {
-        long area = (long)(regionRight - regionLeft + 1) * (regionBottom - regionTop + 1);
-        int step = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(area / (double)MaxSamples)));
         int spanX = regionRight - regionLeft + 1;
         int spanY = regionBottom - regionTop + 1;
+        int step = SamplingStep(spanX, spanY);
         var samples = new List<Pixel>(MaxSamples);
         for (int y = regionTop; y <= regionBottom && samples.Count < MaxSamples; y += step)
         {
             for (int x = regionLeft; x <= regionRight && samples.Count < MaxSamples; x += step)
             {
-                // A deterministic per-cell jitter keeps periodic noise from hitting one phase
-                // when its period divides the grid stride.
-                int sampleX = regionLeft + ((x - regionLeft + Jitter(x, y, step, 0)) % spanX);
-                int sampleY = regionTop + ((y - regionTop + Jitter(x, y, step, 1)) % spanY);
+                // Cell-index offsets cover every phase, including periods that divide the stride.
+                int cellX = (x - regionLeft) / step;
+                int cellY = (y - regionTop) / step;
+                int sampleX = regionLeft + ((x - regionLeft + Jitter(cellX, cellY, step, 0)) % spanX);
+                int sampleY = regionTop + ((y - regionTop + Jitter(cellX, cellY, step, 1)) % spanY);
                 bool outsideBox = sampleX < left || sampleX > right || sampleY < top || sampleY > bottom;
                 if (includeOutsideBox ? !outsideBox : outsideBox) continue;
                 samples.Add(Read(frame, sampleX, sampleY));
@@ -148,16 +161,10 @@ internal sealed class GameResultStyleSampler
         return samples;
     }
 
-    private static int Jitter(int x, int y, int step, int salt)
+    private static int Jitter(int cellX, int cellY, int step, int salt)
     {
         if (step <= 1) return 0;
-        uint mixed = (uint)x * 1973u + (uint)y * 9277u + (uint)salt * 26699u;
-        mixed ^= mixed >> 16;
-        mixed *= 0x7feb352du;
-        mixed ^= mixed >> 15;
-        mixed *= 0x846ca68bu;
-        mixed ^= mixed >> 16;
-        return (int)(mixed % (uint)step);
+        return salt == 0 ? cellX % step : cellY % step;
     }
 
     private static Pixel Read(Frame frame, int x, int y)
