@@ -48,6 +48,19 @@ public class GameResultStyleSamplerTests
     }
 
     [Fact]
+    public void PeriodicBackgroundWhosePeriodDividesStride_FallsBackWithoutThrowing()
+    {
+        using Frame frame = CreateFrame(100, 100, static (x, y) =>
+            ((x + y) % 3) == 0 ? Black : White);
+        GameResultStyleSampler sampler = new();
+
+        GameResultStyle? style = sampler.Sample(
+            frame, trackId: 1, x: 0.3d, y: 0.3d, w: 0.2d, h: 0.2d, snapped: false);
+
+        Assert.Null(style);
+    }
+
+    [Fact]
     public void LowContrastPair_IsRejected()
     {
         using Frame frame = FrameWithBox(100, 100, background: (128, 128, 128), box: (150, 150, 150));

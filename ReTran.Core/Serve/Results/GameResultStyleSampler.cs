@@ -128,20 +128,36 @@ internal sealed class GameResultStyleSampler
     {
         long area = (long)(regionRight - regionLeft + 1) * (regionBottom - regionTop + 1);
         int step = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(area / (double)MaxSamples)));
-        // An even grid stride can alias period-2 noise into an apparently solid background.
-        if ((step & 1) == 0) step++;
+        int spanX = regionRight - regionLeft + 1;
+        int spanY = regionBottom - regionTop + 1;
         var samples = new List<Pixel>(MaxSamples);
         for (int y = regionTop; y <= regionBottom && samples.Count < MaxSamples; y += step)
         {
             for (int x = regionLeft; x <= regionRight && samples.Count < MaxSamples; x += step)
             {
-                bool outsideBox = x < left || x > right || y < top || y > bottom;
+                // A deterministic per-cell jitter keeps periodic noise from hitting one phase
+                // when its period divides the grid stride.
+                int sampleX = regionLeft + ((x - regionLeft + Jitter(x, y, step, 0)) % spanX);
+                int sampleY = regionTop + ((y - regionTop + Jitter(x, y, step, 1)) % spanY);
+                bool outsideBox = sampleX < left || sampleX > right || sampleY < top || sampleY > bottom;
                 if (includeOutsideBox ? !outsideBox : outsideBox) continue;
-                samples.Add(Read(frame, x, y));
+                samples.Add(Read(frame, sampleX, sampleY));
             }
         }
 
         return samples;
+    }
+
+    private static int Jitter(int x, int y, int step, int salt)
+    {
+        if (step <= 1) return 0;
+        uint mixed = (uint)x * 1973u + (uint)y * 9277u + (uint)salt * 26699u;
+        mixed ^= mixed >> 16;
+        mixed *= 0x7feb352du;
+        mixed ^= mixed >> 15;
+        mixed *= 0x846ca68bu;
+        mixed ^= mixed >> 16;
+        return (int)(mixed % (uint)step);
     }
 
     private static Pixel Read(Frame frame, int x, int y)
