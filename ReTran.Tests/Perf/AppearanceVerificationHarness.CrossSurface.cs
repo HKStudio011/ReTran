@@ -20,8 +20,8 @@ namespace ReTran.Tests.Perf;
 public static partial class AppearanceVerificationHarness
 {
     /// <summary>
-    /// Emits cross-surface golden images and geometry/alpha/fallback evidence for all US3 material modes.
-    /// Xuất golden cross-surface và bằng chứng geometry/alpha/fallback cho mọi material mode US3.
+    /// Emits cross-surface golden images and full-cover exact-box geometry, alpha and fallback evidence for all US3 material modes.
+    /// Xuất golden cross-surface và bằng chứng full-cover exact-box geometry, alpha và fallback cho mọi material mode US3.
     /// </summary>
     public static async Task<int> RunCrossSurfaceFixturesAsync(string evidenceRoot)
     {
@@ -210,9 +210,9 @@ public static partial class AppearanceVerificationHarness
                 {
                     corePath, nativePath, nativeGoldenPath, jpegPath, coreEdgePath, nativeEdgePath, squarePath, fallbackPath,
                 },
-                paragraphFixture = "box 58; long paragraph exercises unchanged font-fit and pill-grow",
+                paragraphFixture = "box 58; long paragraph exercises exact-box font-fit and floor-size truncation",
                 tinyFixture = "box 59 plus dedicated empty/tiny fixture; corner ticks retained by renderer golden",
-                continuousCropFixture = "shared content-sized surface clipped by final pills; exact pixel regressions run in focused C#/Node suites",
+                continuousCropFixture = "shared content-sized surface clipped by final full-cover boxes; exact pixel regressions run in focused C#/Node suites",
                 passed,
             });
         }
@@ -261,12 +261,12 @@ public static partial class AppearanceVerificationHarness
                 return false;
             }
 
-            RectangleF coreInner = CoreStyle.InnerRect(coreRect);
-            RectangleF appInner = AppStyle.InnerRect(coreRect);
+            // The approved contract fills the exact OCR rectangle; only text drawing is inset
+            // by the shared font padding inside that rectangle.
             CoreStyle.TextFit coreFit = CoreStyle.Fit(
-                coreGraphics, label, coreInner.Width, coreInner.Height, coreRect.Height, coreFormat);
+                coreGraphics, label, coreRect.Width, coreRect.Height, coreRect.Height, coreFormat);
             AppStyle.TextFit appFit = AppStyle.Fit(
-                nativeGraphics, label, appInner.Width, appInner.Height, coreRect.Height, nativeFormat,
+                nativeGraphics, label, coreRect.Width, coreRect.Height, coreRect.Height, nativeFormat,
                 maxFontSize: AppStyle.MaxFontSize * AppStyle.DecorationScale(1280));
             if (coreFit.Size != appFit.Size
                 || !Near(coreFit.Block.Width, appFit.Block.Width, 0.01)

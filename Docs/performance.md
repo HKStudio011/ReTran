@@ -1911,3 +1911,102 @@ dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" `
 ```
 
 Raw evidence: `%LOCALAPPDATA%\Temp\opencode\retran-t007\` (`result-stability-t006.json`, `run-1.json`, `run-2.json`, `run-3.json`, `cpu-samples.json`, `full-suite.log`, `full-suite-2.log`) và `%LOCALAPPDATA%\Temp\opencode\retran-t007-fix1\` (harness final `result-stability-t006.json`, `full-suite.log`); các file này không được commit. Candidate moving rerun fail trước khi ghi JSON nên chỉ được lưu là command/output trong báo cáo T007.
+
+---
+
+## T010 — Release 2 parity và performance gate (2026-12-24)
+
+### Phạm vi và quyết định harness
+
+- Không sửa production behavior. T010 chỉ sửa hai test harness và ghi evidence: `AppearanceVerificationHarness.CrossSurface.cs` chuyển metadata/style oracle từ pill-grow/`InnerRect` sang full-cover exact-box; `ResultStabilityHarness.cs` thêm phép đo production `ResultFrameComposer` với adaptive style tắt/bật trên cùng fixture ~60 box, rồi chạy lại batch annotate hiện có. Không tạo hệ đo song song.
+- Fixture composition dùng frame 1920×1080, 60 box, nền trắng/box đen để sampler đi qua nhánh màu hợp lệ; 3 lần warm-up rồi 20 mẫu. Harness kiểm tra adaptive bật phải phát ít nhất một cặp màu và adaptive tắt không phát cặp màu nào.
+- Cross-surface harness vẫn ghi ảnh golden vào thư mục evidence tạm; lượt chạy direct đã đọc xong JSON số liệu rồi xóa toàn bộ thư mục, còn gate test tự xóa root trong `finally`. Không giữ/chia sẻ screenshot mới.
+
+### Máy và môi trường
+
+| Thành phần | Giá trị |
+| --- | --- |
+| OS | Microsoft Windows 11 Pro for Workstations, build 10.0.26300, 64-bit |
+| CPU | Intel 13th Gen Core i5-13400F, 10 cores / 16 logical processors |
+| RAM | 68.475.105.280 bytes (~63,8 GiB) |
+| GPU | NVIDIA GeForce RTX 5060 Ti, driver `32.0.16.2147`; không dùng trong phép đo này |
+| SDK/runtime | `dotnet --version` → `11.0.101`; harness báo .NET `10.0.16`, 16 logical processors, 64-bit |
+| Node/npm | Node `v24.22.1`, npm `12.0.1` |
+| Base/branch | `9b24ff89abcaf950f88e866fa37ede90359a5a52` / `runtime-control-result-experience` |
+
+### Cross-surface parity
+
+Harness direct chạy bốn material mode hiện có, mỗi mode 60 box, output 1280×720. `alpha outside/missing` đếm pixel khác mask legacy; `changed from legacy` đếm pixel đổi so với rendering không appearance.
+
+| Mode | Wallpaper | Core/native khác nhau | Alpha outside / missing / legacy transparent | Changed từ legacy (Core = Native) | Kết quả |
+| --- | --- | ---: | --- | ---: | --- |
+| Off | Không | 0 | 0 / 0 / 613.068 | 0 = 0 | PASS |
+| Off | Có | 0 | 0 / 0 / 613.068 | 289.073 = 289.073 | PASS |
+| Transparent | Có | 0 | 0 / 0 / 613.068 | 288.919 = 288.919 | PASS |
+| Frosted | Có | 0 | 0 / 0 / 613.068 | 288.919 = 288.919 | PASS |
+
+Các ô còn lại của ma trận được chạy bằng harness/test có sẵn, không tạo fixture song song:
+
+- Transparent/Frosted không wallpaper: `FrameAnnotatorTests.GlassWithoutWallpaper_AdjustsOnlyBaseSurfaceAlpha`, `Win32OverlayHostRenderTests.GlassWithoutWallpaper_AdjustsOnlyBaseSurfaceAlpha` và Node `transparent/frosted without wallpaper uses native base alpha and never creates an image`.
+- Adaptive style bật/tắt: `ResultFrameComposerTests.AdaptiveStyleTrue_EmitsValidatedSampledColors`, `AdaptiveStyleFalse_EmitsNoColorFields_EvenWhenInputContainsThem` và validation mới trong `ResultStabilityHarness.MeasureComposition`.
+- Static/moving/duplicate text: `ResultStabilityHarness`; số quyết định không đổi: static pre-rounding p95 X/Y/W/H `0,00011078548965143264 / 0,0001553708747618343 / 0,00012730034607383311 / 0,00019963261857597336`, moving lag p95/max `7,1054273576×10⁻¹⁵`, duplicate ambiguity 25/25, merge/identity event 0.
+- Color/full-cover parity ba surface: `FrameAnnotatorTests.DrawBoxes_FullBoxCoversSourceAndUsesSampledColorPair`, `Win32OverlayHostRenderTests.DrawBoxes_CorePreviewAndNativeShareRectAndColorForOneFixture`, Node `full-cover sampled colors use the same stable box as preview and native` và Chromium `real Chromium composites the revisioned layer, rounds corners and preserves transparent outside alpha`.
+
+Focused matrix C# gồm tám class liên quan: **135 total, 0 errors, 0 failed, 0 skipped**. Full Node suite: **122/122 pass**. Chromium screenshot tạm do chính test xóa trong `finally`.
+
+### Stabilizer + sampler và annotate ~60 box
+
+Mỗi hàng là 3 warm-up + 20 mẫu. “Combined avg” là avg của stabilizer+sampler cộng avg annotate; không cộng p95 vì p95 của hai đoạn độc lập không xấp xỉ p95 của tổng.
+
+**Window A — không ghi được CPU sample đồng thời** (lần chạy đầu; giữ đủ số liệu, không được xem là controlled background evidence):
+
+| Run | Stabilizer-only avg / p95 | Stabilizer+sampler avg / p95 | Combined avg | Annotate avg / p95 | Annotate min / max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 11,692655 / 16,4526 ms | 11,599915 / 17,7231 ms | 43,120890 ms | 31,520975 / 35,3615 ms | 28,4470 / 40,6277 ms |
+| 2 | 13,127025 / 15,6778 ms | 18,437240 / 23,4862 ms | 58,456255 ms | 40,019015 / 53,3836 ms | 29,7248 / 56,1625 ms |
+| 3 | 11,971730 / 16,7876 ms | 11,200240 / 18,7218 ms | 39,090245 ms | 27,890005 / 29,8219 ms | 26,6469 / 31,9323 ms |
+
+**Window B — có 9 CPU sample đồng thời** (chạy lại bằng `Start-Process` + `Get-Counter`; cả hai window đều được giữ):
+
+| Run | CPU samples (3 mẫu/run) | Stabilizer-only avg / p95 | Stabilizer+sampler avg / p95 | Combined avg | Annotate avg / p95 | Annotate min / max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 19,6789 / 26,7541 / 20,3616 % | 5,434965 / 7,1958 ms | 5,775195 / 8,7419 ms | 20,660875 ms | 14,885680 / 15,2283 ms | 14,1529 / 15,2705 ms |
+| 2 | 37,1248 / 19,4799 / 16,6262 % | 5,028195 / 6,3432 ms | 6,282005 / 9,3806 ms | 20,560135 ms | 14,278130 / 14,8502 ms | 13,8921 / 14,8798 ms |
+| 3 | 30,3145 / 22,6609 / 18,5799 % | 4,870405 / 5,8644 ms | 5,584330 / 8,2597 ms | 19,802040 ms | 14,217710 / 14,4669 ms | 13,8337 / 14,7512 ms |
+
+Tất cả six run có JPEG 78.336 B. Chín mẫu CPU của Window B: mean **23,509%**, min **16,6262%**, max **37,1248%**. Window A không có mẫu đồng thời nên không suy ra tải nền từ số timing.
+
+### Verdict gate
+
+- **Annotate-only average gate ≤40 ms:** 5/6 run đạt; Window A run 2 là **40,019015 ms**, vượt 0,019015 ms. Vì vậy không thể tuyên bố gate ổn định trên toàn bộ evidence đã ghi.
+- **Nếu gate được hiểu là stabilizer+sampler+annotate:** Window A run 1/run 2 là **43,120890 / 58,456255 ms**, đều vượt; Window B đạt 19,802040–20,660875 ms. Cách hiểu rộng này cũng không đạt ổn định.
+- P95 đã được ghi cho từng đoạn và từng run. Không sửa production constant/renderer để “chạy lại tới khi xanh”; kết quả fail được giữ và báo là gate blocked/concerned.
+- So với T007 (annotate avg 24,562840–31,514330 ms, p95 26,1152–39,8001 ms), Window B nhanh hơn rõ nhưng Window A chậm hơn và có một avg vượt ngưỡng; nguyên nhân khác biệt môi trường chưa được xác lập, nên không chọn window thuận lợi để tuyên bố pass.
+
+### Suite/build và skip
+
+- Full C#: **1959 total, 0 errors, 0 failed, 2 skipped, 2 not run, 62,696 s**.
+- Skip không tính pass: `OcrLoop_RealSidecar_FakeSource_EmitsTwoJsonLines` và `Ocr_RealSidecar_EndToEnd_PrintsSpotsJson` — PaddleOCR import/model warm-up không khả dụng.
+- `ServeM4IntegrationTests...` được runner báo PASS nhưng output ghi `SKIPPED (env): ... sidecar not available`; không tính là real OCR verification. Hai case “Not Run” không được console nêu tên.
+- Full Node: **122 tests, 122 pass, 0 fail, 0 skip**.
+- Frontend `npm run build`: exit 0; còn warning có sẵn về `__dirname` trong Vite config và các font URL resolution lúc build.
+- Release solution build: **0 errors, 399 warnings**; warning là backlog analyzer/WinRT/xUnit hiện có.
+- Không cài PaddleOCR/tạo `.venv`, không chạy manual game, không claim T032 hay game+streaming acceptance.
+
+### Lệnh chính
+
+```powershell
+# Harness/focused matrix
+dotnet build "ReTran.Tests/ReTran.Tests.csproj" --nologo -p:WindowsAppSdkBootstrapInitialize=false -clp:ErrorsOnly
+dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" -class "RetranCore.Tests.FrameAnnotatorTests" -class "ReTran.Tests.Win32OverlayHostRenderTests" -class "ReTran.Tests.OverlayLayoutTests" -class "ReTran.Tests.OverlayFeedServerTests" -class "RetranCore.Tests.ResultFrameComposerTests" -class "RetranCore.Tests.GameResultStyleSamplerTests" -class "ReTran.Tests.Perf.AppearanceCrossSurfaceGateTests" -class "ReTran.Tests.Perf.ResultStabilityHarness" -noAutoReporters -noLogo -noColor
+
+# Full C#
+dotnet "ReTran.Tests/bin/Debug/net10.0-windows10.0.19041.0/ReTran.Tests.dll" -noAutoReporters -noLogo -noColor -longRunning 30
+
+# Full Node / frontend / Release
+node --test "ReTran.Tests/Overlay/overlay-renderer.test.cjs" "ReTran.Tests/Overlay/overlay-browser.test.cjs" "ReTran.Tests/Overlay/published-acceptance-oracle.test.mjs" "ReTran.Tests/Overlay/obs-dom-probe.test.mjs" "ReTran.UI/vite-project/tests/theme-manager.test.mjs" "ReTran.UI/vite-project/tests/settings-modal.test.mjs" "ReTran.UI/vite-project/tests/appearance.test.mjs"
+npm run build # từ ReTran.UI/vite-project
+dotnet build "ReTran Project.slnx" -c Release
+```
+
+Raw evidence tạm: `%LOCALAPPDATA%\Temp\opencode\retran-t010-perf\`, `retran-t010-perf-cpu\`, `retran-t010-cross-surface\` (đã xóa sau khi đọc số liệu), `retran-t010-fullsuite\`, `retran-t010-node\`, `retran-t010-frontend\`, `retran-t010-release\`; không commit các file này.

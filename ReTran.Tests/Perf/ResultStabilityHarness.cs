@@ -16,8 +16,8 @@ using PixelFormat = System.Drawing.Imaging.PixelFormat;
 namespace ReTran.Tests.Perf;
 
 /// <summary>
-/// Deterministic T006 baseline harness for detector-box jitter, duplicate text, moving text and annotation cost.
-/// Harness baseline xác định cho T006 đo jitter box detector, text trùng, text chuyển động và chi phí annotate.
+/// Deterministic result-stability harness for detector-box jitter, duplicate text, moving text, annotation cost and Release 2 composer cost.
+/// Harness xác định đo jitter box detector, text trùng, text chuyển động, chi phí annotate và chi phí composer Release 2.
 /// </summary>
 public sealed class ResultStabilityHarness
 {
@@ -111,6 +111,10 @@ public sealed class ResultStabilityHarness
         Assert.Equal(0, report.DuplicateMergeEvents);
         Assert.Equal(0, report.DuplicateCrossFrameTrackIdentityEvents);
         Assert.Equal(0d, report.MovingLagP95Cycles, 9);
+        Assert.Equal(AnnotateSampleCount, report.StabilizerOnly.Count);
+        Assert.True(report.StabilizerOnly.AverageMs > 0d);
+        Assert.Equal(AnnotateSampleCount, report.StabilizerSampler.Count);
+        Assert.True(report.StabilizerSampler.AverageMs > 0d);
         Assert.Equal(AnnotateSampleCount, report.Annotate.Count);
         Assert.True(report.Annotate.AverageMs > 0d);
         Assert.True(report.Annotate.JpegBytes > 0);
@@ -178,6 +182,8 @@ public sealed class ResultStabilityHarness
             new AxisDelta(2, 0d, 4d, 3d, 5d), 2));
         Assert.Throws<ArgumentException>(() => ValidateAnnotateDistribution(
             new AnnotateDistribution(1, -1d, 2d, 3d, 0d, 4d, 100)));
+        Assert.Throws<ArgumentException>(() => ValidateCompositionDistribution(
+            new CompositionDistribution(1, -1d, 2d, 3d, 0d, 4d)));
 
         IReadOnlyList<MovingDetectorFrame> moving = CreateMovingFrames(2);
         ResultBox finiteBox = new("X", 0.1d, 0.1d, 0.2d, 0.1d);
@@ -230,6 +236,8 @@ public sealed class ResultStabilityHarness
         DuplicateBaseline duplicate = ComputeDuplicateBaseline(duplicateFrames);
         int duplicateTrackIdentityEvents = ComputeDuplicateCrossFrameTrackIdentityEvents(duplicateFrames);
 
+        CompositionDistribution stabilizerOnly = MeasureComposition(adaptiveStyle: false);
+        CompositionDistribution stabilizerSampler = MeasureComposition(adaptiveStyle: true);
         AnnotateDistribution annotate = MeasureAnnotate();
         ResultStabilityReport report = new(
             StaticFrameCount: staticFrames.Count,
@@ -247,6 +255,8 @@ public sealed class ResultStabilityHarness
             StabilizedMovingLagP50Cycles: stabilizedMovingLag.P50,
             StabilizedMovingLagP95Cycles: stabilizedMovingLag.P95,
             StabilizedMovingLagMaxCycles: stabilizedMovingLag.Max,
+            StabilizerOnly: stabilizerOnly,
+            StabilizerSampler: stabilizerSampler,
             Annotate: annotate,
             Candidates: Candidates);
         ValidateReport(report);
@@ -418,6 +428,19 @@ public sealed class ResultStabilityHarness
             throw new ArgumentException("Annotate timing distribution is malformed.", nameof(distribution));
     }
 
+    internal static void ValidateCompositionDistribution(CompositionDistribution distribution)
+    {
+        if (distribution.Count <= 0
+            || !double.IsFinite(distribution.AverageMs) || !double.IsFinite(distribution.P50Ms)
+            || !double.IsFinite(distribution.P95Ms) || !double.IsFinite(distribution.MinMs)
+            || !double.IsFinite(distribution.MaxMs)
+            || distribution.AverageMs <= 0d
+            || distribution.AverageMs < distribution.MinMs || distribution.AverageMs > distribution.MaxMs
+            || distribution.MinMs > distribution.P50Ms || distribution.P50Ms > distribution.P95Ms
+            || distribution.P95Ms > distribution.MaxMs)
+            throw new ArgumentException("Composition timing distribution is malformed.", nameof(distribution));
+    }
+
     private static void ValidateReport(ResultStabilityReport report)
     {
         ValidateDistribution(report.RawPixelDelta.X, report.StaticFrameCount - 1);
@@ -440,6 +463,8 @@ public sealed class ResultStabilityHarness
         ValidateDistribution(report.StabilizedRoundedDelta.Y, report.StaticFrameCount - 1);
         ValidateDistribution(report.StabilizedRoundedDelta.W, report.StaticFrameCount - 1);
         ValidateDistribution(report.StabilizedRoundedDelta.H, report.StaticFrameCount - 1);
+        ValidateCompositionDistribution(report.StabilizerOnly);
+        ValidateCompositionDistribution(report.StabilizerSampler);
         ValidateAnnotateDistribution(report.Annotate);
         if (report.DuplicateAmbiguousFrames != DuplicateFrameCount || report.DuplicateMergeEvents != 0)
             throw new InvalidOperationException("The duplicate-text baseline is inconsistent.");
@@ -705,6 +730,39 @@ public sealed class ResultStabilityHarness
         return events;
     }
 
+    private static CompositionDistribution MeasureComposition(bool adaptiveStyle)
+    {
+        IReadOnlyList<AnnotBox> boxes = CreateAnnotateBoxes();
+        using CaptureFrame frame = CaptureFrame.FromBgra(
+            FrameWidth, FrameHeight, CreateCompositionPixels(boxes));
+        JsonObject spotResult = CreateCompositionSpotResult(boxes);
+        ResultFrameComposer composer = new();
+        ResultCompositionOptions options = new(adaptiveStyle);
+        for (int index = 0; index < AnnotateWarmupCount; index++)
+            composer.Compose(frame, spotResult, options);
+
+        double[] times = new double[AnnotateSampleCount];
+        JsonObject? last = null;
+        for (int index = 0; index < AnnotateSampleCount; index++)
+        {
+            long started = Stopwatch.GetTimestamp();
+            last = composer.Compose(frame, spotResult, options);
+            times[index] = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        }
+
+        ValidateCompositionColorFields(last, adaptiveStyle);
+        Array.Sort(times);
+        CompositionDistribution distribution = new(
+            times.Length,
+            times.Average(),
+            Percentile(times, 0.50),
+            Percentile(times, 0.95),
+            times[0],
+            times[^1]);
+        ValidateCompositionDistribution(distribution);
+        return distribution;
+    }
+
     private static AnnotateDistribution MeasureAnnotate()
     {
         byte[] pixels = CreateStaticTextPixels();
@@ -735,6 +793,81 @@ public sealed class ResultStabilityHarness
             jpegBytes);
         ValidateAnnotateDistribution(distribution);
         return distribution;
+    }
+
+    private static JsonObject CreateCompositionSpotResult(IReadOnlyList<AnnotBox> boxes)
+    {
+        var spots = new JsonArray();
+        foreach (AnnotBox box in boxes)
+        {
+            double left = box.X * FrameWidth;
+            double top = box.Y * FrameHeight;
+            double right = (box.X + box.W) * FrameWidth;
+            double bottom = (box.Y + box.H) * FrameHeight;
+            spots.Add(new JsonObject
+            {
+                ["text"] = box.Translated ?? box.Text,
+                ["box"] = new JsonArray
+                {
+                    new JsonArray(left, top),
+                    new JsonArray(right, top),
+                    new JsonArray(right, bottom),
+                    new JsonArray(left, bottom),
+                },
+                ["score"] = 0.9,
+                ["paragraph"] = box.IsParagraph,
+            });
+        }
+
+        return new JsonObject { ["spots"] = spots };
+    }
+
+    private static byte[] CreateCompositionPixels(IReadOnlyList<AnnotBox> boxes)
+    {
+        byte[] pixels = new byte[FrameWidth * FrameHeight * 4];
+        for (int offset = 0; offset < pixels.Length; offset += 4)
+        {
+            pixels[offset] = 255;
+            pixels[offset + 1] = 255;
+            pixels[offset + 2] = 255;
+            pixels[offset + 3] = 255;
+        }
+
+        foreach (AnnotBox box in boxes)
+        {
+            int left = Math.Clamp((int)Math.Floor(box.X * FrameWidth), 0, FrameWidth - 1);
+            int top = Math.Clamp((int)Math.Floor(box.Y * FrameHeight), 0, FrameHeight - 1);
+            int right = Math.Clamp(
+                (int)Math.Ceiling((box.X + box.W) * FrameWidth) - 1, left, FrameWidth - 1);
+            int bottom = Math.Clamp(
+                (int)Math.Ceiling((box.Y + box.H) * FrameHeight) - 1, top, FrameHeight - 1);
+            for (int y = top; y <= bottom; y++)
+                for (int x = left; x <= right; x++)
+                {
+                    int offset = (y * FrameWidth + x) * 4;
+                    pixels[offset] = 0;
+                    pixels[offset + 1] = 0;
+                    pixels[offset + 2] = 0;
+                    pixels[offset + 3] = 255;
+                }
+        }
+
+        return pixels;
+    }
+
+    private static void ValidateCompositionColorFields(JsonObject? composed, bool adaptiveStyle)
+    {
+        JsonArray? spots = composed?["spots"] as JsonArray;
+        if (spots is null || spots.Count != AnnotateBoxCount)
+            throw new InvalidOperationException(
+                $"The composition fixture retained {spots?.Count.ToString() ?? "null"} of {AnnotateBoxCount} result boxes.");
+
+        int colored = spots.OfType<JsonObject>().Count(spot =>
+            spot["backgroundColor"] is not null && spot["textColor"] is not null);
+        if (adaptiveStyle ? colored == 0 : colored != 0)
+            throw new InvalidOperationException(
+                $"Adaptive style {adaptiveStyle} produced {colored} valid color pairs; expected " +
+                $"{(adaptiveStyle ? ">0" : "0")} for the 60-box fixture.");
     }
 
     private static IReadOnlyList<AnnotBox> CreateAnnotateBoxes()
@@ -836,6 +969,14 @@ public sealed class ResultStabilityHarness
 
     internal readonly record struct MovingLagDistribution(double P50, double P95, double Max);
 
+    internal readonly record struct CompositionDistribution(
+        int Count,
+        double AverageMs,
+        double P50Ms,
+        double P95Ms,
+        double MinMs,
+        double MaxMs);
+
     internal readonly record struct AnnotateDistribution(
         int Count,
         double AverageMs,
@@ -863,6 +1004,8 @@ public sealed class ResultStabilityHarness
         double StabilizedMovingLagP50Cycles,
         double StabilizedMovingLagP95Cycles,
         double StabilizedMovingLagMaxCycles,
+        CompositionDistribution StabilizerOnly,
+        CompositionDistribution StabilizerSampler,
         AnnotateDistribution Annotate,
         CandidateStabilityConstants Candidates);
 }
