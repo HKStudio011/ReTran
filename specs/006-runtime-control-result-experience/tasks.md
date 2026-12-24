@@ -8,7 +8,7 @@ description: "Canonical task tracker for Runtime Control và Result Experience"
 
 **Execution rule:** This file is the only checkbox tracker. Each task's exact files, interfaces, RED/GREEN commands, review and commit steps live in the linked release plan. Do not create a competing Superpowers plan.
 
-**Current status:** Release 1 complete (T001–T005); Release 2 complete (T006–T010); Release 3 in progress. T032 from feature 005 remains open and out of scope.
+**Current status:** Release 1 complete (T001–T005); Release 2 complete (T006–T010); T011 complete; Release 3 in progress. T032 from feature 005 remains open and out of scope.
 
 ## Release 1 — Runtime lifecycle và session replacement
 
@@ -38,7 +38,7 @@ Plan: [release-2-result-presentation.md](release-2-result-presentation.md)
 
 Plan: [release-3-shell-sync.md](release-3-shell-sync.md)
 
-- [ ] T011 Immediate quick settings and shared state — apply Dst/Src/OCR FPS/capture FPS/merge changes in place with rollback; keep overlay/menu toggles on their owning services and tray/Home synchronized.
+- [x] T011 Immediate quick settings and shared state — apply Dst/Src/OCR FPS/capture FPS/merge changes in place with rollback; keep overlay/menu toggles on their owning services and tray/Home synchronized.
 - [ ] T012 Root-level toast stacking — move `.rt-toasts` outside `.rt-app`, define documented shell z tokens and prove toast visibility above Settings/Profiles/other modals without focus theft.
 - [ ] T013 Translation cache/profiles UI synchronization — restyle Profiles with current deck tokens/components while preserving store contract, actions and accessibility.
 - [ ] T014 Final verification and release readiness — full suites, frontend/Release builds, manual SpecKit convergence, independent review and user-controlled release decision.
