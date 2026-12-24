@@ -828,16 +828,61 @@
     private static string PreviewDataUrl(PreviewFrame frame) =>
         $"data:image/jpeg;base64,{frame.JpegBase64}";
 
-    // Ghi ngay dst mới vào settings.json — áp dụng cho lần start kế tiếp.
-    private void SaveQuickDst()
+    // Persist first, then replace the existing session in place; rollback keeps the committed pair.
+    private async Task SaveQuickDst()
+    {
+        string requested = _quickDst;
+        AppSettings snapshot = SettingsStore.Load();
+        bool persisted = false;
+        try
+        {
+            SettingsStore.Update(current => current with { Dst = requested });
+            persisted = true;
+            _pipelineError = null;
+            PipelineRuntimeSnapshot runtime = Pipeline.Runtime;
+            if (runtime.ActiveSource is { } active
+                && runtime.Phase is PipelineRuntimePhase.Ready
+                    or PipelineRuntimePhase.Running
+                    or PipelineRuntimePhase.Paused)
+            {
+                await Pipeline.ReplaceSourceAsync(active, CancellationToken.None);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (persisted) RestoreQuickDst(snapshot.Dst);
+            _quickDst = snapshot.Dst;
+            _pipelineError = null;
+        }
+        catch (Exception ex)
+        {
+            if (persisted)
+            {
+                RestoreQuickDst(snapshot.Dst);
+                _quickDst = snapshot.Dst;
+                _pipelineError = L.Fmt("deck.error.replaceSource", ex.Message);
+            }
+            else
+            {
+                _quickDst = snapshot.Dst;
+                _pipelineError = L["settings.status.saveFailed"];
+            }
+        }
+        finally
+        {
+            StateHasChanged();
+        }
+    }
+
+    private void RestoreQuickDst(string value)
     {
         try
         {
-            SettingsStore.Update(current => current with { Dst = _quickDst });
+            SettingsStore.Update(current => current with { Dst = value });
         }
         catch (Exception)
         {
-            // Ghi file fail không được phá UI — dst giữ trong RAM cho lần start sau.
+            // Keep the replacement error; a failed rollback must not replace it with a second exception.
         }
     }
 

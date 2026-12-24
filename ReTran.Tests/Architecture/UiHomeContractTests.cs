@@ -718,6 +718,74 @@ public class UiHomeContractTests
     }
 
     [Fact]
+    public async Task Home_QuickDst_SessionPersistsThenReplacesSameActiveSource()
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 1, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Running, committed);
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        await fx.InvokeHomeAsync(home, "SaveQuickDst");
+
+        Assert.Equal("ja", fx.Settings.Load().Dst);
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(committed, fx.Pipeline.LastSource);
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        Assert.Equal(PipelineRuntimePhase.Running, fx.Pipeline.Phase);
+    }
+
+    [Fact]
+    public async Task Home_QuickDst_ReplaceFailureRestoresPersistedAndBoundValue()
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        fx.Pipeline.FailNextReplace = true;
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        await fx.InvokeHomeAsync(home, "SaveQuickDst");
+
+        Assert.Equal("vi", fx.Settings.Load().Dst);
+        Assert.Equal("vi", await fx.GetFieldAsync<string>(home, "_quickDst"));
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        Assert.Contains("replacement failed",
+            SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError"),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Home_QuickDst_WithoutSessionPersistsWithoutReplacing()
+    {
+        await using var fx = new HomeTestHarness();
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        await fx.InvokeHomeAsync(home, "SaveQuickDst");
+
+        Assert.Equal("ja", fx.Settings.Load().Dst);
+        Assert.Equal(0, fx.Pipeline.ReplaceCalls);
+    }
+
+    [Fact]
+    public async Task Home_QuickDst_PersistFailureRestoresBoundValueAndReportsError()
+    {
+        await using var fx = new HomeTestHarness();
+        Home home = await fx.RenderHomeAsync();
+        Directory.CreateDirectory(fx.SettingsPath); // make the destination path unwritable without touching user settings
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        await fx.InvokeHomeAsync(home, "SaveQuickDst");
+
+        Assert.Equal("vi", await fx.GetFieldAsync<string>(home, "_quickDst"));
+        Assert.Equal("vi", fx.Settings.Load().Dst);
+        Assert.Equal(0, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(fx.Localization["settings.status.saveFailed"],
+            SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError"));
+    }
+
+    [Fact]
     public async Task Home_RuntimeSmoke_PreviewThrottleObsUrlAndFeedReuse()
     {
         await using var fx = new HomeTestHarness();
@@ -789,7 +857,8 @@ public class UiHomeContractTests
         {
             _root = Path.Combine(Path.GetTempPath(), $"retran-home-ui-{Guid.NewGuid():N}");
             Directory.CreateDirectory(_root);
-            Settings = new AppSettingsService(Path.Combine(_root, "settings.json"));
+            SettingsPath = Path.Combine(_root, "settings.json");
+            Settings = new AppSettingsService(SettingsPath);
             Localization = new I18nService();
             HookConsent = new FakeHookConsent(Pipeline);
             var services = new ServiceCollection();
@@ -813,6 +882,7 @@ public class UiHomeContractTests
         public ServiceProvider Provider { get; }
         public HomeTestRenderer Renderer { get; private set; }
         public AppSettingsService Settings { get; }
+        public string SettingsPath { get; }
         public I18nService Localization { get; }
         public FakePipeline Pipeline { get; } = new();
         public FakeHookConsent HookConsent { get; }

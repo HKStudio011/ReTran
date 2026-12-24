@@ -121,6 +121,23 @@ public class TrayIconServiceTests
     }
 
     [Fact]
+    public void BuildMenu_RereadsLiveStateAndRuntimeGatesOverlayNotice()
+    {
+        var (svc, _, actions, _) = Create(overlayOn: false, running: true);
+        Assert.False(svc.BuildMenu().Single(c => c.Id == TrayCommandId.ToggleOverlay).IsChecked);
+
+        actions.OverlayOn = true;
+        actions.MenuVisible = true;
+        TrayCommand[] menu = svc.BuildMenu().ToArray();
+
+        Assert.True(menu.Single(c => c.Id == TrayCommandId.ToggleOverlay).IsChecked);
+        Assert.True(menu.Single(c => c.Id == TrayCommandId.ShowHideMenu).IsChecked);
+
+        actions.Phase = PipelineRuntimePhase.Stopped;
+        Assert.Equal(PipelineRuntimePhase.Stopped, actions.Runtime.Phase);
+    }
+
+    [Fact]
     public void Selected_OpenApp_And_Exit()
     {
         var (svc, host, actions, _) = Create(overlayOn: false, running: true);

@@ -14,14 +14,14 @@ namespace ReTran_App.Services.FloatingMenu;
 
 /// <summary>
 /// Wires the floating menu's intents and window events to settings, the overlay toggle and the
-/// shared pipeline runtime: quick language/rhythm changes persist for the next session, source
-/// changes replace an existing session in place, and lifecycle actions go through the controller.
+/// shared pipeline runtime: quick language/rhythm changes persist and replace an existing session
+/// in place, source changes do the same, and lifecycle actions go through the controller.
 /// The menu rebuilds its state from Pipeline.Runtime and live RunStats, renders through
 /// <see cref="FloatingMenuRenderer"/> and pushes the bitmap to the host. Redraws are leading-edge
 /// throttled (default 66 ms ≈ 15 fps) and only happen on real state change — no timer, no new thread.
 /// Nối các intent và sự kiện cửa sổ của menu nổi với cài đặt, công tắc lớp phủ và runtime pipeline
-/// dùng chung: thay đổi ngôn ngữ/nhịp nhanh được lưu cho phiên kế tiếp, thay đổi nguồn thay thế
-/// phiên hiện tại tại chỗ, còn các action vòng đời đi qua controller. Menu dựng state từ
+/// dùng chung: thay đổi ngôn ngữ/nhịp nhanh được lưu và thay thế tại chỗ phiên hiện có, thay đổi
+/// nguồn cũng thay thế tại chỗ phiên hiện có, còn các action vòng đời đi qua controller. Menu dựng state từ
 /// Pipeline.Runtime và RunStats trực tiếp, render qua FloatingMenuRenderer và đẩy bitmap cho host.
 /// Redraw được throttle leading-edge (mặc định 66 ms ≈ 15 fps) và chỉ xảy ra khi state đổi thật —
 /// không timer, không thread mới.
@@ -86,6 +86,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     private readonly TimeSpan _redrawInterval;
     private readonly WallpaperRenderCache? _wallpaperCache;
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _quickSettingGate = new(1, 1);
 
     private int _posX, _posY;
     private int _windowW, _windowH;
@@ -449,50 +450,47 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     }
 
     /// <summary>
-    /// Cycles the destination language through the pinned list and persists immediately; the new
-    /// pair applies on the next Start.
-    /// Quay vòng ngôn ngữ đích qua danh sách ghim và lưu ngay; cặp mới áp dụng ở lần Start kế tiếp.
+    /// Cycles the destination language through the pinned list, persists the choice and replaces an
+    /// existing session in place.
+    /// Quay vòng ngôn ngữ đích qua danh sách ghim, lưu lựa chọn và thay thế tại chỗ phiên hiện có.
     /// </summary>
     /// <param name="forward">True for the next code, false for the previous (wrapping at both ends). True cho mã kế tiếp, false cho mã trước (vòng lại ở cả hai đầu).</param>
-    public void CycleDst(bool forward) => CycleLanguage(forward, dst: true);
+    /// <returns>A task that completes after persistence and any in-place replacement finish. Task hoàn tất sau khi lưu và thay thế tại chỗ (nếu có).</returns>
+    public Task CycleDst(bool forward) => ApplyQuickSettingAsync(QuickSetting.Dst, forward ? 1 : -1);
 
     /// <summary>
-    /// Cycles the source language through the pinned list and persists immediately; applies on the
-    /// next Start.
-    /// Quay vòng ngôn ngữ nguồn qua danh sách ghim và lưu ngay; áp dụng ở lần Start kế tiếp.
+    /// Cycles the source language through the pinned list, persists the choice and replaces an
+    /// existing session in place.
+    /// Quay vòng ngôn ngữ nguồn qua danh sách ghim, lưu lựa chọn và thay thế tại chỗ phiên hiện có.
     /// </summary>
     /// <param name="forward">True for the next code, false for the previous (wrapping at both ends). True cho mã kế tiếp, false cho mã trước (vòng lại ở cả hai đầu).</param>
-    public void CycleSrc(bool forward) => CycleLanguage(forward, dst: false);
+    /// <returns>A task that completes after persistence and any in-place replacement finish. Task hoàn tất sau khi lưu và thay thế tại chỗ (nếu có).</returns>
+    public Task CycleSrc(bool forward) => ApplyQuickSettingAsync(QuickSetting.Src, forward ? 1 : -1);
 
     /// <summary>
-    /// Steps the OCR cadence by <paramref name="delta"/> clamped to 1..60 and persists immediately;
-    /// applies on the next Start.
-    /// Bước nhịp OCR theo delta, kẹp 1..60 và lưu ngay; áp dụng ở lần Start kế tiếp.
+    /// Steps the OCR cadence by <paramref name="delta"/> clamped to 1..60, persists the value and
+    /// replaces an existing session in place.
+    /// Bước nhịp OCR theo delta, kẹp 1..60, lưu giá trị và thay thế tại chỗ phiên hiện có.
     /// </summary>
     /// <param name="delta">Change in frames per second (positive or negative). Thay đổi khung/giây (dương hoặc âm).</param>
-    public void StepOcrFps(int delta) => StepFps(delta, ocr: true);
+    /// <returns>A task that completes after persistence and any in-place replacement finish. Task hoàn tất sau khi lưu và thay thế tại chỗ (nếu có).</returns>
+    public Task StepOcrFps(int delta) => ApplyQuickSettingAsync(QuickSetting.OcrFps, delta);
 
     /// <summary>
-    /// Steps the capture cadence by <paramref name="delta"/> clamped to 1..60 and persists
-    /// immediately; applies on the next Start.
-    /// Bước nhịp chụp theo delta, kẹp 1..60 và lưu ngay; áp dụng ở lần Start kế tiếp.
+    /// Steps the capture cadence by <paramref name="delta"/> clamped to 1..60, persists the value and
+    /// replaces an existing session in place.
+    /// Bước nhịp chụp theo delta, kẹp 1..60, lưu giá trị và thay thế tại chỗ phiên hiện có.
     /// </summary>
     /// <param name="delta">Change in frames per second (positive or negative). Thay đổi khung/giây (dương hoặc âm).</param>
-    public void StepCaptureFps(int delta) => StepFps(delta, ocr: false);
+    /// <returns>A task that completes after persistence and any in-place replacement finish. Task hoàn tất sau khi lưu và thay thế tại chỗ (nếu có).</returns>
+    public Task StepCaptureFps(int delta) => ApplyQuickSettingAsync(QuickSetting.CaptureFps, delta);
 
     /// <summary>
-    /// Toggles multi-line OCR merging and persists immediately; applies on the next Start.
-    /// Bật/tắt gộp nhiều dòng OCR và lưu ngay; áp dụng ở lần Start kế tiếp.
+    /// Toggles multi-line OCR merging, persists the choice and replaces an existing session in place.
+    /// Bật/tắt gộp nhiều dòng OCR, lưu lựa chọn và thay thế tại chỗ phiên hiện có.
     /// </summary>
-    public void ToggleMergeLines()
-    {
-        lock (_gate)
-        {
-            if (_disposed) return;
-            _errorLine = null;
-            Persist(s => s with { OcrMergeLines = !s.OcrMergeLines });
-        }
-    }
+    /// <returns>A task that completes after persistence and any in-place replacement finish. Task hoàn tất sau khi lưu và thay thế tại chỗ (nếu có).</returns>
+    public Task ToggleMergeLines() => ApplyQuickSettingAsync(QuickSetting.MergeLines);
 
     /// <summary>
     /// Opens or closes the stats number block under the Stats row (session-only, not persisted).
@@ -509,30 +507,138 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         }
     }
 
-    private void CycleLanguage(bool forward, bool dst)
+    private enum QuickSetting
     {
-        lock (_gate)
+        Dst,
+        Src,
+        OcrFps,
+        CaptureFps,
+        MergeLines
+    }
+
+    private async Task ApplyQuickSettingAsync(QuickSetting setting, int amount = 0)
+    {
+        await _quickSettingGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            if (_disposed) return;
-            string[] codes = dst ? DstCodes : SrcCodes;
-            AppSettings current = _settings.Load();
-            string next = codes[FloatingMenuLayout.CycleIndex(codes, dst ? current.Dst : current.Src, forward)];
-            _errorLine = null;
-            Func<AppSettings, AppSettings> update = dst ? (s => s with { Dst = next }) : (s => s with { Src = next });
-            Persist(update);
+            AppSettings previous;
+            AppSettings updated;
+            bool hasSession;
+            SourceSelection? activeSource = null;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _errorLine = null;
+                previous = _settings.Load();
+                try
+                {
+                    updated = _settings.Update(current => BuildQuickSetting(setting, amount, current));
+                }
+                catch (Exception ex)
+                {
+                    _log.LogWarning(ex, "Could not persist floating-menu quick setting.");
+                    SetError(_L["settings.status.saveFailed"]);
+                    return;
+                }
+
+                PipelineRuntimeSnapshot runtime = _pipeline.Runtime;
+                hasSession = runtime.ActiveSource is not null
+                    && runtime.Phase is PipelineRuntimePhase.Ready
+                        or PipelineRuntimePhase.Running
+                        or PipelineRuntimePhase.Paused;
+                activeSource = runtime.ActiveSource;
+            }
+
+            if (!hasSession)
+            {
+                lock (_gate)
+                {
+                    if (_disposed) return;
+                    _errorLine = null;
+                    RequestRedraw();
+                }
+                return;
+            }
+
+            try
+            {
+                await _pipeline.ReplaceSourceAsync(activeSource!, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                lock (_gate)
+                {
+                    if (_disposed) return;
+                    RestoreQuickSetting(setting, previous, updated);
+                    _errorLine = null;
+                    RequestRedraw(force: true);
+                }
+                return;
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Pipeline quick-setting replacement failed.");
+                lock (_gate)
+                {
+                    if (_disposed) return;
+                    RestoreQuickSetting(setting, previous, updated);
+                    SetError(_L.Fmt("deck.error.replaceSource", ex.Message));
+                }
+                return;
+            }
+
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _errorLine = null;
+                RequestRedraw();
+            }
+        }
+        finally
+        {
+            _quickSettingGate.Release();
         }
     }
 
-    private void StepFps(int delta, bool ocr)
+    private static AppSettings BuildQuickSetting(QuickSetting setting, int amount, AppSettings current) => setting switch
     {
-        lock (_gate)
+        QuickSetting.Dst => current with
         {
-            if (_disposed) return;
-            _errorLine = null;
-            Func<AppSettings, AppSettings> update = ocr
-                ? s => s with { OcrFps = FloatingMenuLayout.ClampFps(s.OcrFps + delta) }
-                : s => s with { CaptureFps = FloatingMenuLayout.ClampFps(s.CaptureFps + delta) };
-            Persist(update);
+            Dst = DstCodes[FloatingMenuLayout.CycleIndex(DstCodes, current.Dst, amount > 0)]
+        },
+        QuickSetting.Src => current with
+        {
+            Src = SrcCodes[FloatingMenuLayout.CycleIndex(SrcCodes, current.Src, amount > 0)]
+        },
+        QuickSetting.OcrFps => current with
+        {
+            OcrFps = FloatingMenuLayout.ClampFps(current.OcrFps + amount)
+        },
+        QuickSetting.CaptureFps => current with
+        {
+            CaptureFps = FloatingMenuLayout.ClampFps(current.CaptureFps + amount)
+        },
+        QuickSetting.MergeLines => current with { OcrMergeLines = !current.OcrMergeLines },
+        _ => throw new ArgumentOutOfRangeException(nameof(setting), setting, null)
+    };
+
+    private void RestoreQuickSetting(QuickSetting setting, AppSettings previous, AppSettings requested)
+    {
+        try
+        {
+            _settings.Update(current => setting switch
+            {
+                QuickSetting.Dst when current.Dst == requested.Dst => current with { Dst = previous.Dst },
+                QuickSetting.Src when current.Src == requested.Src => current with { Src = previous.Src },
+                QuickSetting.OcrFps when current.OcrFps == requested.OcrFps => current with { OcrFps = previous.OcrFps },
+                QuickSetting.CaptureFps when current.CaptureFps == requested.CaptureFps => current with { CaptureFps = previous.CaptureFps },
+                QuickSetting.MergeLines when current.OcrMergeLines == requested.OcrMergeLines => current with { OcrMergeLines = previous.OcrMergeLines },
+                _ => current
+            });
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Could not restore the committed floating-menu quick setting.");
         }
     }
 
@@ -702,6 +808,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         // gate của ta — gọi nó trong lúc ta đang giữ gate sẽ tạo cặp ABBA (gate menu ↔ gate overlay)
         // với bất kỳ thread nào đang lưu giữa chừng trong service overlay.
         bool toggleOverlay = false;
+        Func<Task>? quickSetting = null;
         lock (_gate)
         {
             if (_disposed || !_visible) return;
@@ -751,25 +858,25 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
                     break;
 
                 case FloatingMenuLayout.RowDst:
-                    CycleDst(true);
+                    quickSetting = () => CycleDst(true);
                     break;
 
                 case FloatingMenuLayout.RowSrc:
-                    CycleSrc(true);
+                    quickSetting = () => CycleSrc(true);
                     break;
 
                 case FloatingMenuLayout.RowOcrFps:
-                    if (hit.Value.Zone == MenuZone.Left) StepOcrFps(-1);
-                    else if (hit.Value.Zone == MenuZone.Right) StepOcrFps(+1);
+                    if (hit.Value.Zone == MenuZone.Left) quickSetting = () => StepOcrFps(-1);
+                    else if (hit.Value.Zone == MenuZone.Right) quickSetting = () => StepOcrFps(+1);
                     break;
 
                 case FloatingMenuLayout.RowCaptureFps:
-                    if (hit.Value.Zone == MenuZone.Left) StepCaptureFps(-1);
-                    else if (hit.Value.Zone == MenuZone.Right) StepCaptureFps(+1);
+                    if (hit.Value.Zone == MenuZone.Left) quickSetting = () => StepCaptureFps(-1);
+                    else if (hit.Value.Zone == MenuZone.Right) quickSetting = () => StepCaptureFps(+1);
                     break;
 
                 case FloatingMenuLayout.RowMergeLines:
-                    ToggleMergeLines();
+                    quickSetting = ToggleMergeLines;
                     break;
 
                 case FloatingMenuLayout.RowStats:
@@ -791,6 +898,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         }
 
         if (toggleOverlay) ToggleOverlay(); // outside _gate — the ABBA pair with the overlay service
+        if (quickSetting is not null) _ = quickSetting(); // quick replacement also awaits RPC outside _gate
     }
 
     /// <summary>
@@ -913,20 +1021,24 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     /// <see cref="_redrawInterval"/> of it is dropped. No trailing timer exists — if state changes
     /// again later, that change's own event redraws. A fresh snapshot identical to the last DRAWN one
     /// is skipped without painting or moving the throttle anchor, so a per-second stats tick with
-    /// unchanged numbers costs a record comparison, not a GDI+ render plus host push.
+    /// unchanged numbers costs a record comparison, not a GDI+ render plus host push. The explicit
+    /// error path may force its final frame because losing that user-facing result is worse than one
+    /// extra draw.
     /// Throttle leading-edge: sự kiện đầu sau một lần vẽ vẽ ngay; mọi sự kiện nằm trong cửa sổ
     /// _redrawInterval kế đó bị bỏ. Không có trailing timer — nếu state đổi lại sau đó, chính sự kiện
     /// của lần đổi ấy sẽ vẽ. Snapshot mới trùng snapshot đã vẽ gần nhất bị bỏ qua mà không vẽ và không
     /// dời mốc throttle, nên tick thống kê mỗi giây với số không đổi chỉ tốn một phép so record chứ
-    /// không tốn render GDI+ cộng đẩy host.
+    /// không tốn render GDI+ cộng đẩy host. Đường lỗi rõ ràng có thể ép frame cuối vì bỏ mất kết quả
+    /// quan trọng với người dùng tệ hơn một lần vẽ thêm.
     /// </summary>
-    private void RequestRedraw()
+    /// <param name="force">Bypass the leading-edge window for a mandatory final frame. Bỏ qua cửa sổ leading-edge cho frame cuối bắt buộc.</param>
+    private void RequestRedraw(bool force = false)
     {
         lock (_gate)
         {
             if (_disposed || !_visible) return;
             DateTime now = DrawClock();
-            if (now - _lastDrawUtc < _redrawInterval) return;
+            if (!force && now - _lastDrawUtc < _redrawInterval) return;
             AppSettings appearance = AppearanceRules.SanitizeAppearance(_settings.Load());
             MenuState state = BuildState(appearance);
             var (_, _, contentW, contentH) = FloatingMenuLayout.PanelRect(state);
@@ -1156,7 +1268,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
             // kéo sập phần ghi sổ redraw của intent.
             _log.LogWarning(ex, "Floating-menu error notification failed.");
         }
-        RequestRedraw();
+        RequestRedraw(force: true);
     }
 
     /// <summary>
