@@ -828,15 +828,20 @@
     private static string PreviewDataUrl(PreviewFrame frame) =>
         $"data:image/jpeg;base64,{frame.JpegBase64}";
 
-    // Persist first, then replace the existing session in place; rollback keeps the committed pair.
+    // Persist first, then replace the existing session in place. Rollback is field-scoped so a newer
+    // persisted change wins; a failed rollback is reported instead of being shown as successful.
     private async Task SaveQuickDst()
     {
         string requested = _quickDst;
-        AppSettings snapshot = SettingsStore.Load();
+        AppSettings? previous = null;
         bool persisted = false;
         try
         {
-            SettingsStore.Update(current => current with { Dst = requested });
+            SettingsStore.Update(current =>
+            {
+                previous = current;
+                return current with { Dst = requested };
+            });
             persisted = true;
             _pipelineError = null;
             PipelineRuntimeSnapshot runtime = Pipeline.Runtime;
@@ -850,21 +855,25 @@
         }
         catch (OperationCanceledException)
         {
-            if (persisted) RestoreQuickDst(snapshot.Dst);
-            _quickDst = snapshot.Dst;
-            _pipelineError = null;
+            string? effective = persisted ? RestoreQuickDst(requested, previous!.Dst) : null;
+            _quickDst = effective ?? SettingsStore.Load().Dst;
+            _pipelineError = persisted && effective is null
+                ? L["settings.status.saveFailed"]
+                : null;
         }
         catch (Exception ex)
         {
             if (persisted)
             {
-                RestoreQuickDst(snapshot.Dst);
-                _quickDst = snapshot.Dst;
-                _pipelineError = L.Fmt("deck.error.replaceSource", ex.Message);
+                string? effective = RestoreQuickDst(requested, previous!.Dst);
+                _quickDst = effective ?? SettingsStore.Load().Dst;
+                string detail = ex.Message;
+                if (effective is null) detail += " " + L["settings.status.saveFailed"];
+                _pipelineError = L.Fmt("deck.error.replaceSource", detail);
             }
             else
             {
-                _quickDst = snapshot.Dst;
+                _quickDst = previous?.Dst ?? SettingsStore.Load().Dst;
                 _pipelineError = L["settings.status.saveFailed"];
             }
         }
@@ -874,15 +883,18 @@
         }
     }
 
-    private void RestoreQuickDst(string value)
+    private string? RestoreQuickDst(string requested, string previous)
     {
         try
         {
-            SettingsStore.Update(current => current with { Dst = value });
+            return SettingsStore.Update(current => current.Dst == requested
+                ? current with { Dst = previous }
+                : current).Dst;
         }
         catch (Exception)
         {
-            // Keep the replacement error; a failed rollback must not replace it with a second exception.
+            // The caller turns this into a visible error; never claim a rollback that did not persist.
+            return null;
         }
     }
 

@@ -108,7 +108,15 @@ public class FloatingMenuServiceTests
 
         public SourceSelection? ActiveSource { get; set; }
         public string? Error { get; set; }
-        public PipelineRuntimeSnapshot Runtime => new(Phase, IsBusy, ActiveSource, ActiveSource, Error);
+        public Exception? RuntimeException { get; set; }
+        public PipelineRuntimeSnapshot Runtime
+        {
+            get
+            {
+                if (RuntimeException is not null) throw RuntimeException;
+                return new(Phase, IsBusy, ActiveSource, ActiveSource, Error);
+            }
+        }
         public List<SourceSelection> Started { get; } = new();
         public List<SourceSelection> Replaced { get; } = new();
         public List<AppSettings> SettingsAtReplace { get; } = new();
@@ -245,10 +253,15 @@ public class FloatingMenuServiceTests
     private sealed class FakeTray : ITrayHost
     {
         public List<(string Title, string Text, BalloonIcon Icon)> Balloons { get; } = new();
+        public TaskCompletionSource<(string Title, string Text, BalloonIcon Icon)>? BalloonShown { get; set; }
         public bool IsCreated => true;
         public void Create(nint iconHandle, string tooltip, Func<IReadOnlyList<TrayCommand>> menuProvider) { }
         public void Remove() { }
-        public void ShowBalloon(string title, string text, BalloonIcon icon) => Balloons.Add((title, text, icon));
+        public void ShowBalloon(string title, string text, BalloonIcon icon)
+        {
+            Balloons.Add((title, text, icon));
+            BalloonShown?.TrySetResult((title, text, icon));
+        }
         // Accessor rỗng: fake không bao giờ bắn event — tránh CS0067 mà vẫn đúng hợp đồng ITrayHost.
         public event Action<TrayCommandId>? CommandSelected { add { } remove { } }
         public void Dispose() { }
@@ -284,11 +297,15 @@ public class FloatingMenuServiceTests
         public FloatingMenuService Service { get; }
         public IWallpaperStore? WallpaperStore { get; }
 
-        private Fixture(string dir, TimeSpan? redrawInterval, IWallpaperStore? wallpaperStore)
+        private Fixture(string dir, TimeSpan? redrawInterval, IWallpaperStore? wallpaperStore,
+            Func<string, string>? readText)
         {
             _dir = dir;
             WallpaperStore = wallpaperStore;
-            Settings = new AppSettingsService(Path.Combine(dir, "settings.json"));
+            string path = Path.Combine(dir, "settings.json");
+            Settings = readText is null
+                ? new AppSettingsService(path)
+                : new AppSettingsService(path, File.Exists, readText);
             // Pin vi: the default follows the machine's UI culture and tests must not depend on it — CI
             // runners are en-US, where an unpinned service would label monitors "Monitor N" and break
             // assertions written against the Vietnamese defaults.
@@ -307,13 +324,13 @@ public class FloatingMenuServiceTests
         }
 
         public static Fixture Create(TimeSpan? redrawInterval = null, bool withWallpaperStore = false,
-            IWallpaperStore? wallpaperStore = null)
+            IWallpaperStore? wallpaperStore = null, Func<string, string>? readText = null)
         {
             string dir = Path.Combine(Path.GetTempPath(), "retran-menu-tests", Guid.NewGuid().ToString("N"));
             IWallpaperStore? store = wallpaperStore ?? (withWallpaperStore
                 ? new AppWallpaperStore(Path.Combine(dir, "appearance"))
                 : null);
-            return new Fixture(dir, redrawInterval, store);
+            return new Fixture(dir, redrawInterval, store, readText);
         }
 
         /// <summary>Advances the virtual redraw clock past the default 66 ms window. Đẩy đồng hồ redraw ảo qua cửa sổ 66 ms mặc định.</summary>
@@ -739,6 +756,205 @@ public class FloatingMenuServiceTests
         Assert.Null(fx.Service.LastDrawnState!.ErrorLine);
         Assert.Equal("vi", fx.Service.LastDrawnState.Dst);
         Assert.Empty(fx.Tray.Balloons);
+    }
+
+    [Fact]
+    public async Task QuickSetting_NewerChangeDuringReplacement_IsNotOverwritten()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        AppSettings initial = new("google", "auto", "vi", null);
+        fx.Save(initial);
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.ReplaceException = new RpcException(-32000, "replace failed");
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Service.Start();
+        fx.Advance();
+
+        Task apply = fx.Service.CycleDst(true);
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        fx.Save(initial with { Dst = "ko" });
+        fx.Pipeline.ReplaceRelease.TrySetResult();
+        await apply;
+
+        Assert.Equal("ko", fx.Settings.Load().Dst);
+        Assert.Equal("ko", fx.Service.LastDrawnState!.Dst);
+        Assert.Contains("replace failed", fx.Service.LastDrawnState.ErrorLine!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task QuickSetting_CapturesPreviousAtomically_AgainstCrossSurfaceWrite()
+    {
+        int reads = 0;
+        int readsAtReplace = -1;
+        bool replacementStarted = false;
+        string newerJson = string.Empty;
+        using var fx = Fixture.Create(readText: path =>
+        {
+            int read = Interlocked.Increment(ref reads);
+            // The legacy Load-then-Update path exposes a second read before the replacement starts.
+            // A second surface writes there; the atomic path has no such gap and reaches rollback only
+            // after replacementStarted is true.
+            if (read == 2 && !replacementStarted)
+            {
+                File.WriteAllText(path, newerJson);
+                return File.ReadAllText(path);
+            }
+
+            return File.ReadAllText(path);
+        });
+        AppSettings initial = new("google", "auto", "vi", null);
+        fx.Save(initial);
+        string initialJson = File.ReadAllText(fx.SettingsPath);
+        fx.Save(initial with { Dst = "ja" });
+        newerJson = File.ReadAllText(fx.SettingsPath);
+        File.WriteAllText(fx.SettingsPath, initialJson);
+
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Pipeline.ReplaceException = new RpcException(-32000, "replace failed");
+        fx.Pipeline.SettingsReader = () =>
+        {
+            readsAtReplace = Volatile.Read(ref reads);
+            replacementStarted = true;
+            return fx.Settings.Load();
+        };
+
+        // Keep the menu hidden so the only reads are the quick-update path and its rollback.
+        await fx.Service.CycleDst(true);
+
+        Assert.Equal(1, readsAtReplace);
+        Assert.Equal("en", fx.Pipeline.SettingsAtReplace.Single().Dst);
+        Assert.Equal("vi", fx.Settings.Load().Dst);
+    }
+
+    [Fact]
+    public async Task QuickSetting_ReplaceFailure_RollbackPersistenceFailureIsReported()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        fx.Save(new AppSettings("google", "auto", "vi", null));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.ReplaceException = new RpcException(-32000, "replace failed");
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Service.Start();
+        fx.Advance();
+
+        Task apply = fx.Service.CycleDst(true);
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        File.SetAttributes(fx.SettingsPath, FileAttributes.ReadOnly);
+        try
+        {
+            fx.Pipeline.ReplaceRelease.TrySetResult();
+            await apply;
+        }
+        finally
+        {
+            File.SetAttributes(fx.SettingsPath, FileAttributes.Normal);
+        }
+
+        Assert.Equal("en", fx.Settings.Load().Dst);
+        string error = fx.Service.LastDrawnState!.ErrorLine!;
+        Assert.Contains("replace failed", error, StringComparison.Ordinal);
+        Assert.Contains(fx.L["settings.status.saveFailed"], error, StringComparison.Ordinal);
+        Assert.Equal("en", fx.Service.LastDrawnState.Dst);
+        Assert.Contains(fx.L["settings.status.saveFailed"], fx.Tray.Balloons.Single().Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task QuickSetting_ReplaceCancelled_RollbackPersistenceFailureIsReported()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        fx.Save(new AppSettings("google", "auto", "vi", null));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.ReplaceException = new OperationCanceledException();
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Service.Start();
+        fx.Advance();
+
+        Task apply = fx.Service.CycleDst(true);
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        File.SetAttributes(fx.SettingsPath, FileAttributes.ReadOnly);
+        try
+        {
+            fx.Pipeline.ReplaceRelease.TrySetResult();
+            await apply;
+        }
+        finally
+        {
+            File.SetAttributes(fx.SettingsPath, FileAttributes.Normal);
+        }
+
+        Assert.Equal("en", fx.Settings.Load().Dst);
+        string saveFailed = fx.L["settings.status.saveFailed"];
+        Assert.Equal(saveFailed, fx.Service.LastDrawnState!.ErrorLine);
+        Assert.Equal("en", fx.Service.LastDrawnState.Dst);
+        Assert.Equal(saveFailed, fx.Tray.Balloons.Single().Text);
+    }
+
+    [Fact]
+    public async Task QuickSetting_FireAndForgetRuntimeFailure_IsObservedAndReported()
+    {
+        using var fx = Fixture.Create();
+        fx.Save(new AppSettings("google", "auto", "vi", null));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Tray.BalloonShown = new TaskCompletionSource<(string, string, BalloonIcon)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Service.Start();
+        fx.Advance();
+
+        try
+        {
+            fx.Pipeline.RuntimeException = new InvalidOperationException("runtime failed");
+            fx.Host.RaisePanelClicked(160, 190); // Dst row.
+            var balloon = await fx.Tray.BalloonShown.Task.WaitAsync(
+                TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.Equal(fx.L.Fmt("menu.error.quickSettingFailed", "runtime failed"), balloon.Item2);
+            Assert.Contains("Floating-menu quick setting failed.", fx.Log.Warnings);
+        }
+        finally
+        {
+            fx.Pipeline.RuntimeException = null;
+        }
+    }
+
+    [Fact]
+    public async Task QuickSetting_FireAndForgetRedrawFailure_IsObservedAndReported()
+    {
+        using var fx = Fixture.Create();
+        fx.Save(new AppSettings("google", "auto", "vi", null));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Pipeline.ReplaceException = new OperationCanceledException();
+        int draws = 0;
+        TaskCompletionSource redrawFailed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Tray.BalloonShown = new TaskCompletionSource<(string, string, BalloonIcon)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Service.Start();
+        fx.Advance();
+        fx.Host.OnDrawMenu = _ =>
+        {
+            if (Interlocked.Increment(ref draws) == 2)
+            {
+                redrawFailed.TrySetResult();
+                throw new InvalidOperationException("draw failed");
+            }
+        };
+
+        fx.Host.RaisePanelClicked(160, 190); // Dst row.
+        await redrawFailed.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        var balloon = await fx.Tray.BalloonShown.Task.WaitAsync(
+            TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(fx.L.Fmt("menu.error.quickSettingFailed", "draw failed"), balloon.Item2);
+        Assert.Contains("Floating-menu quick setting failed.", fx.Log.Warnings);
     }
 
     [Fact]

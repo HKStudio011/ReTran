@@ -521,77 +521,91 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         await _quickSettingGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            AppSettings previous;
-            AppSettings updated;
-            bool hasSession;
-            SourceSelection? activeSource = null;
-            lock (_gate)
+            try
             {
-                if (_disposed) return;
-                _errorLine = null;
-                previous = _settings.Load();
-                try
+                AppSettings? previous = null;
+                AppSettings updated;
+                bool hasSession;
+                SourceSelection? activeSource = null;
+                lock (_gate)
                 {
-                    updated = _settings.Update(current => BuildQuickSetting(setting, amount, current));
+                    if (_disposed) return;
+                    _errorLine = null;
+                    try
+                    {
+                        updated = _settings.Update(current =>
+                        {
+                            previous = current;
+                            return BuildQuickSetting(setting, amount, current);
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.LogWarning(ex, "Could not persist floating-menu quick setting.");
+                        SetError(_L["settings.status.saveFailed"]);
+                        return;
+                    }
+
+                    PipelineRuntimeSnapshot runtime = _pipeline.Runtime;
+                    hasSession = runtime.ActiveSource is not null
+                        && runtime.Phase is PipelineRuntimePhase.Ready
+                            or PipelineRuntimePhase.Running
+                            or PipelineRuntimePhase.Paused;
+                    activeSource = runtime.ActiveSource;
                 }
-                catch (Exception ex)
+
+                if (!hasSession)
                 {
-                    _log.LogWarning(ex, "Could not persist floating-menu quick setting.");
-                    SetError(_L["settings.status.saveFailed"]);
+                    lock (_gate)
+                    {
+                        if (_disposed) return;
+                        _errorLine = null;
+                        RequestRedraw();
+                    }
                     return;
                 }
 
-                PipelineRuntimeSnapshot runtime = _pipeline.Runtime;
-                hasSession = runtime.ActiveSource is not null
-                    && runtime.Phase is PipelineRuntimePhase.Ready
-                        or PipelineRuntimePhase.Running
-                        or PipelineRuntimePhase.Paused;
-                activeSource = runtime.ActiveSource;
-            }
+                try
+                {
+                    await _pipeline.ReplaceSourceAsync(activeSource!, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    lock (_gate)
+                    {
+                        if (_disposed) return;
+                        bool rollbackPersisted = RestoreQuickSetting(setting, previous!, updated);
+                        if (rollbackPersisted) _errorLine = null;
+                        else SetError(_L["settings.status.saveFailed"]);
+                        RequestRedraw(force: true);
+                    }
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    _log.LogWarning(ex, "Pipeline quick-setting replacement failed.");
+                    lock (_gate)
+                    {
+                        if (_disposed) return;
+                        bool rollbackPersisted = RestoreQuickSetting(setting, previous!, updated);
+                        string detail = ex.Message;
+                        if (!rollbackPersisted) detail += " " + _L["settings.status.saveFailed"];
+                        SetError(_L.Fmt("deck.error.replaceSource", detail));
+                    }
+                    return;
+                }
 
-            if (!hasSession)
-            {
                 lock (_gate)
                 {
                     if (_disposed) return;
                     _errorLine = null;
                     RequestRedraw();
                 }
-                return;
-            }
-
-            try
-            {
-                await _pipeline.ReplaceSourceAsync(activeSource!, CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                lock (_gate)
-                {
-                    if (_disposed) return;
-                    RestoreQuickSetting(setting, previous, updated);
-                    _errorLine = null;
-                    RequestRedraw(force: true);
-                }
-                return;
             }
             catch (Exception ex)
             {
-                _log.LogWarning(ex, "Pipeline quick-setting replacement failed.");
-                lock (_gate)
-                {
-                    if (_disposed) return;
-                    RestoreQuickSetting(setting, previous, updated);
-                    SetError(_L.Fmt("deck.error.replaceSource", ex.Message));
-                }
-                return;
-            }
-
-            lock (_gate)
-            {
-                if (_disposed) return;
-                _errorLine = null;
-                RequestRedraw();
+                _log.LogWarning(ex, "Floating-menu quick setting failed.");
+                ReportQuickSettingFailure(ex);
             }
         }
         finally
@@ -622,7 +636,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         _ => throw new ArgumentOutOfRangeException(nameof(setting), setting, null)
     };
 
-    private void RestoreQuickSetting(QuickSetting setting, AppSettings previous, AppSettings requested)
+    private bool RestoreQuickSetting(QuickSetting setting, AppSettings previous, AppSettings requested)
     {
         try
         {
@@ -635,10 +649,24 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
                 QuickSetting.MergeLines when current.OcrMergeLines == requested.OcrMergeLines => current with { OcrMergeLines = previous.OcrMergeLines },
                 _ => current
             });
+            return true;
         }
         catch (Exception ex)
         {
             _log.LogWarning(ex, "Could not restore the committed floating-menu quick setting.");
+            return false;
+        }
+    }
+
+    private void ReportQuickSettingFailure(Exception exception)
+    {
+        try
+        {
+            SetError(_L.Fmt("menu.error.quickSettingFailed", exception.Message));
+        }
+        catch (Exception reportException)
+        {
+            _log.LogWarning(reportException, "Floating-menu quick-setting error report failed.");
         }
     }
 

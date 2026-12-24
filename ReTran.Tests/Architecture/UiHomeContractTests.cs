@@ -786,6 +786,65 @@ public class UiHomeContractTests
     }
 
     [Fact]
+    public async Task Home_QuickDst_NewerChangeDuringReplacement_IsNotOverwritten()
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Running, committed);
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.FailNextReplace = true;
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        Task save = fx.InvokeHomeAsync(home, "SaveQuickDst");
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        fx.Settings.Save(fx.Settings.Load() with { Dst = "ko" });
+        fx.Pipeline.ReplaceRelease.TrySetResult();
+        await save;
+
+        Assert.Equal("ko", fx.Settings.Load().Dst);
+        Assert.Equal("ko", await fx.GetFieldAsync<string>(home, "_quickDst"));
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        Assert.Contains("replacement failed",
+            SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError"),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Home_QuickDst_RollbackPersistenceFailureKeepsPersistedValueVisibleAndReportsError()
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.FailNextReplace = true;
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        Task save = fx.InvokeHomeAsync(home, "SaveQuickDst");
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        File.SetAttributes(fx.SettingsPath, FileAttributes.ReadOnly);
+        try
+        {
+            fx.Pipeline.ReplaceRelease.TrySetResult();
+            await save;
+        }
+        finally
+        {
+            File.SetAttributes(fx.SettingsPath, FileAttributes.Normal);
+        }
+
+        Assert.Equal("ja", fx.Settings.Load().Dst);
+        Assert.Equal("ja", await fx.GetFieldAsync<string>(home, "_quickDst"));
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        string error = SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError")!;
+        Assert.Contains("replacement failed", error, StringComparison.Ordinal);
+        Assert.Contains(fx.Localization["settings.status.saveFailed"], error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Home_RuntimeSmoke_PreviewThrottleObsUrlAndFeedReuse()
     {
         await using var fx = new HomeTestHarness();
@@ -963,6 +1022,8 @@ public class UiHomeContractTests
         public SourceSelection? LastSource { get; private set; }
         public SourceSelection? LastAttemptedSource { get; private set; }
         public bool FailNextReplace { get; set; }
+        public TaskCompletionSource? ReplaceStarted { get; set; }
+        public TaskCompletionSource? ReplaceRelease { get; set; }
         public int StartCalls { get; private set; }
         public int StartCoreCalls { get; private set; }
         public int RunCalls { get; private set; }
@@ -1031,11 +1092,13 @@ public class UiHomeContractTests
             return Task.CompletedTask;
         }
 
-        public Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct)
+        public async Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct)
         {
             ReplaceCalls++;
             RequireSession();
             LastAttemptedSource = source;
+            ReplaceStarted?.TrySetResult();
+            if (ReplaceRelease is { } release) await release.Task;
             if (FailNextReplace)
             {
                 FailNextReplace = false;
@@ -1043,7 +1106,6 @@ public class UiHomeContractTests
             }
             LastSource = source;
             SetPhase(Phase, source);
-            return Task.CompletedTask;
         }
 
         public Task StopAsync(CancellationToken ct)
