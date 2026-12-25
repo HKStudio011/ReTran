@@ -130,6 +130,9 @@ internal sealed class RuntimeSmokeControl : IDisposable
                 case "updateCancel":
                     await CancelUpdateAsync();
                     break;
+                case "toast":
+                    ShowToast(root);
+                    break;
                 case "snapshot":
                     break;
                 default:
@@ -170,6 +173,14 @@ internal sealed class RuntimeSmokeControl : IDisposable
             _updateTask = null;
         }
         if (task is not null) await task;
+    }
+
+    private void ShowToast(JsonElement root)
+    {
+        if (_services is null)
+            throw new InvalidOperationException("The runtime-smoke controller is not started.");
+        string message = ReadString(root, "message") ?? "Runtime smoke error";
+        _services.GetRequiredService<ToastService>().Show(message, ToastSeverity.Error);
     }
 
     private async Task WriteResponseAsync(string directory, string id, bool ok, string? error)

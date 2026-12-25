@@ -974,6 +974,8 @@ body { background: var(--rt-page); }
   gap: 8px;
   justify-items: end;
   pointer-events: none;
+  font-family: var(--rt-ui);
+  -webkit-font-smoothing: antialiased;
 }
 
 .rt-toast {

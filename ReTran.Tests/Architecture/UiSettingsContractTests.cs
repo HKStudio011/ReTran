@@ -311,6 +311,8 @@ public class UiSettingsContractTests
         string toastRule = CssRule(css, "rt-toast");
         Assert.Contains("z-index:var(--rt-z-toasts)", toastStackRule);
         Assert.Contains("pointer-events:none", toastStackRule);
+        Assert.Contains("font-family:var(--rt-ui)", toastStackRule);
+        Assert.Contains("-webkit-font-smoothing:antialiased", toastStackRule);
         Assert.Contains("pointer-events:auto", toastRule);
     }
 

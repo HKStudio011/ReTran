@@ -136,6 +136,10 @@ test('settings modal uses the generated 45 priority layer', async () => {
     await runBrowserContract('settings-priority');
 });
 
+test('root toast stack keeps the app font and passive pointer policy', async () => {
+    await runBrowserContract('toast-typography');
+});
+
 test('settings modal suppresses transition and animation under reduced motion', async () => {
     await runBrowserContract('reduced-motion', { reducedMotion: true });
 });

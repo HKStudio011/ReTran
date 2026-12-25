@@ -5,9 +5,10 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
-const evidence = 'C:\\Evidence';
-const appDirectory = 'C:\\ReTranApp';
-const profileRoot = 'C:\\Users\\WDAGUtilityAccount\\AppData\\Local\\ReTran';
+const evidence = process.env.RETRAN_SMOKE_EVIDENCE ?? 'C:\\Evidence';
+const appDirectory = process.env.RETRAN_SMOKE_APP ?? 'C:\\ReTranApp';
+const profileRoot = process.env.RETRAN_SMOKE_PROFILE ?? 'C:\\Users\\WDAGUtilityAccount\\AppData\\Local\\ReTran';
+const webViewRoot = process.env.RETRAN_SMOKE_WEBVIEW_ROOT ?? 'C:\\Users\\WDAGUtilityAccount\\AppData\\Local\\ReTranTask20';
 const settingsPath = path.join(profileRoot, 'settings.json');
 const appPath = path.join(appDirectory, 'ReTran.App.exe');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -188,7 +189,7 @@ async function startSession(name, initialControl, initialSettings = {}) {
 
   const controlPath = path.join(directory, 'control.json');
   await writeJson(controlPath, { currentVersion: '0.4.0.0', setup: 'complete', ...initialControl });
-  const webViewProfile = path.join('C:\\Users\\WDAGUtilityAccount\\AppData\\Local\\ReTranTask20', `WebView2-${name}`);
+  const webViewProfile = path.join(webViewRoot, `WebView2-${name}`);
   await fs.rm(webViewProfile, { recursive: true, force: true });
   const stdout = await fs.open(path.join(directory, 'app-stdout.log'), 'w');
   const stderr = await fs.open(path.join(directory, 'app-stderr.log'), 'w');
@@ -532,6 +533,138 @@ async function markSeenFailure(session) {
   await expectNoWhatsNew(session, 'successful retry prevents another auto-show');
 }
 
+async function pressEscape(cdp) {
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    key: 'Escape',
+    code: 'Escape',
+    windowsVirtualKeyCode: 27,
+    nativeVirtualKeyCode: 27,
+  });
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'Escape',
+    code: 'Escape',
+    windowsVirtualKeyCode: 27,
+    nativeVirtualKeyCode: 27,
+  });
+  await delay(100);
+}
+
+async function toastAbove(session, name, layerExpression, expectedLayerZ) {
+  const message = `T012 ${name} ${Date.now()}`;
+  await session.control('toast', { message });
+  await waitFor(async () => (await dom(session.cdp)).toasts
+    .some(toast => toast.class.includes('err') && toast.text === message),
+  `${session.name} ${name} error toast`);
+  const state = await session.cdp.eval(`(() => {
+    const stack = document.querySelector('.rt-toasts');
+    const toast = [...document.querySelectorAll('.rt-toast.err')]
+      .find(element => element.innerText.trim() === ${JSON.stringify(message)});
+    const layer = ${layerExpression};
+    if (!stack || !toast || !layer) return null;
+    const rect = toast.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    const stackStyle = getComputedStyle(stack);
+    const toastStyle = getComputedStyle(toast);
+    const layerStyle = getComputedStyle(layer);
+    const active = document.activeElement;
+    return {
+      layerZ: Number(layerStyle.zIndex),
+      stackZ: Number(stackStyle.zIndex),
+      hit: hit ? { tag: hit.tagName, class: hit.className, text: (hit.innerText || '').trim().slice(0, 80) } : null,
+      hitIsToast: hit === toast || toast.contains(hit),
+      stackFont: stackStyle.fontFamily,
+      toastFont: toastStyle.fontFamily,
+      stackSmoothing: stackStyle.getPropertyValue('-webkit-font-smoothing'),
+      toastSmoothing: toastStyle.getPropertyValue('-webkit-font-smoothing'),
+      stackPointer: stackStyle.pointerEvents,
+      toastPointer: toastStyle.pointerEvents,
+      active: active ? {
+        tag: active.tagName,
+        id: active.id,
+        class: active.className,
+        runtimeFocus: active.getAttribute?.('data-runtime-focus'),
+      } : null,
+      activeInToast: !!(active && stack.contains(active)),
+    };
+  })()`);
+  check(session, `${name}: toast remains above layer with app typography and passive stack`,
+    state
+      && state.stackZ === 100
+      && state.layerZ === expectedLayerZ
+      && state.stackZ > state.layerZ
+      && state.hitIsToast
+      && state.stackFont.includes('Be Vietnam Pro')
+      && state.toastFont.includes('Be Vietnam Pro')
+      && state.stackSmoothing === 'antialiased'
+      && state.toastSmoothing === 'antialiased'
+      && state.stackPointer === 'none'
+      && state.toastPointer === 'auto'
+      && !state.activeInToast,
+    state);
+}
+
+async function toastStack(session) {
+  await expectNoWhatsNew(session, 'toast stack starts without auto dialog');
+
+  await openSettings(session, 'system');
+  await toastAbove(session, 'Settings', selector('.rt-settings-modal'), 45);
+  await pressEscape(session.cdp);
+  await waitFor(async () => !(await dom(session.cdp)).settings, `${session.name} Settings Escape`);
+  let state = await dom(session.cdp);
+  check(session, 'Settings Escape restores trigger focus',
+    state.active?.runtimeFocus === 'settings-trigger', state.active);
+
+  await click(session.cdp, `document.querySelectorAll('.rt-top-right .rt-btn-ghost')[0]`);
+  await waitFor(async () => (await dom(session.cdp)).profiles, `${session.name} Profiles open`);
+  const profilesFocusBeforeToast = await session.cdp.eval(`(() => {
+    const active = document.activeElement;
+    if (!active) return false;
+    active.setAttribute('data-runtime-focus', 'profiles-before-toast');
+    return true;
+  })()`);
+  check(session, 'Profiles has an active element before the toast', profilesFocusBeforeToast);
+  await toastAbove(session, 'Profiles', selector('#profiles-sheet'), 50);
+  state = await dom(session.cdp);
+  check(session, 'Profiles toast does not steal focus',
+    state.active?.runtimeFocus === 'profiles-before-toast' && !state.activeInToast, state.active);
+  await session.cdp.eval(`document.querySelector('#profiles-sheet')?.focus()`);
+  await waitFor(async () => (await dom(session.cdp)).active?.id === 'profiles-sheet',
+    `${session.name} Profiles sheet focus for Escape`);
+  await pressEscape(session.cdp);
+  await waitFor(async () => !(await dom(session.cdp)).profiles, `${session.name} Profiles Escape`);
+  state = await dom(session.cdp);
+  check(session, 'Profiles Escape closes the sheet without toast focus',
+    !state.profiles && !(state.active?.class ?? '').split(' ').includes('rt-toast'), state.active);
+
+  await openSettings(session, 'system');
+  await click(session.cdp, selector('[data-whats-new-action="manual"]'));
+  await expectWhatsNew(session);
+  await toastAbove(session, "What's New", selector('.rt-whats-new-backdrop'), 45);
+  await pressEscape(session.cdp);
+  await waitFor(async () => !(await dom(session.cdp)).whatsNew, `${session.name} What's New Escape`);
+  state = await dom(session.cdp);
+  check(session, "What's New Escape leaves focus outside dialog",
+    state.active?.class !== 'rt-whats-new', state.active);
+
+  await session.control('set', { llmStartupVisible: true });
+  await waitFor(async () => (await dom(session.cdp)).llm, `${session.name} LLM startup`);
+  await toastAbove(session, 'LLM', selector('.rt-llm-startup-backdrop'), 65);
+  await session.control('set', { llmStartupVisible: false });
+
+  await session.control('set', { setup: 'active' });
+  await waitFor(async () => (await dom(session.cdp)).setup, `${session.name} Setup`);
+  await toastAbove(session, 'Setup', `document.querySelector('.rt-setup-modal')?.parentElement`, 60);
+  await session.control('set', { setup: 'complete' });
+
+  await session.control('updateStart');
+  await waitFor(async () => (await dom(session.cdp)).update, `${session.name} Update`);
+  await toastAbove(session, 'Update', selector('.z-50'), 50);
+  await click(session.cdp, byText('[role="dialog"] button', ['Cancel', 'Hủy']));
+  await waitFor(async () => !(await dom(session.cdp)).update, `${session.name} Update cancel`);
+}
+
 const scenarios = [
   ['fresh-complete', freshComplete, { setup: 'active' }, {}],
   ['fresh-skip', freshSkip, { setup: 'failed' }, {}],
@@ -540,6 +673,7 @@ const scenarios = [
   ['suppression', suppression, { captureRunning: true }, {}],
   ['manual-capture', manualDuringCapture, { captureRunning: true }, { lastSeenWhatsNewVersion: '0.4.0.0' }],
   ['mark-seen-retry', markSeenFailure, {}, {}],
+  ['toast-stack', toastStack, {}, { lastSeenWhatsNewVersion: '0.4.0.0' }],
 ];
 
 const scenarioFilter = existsSync(path.join(evidence, 'scenario-filter.txt'))
@@ -606,8 +740,8 @@ const summary = {
 const report = {
   ok: results.every(result => result.passed) && external.length === 0 && releaseNotes.length === 0
     && cleanupFailures.length === 0,
-  runtime: 'Real ReTran.App MAUI Blazor Hybrid + WebView2 in Windows Sandbox; production MainLayout/modals/facades/settings JSON; opt-in local state providers only',
-  constraints: 'Networking disabled; no screenshots or image files opened; DOM/CDP/focus/network/settings/process text only',
+  runtime: 'Real ReTran.App MAUI Blazor Hybrid + WebView2; production MainLayout/modals/facades/settings JSON; opt-in local state providers only',
+  constraints: 'No screenshots or image files opened; DOM/CDP/focus/network/settings/process text only',
   summary,
   scenarios: results,
 };
