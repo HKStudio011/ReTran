@@ -92,16 +92,6 @@
 
     @* Start local LLM từ Home hoặc floating menu đều đi qua cùng concrete controller. *@
     <LlmStartupModal Pipeline="Pipeline" />
-
-    @* Toast stack: fixed góc dưới phải, z-index cao để nổi trên nội dung *@
-    <div class="rt-toasts" aria-live="polite">
-        @foreach (var toast in _toasts)
-        {
-            <div class="rt-toast @(toast.Severity == ToastSeverity.Error ? "err" : "")" @key="toast.Id">
-                @toast.Message
-            </div>
-        }
-    </div>
 </div>
 
 <SettingsModal Open="_settingsOpen"
@@ -136,6 +126,16 @@
         <ProfilesPanel @key="_profilesGeneration" />
     </div>
 </aside>
+
+@* Toast stack: root-level sibling keeps the fixed stack above every shell stacking context. *@
+<div class="rt-toasts" aria-live="polite">
+    @foreach (var toast in _toasts)
+    {
+        <div class="rt-toast @(toast.Severity == ToastSeverity.Error ? "err" : "")" @key="toast.Id">
+            @toast.Message
+        </div>
+    }
+</div>
 
 @code {
     private readonly List<ToastItem> _toasts = [];

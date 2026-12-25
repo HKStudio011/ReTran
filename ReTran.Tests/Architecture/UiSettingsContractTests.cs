@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
@@ -214,6 +215,103 @@ public class UiSettingsContractTests
         Assert.True(settingsZ < updateZ && updateZ < setupZ && setupZ < llmZ,
             $"Unexpected production priority: Settings={settingsZ}, Update={updateZ}, Setup={setupZ}, LLM={llmZ}.");
         Assert.Matches(@"@media\s*\(prefers-reduced-motion:\s*reduce\)", css);
+    }
+
+    [Fact]
+    public async Task SettingsShell_RootToastStack_OutranksEveryShellLayerAndStaysPassive()
+    {
+        await using var fx = new SettingsTestHarness();
+        fx.Updates.UpdateInProgress = true;
+        fx.Setup.Step = SetupStep.Checking;
+        fx.Setup.NeedsSetupResult = true;
+        fx.Pipeline.LlmStartup = new LlmStartupInfo(
+            0, "stacking-fixture.gguf", "loading", null, null, null, false, null)
+        {
+            Generation = 102,
+        };
+        fx.Navigation.SetCurrentLocation("http://localhost/?settings=translation");
+
+        MainLayout layout = await fx.RenderLayoutAsync();
+        string html = await fx.RenderLayoutHtmlAsync();
+        string css = await File.ReadAllTextAsync(Path.Combine(
+            FindRepositoryRoot(), "ReTran.UI", "wwwroot", "build", "assets", "styles.css"),
+            TestContext.Current.CancellationToken);
+
+        fx.Toast.Show("stacking regression", ToastSeverity.Error);
+        await fx.WaitUntilAsync(() =>
+            SettingsModalContract.GetPrivateField<List<ToastItem>>(layout, "_toasts").Count == 1);
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokePrivate(layout, "StateHasChanged"));
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(layout);
+        RequireElementFrame(
+            frames, attributes => SettingsModalContract.HasClass(attributes, "rt-app"), ".rt-app");
+        RenderedElementFrame toastStack = RequireElementFrame(
+            frames, attributes => SettingsModalContract.HasClass(attributes, "rt-toasts"), ".rt-toasts");
+        RenderedElementFrame toast = RequireElementFrame(
+            frames, attributes => SettingsModalContract.HasClass(attributes, "rt-toast"), ".rt-toast");
+        RenderedElementFrame profilesSheet = RequireElementFrame(
+            frames, attributes => Equals(attributes.GetValueOrDefault("id"), "profiles-sheet"),
+            "#profiles-sheet");
+        int settingsIndex = RequireComponentIndex(frames, typeof(SettingsModal));
+        int whatsNewIndex = RequireComponentIndex(frames, typeof(WhatsNewModal));
+
+        int toastMarkupIndex = RequireSingleMarkup(
+            html, "class=\"rt-toasts\" aria-live=\"polite\"", "root toast stack");
+        int profilesSheetCloseIndex = html.IndexOf("</aside>", StringComparison.Ordinal);
+        int rootAppCloseIndex = RequireRootAppCloseIndex(html);
+        Assert.True(profilesSheetCloseIndex >= 0, "Actual Profiles sheet markup was not rendered.");
+        Assert.True(toastMarkupIndex > profilesSheetCloseIndex,
+            "The toast stack must render after the Profiles sheet markup.");
+        Assert.True(toastMarkupIndex > rootAppCloseIndex,
+            "The toast stack must render outside .rt-app.");
+        Assert.True(toastStack.Index > Math.Max(
+            profilesSheet.Index,
+            Math.Max(settingsIndex, whatsNewIndex)),
+            "The toast stack must be a render-tree sibling after Settings/Profiles/What's New.");
+        Assert.Equal("div", toastStack.Frame.ElementName);
+        Assert.Equal("polite", toastStack.Attributes.GetValueOrDefault("aria-live")?.ToString());
+        Assert.False(toastStack.Attributes.ContainsKey("tabindex"));
+        Assert.False(toastStack.Attributes.ContainsKey("autofocus"));
+        Assert.Equal("div", toast.Frame.ElementName);
+        Assert.False(toast.Attributes.ContainsKey("tabindex"));
+        Assert.True(SettingsModalContract.HasClass(toast.Attributes, "err"));
+
+        const string updateMarkup = "class=\"fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4\"";
+        const string setupMarkup = "class=\"fixed inset-0 flex items-center justify-center bg-black/50 p-4\" style=\"z-index: 60;\"";
+        RequireSingleMarkup(html, updateMarkup, "UpdateModal");
+        RequireSingleMarkup(html, setupMarkup, "SetupModal");
+        Match updateClass = Regex.Match(updateMarkup, @"(?<![\w-])z-(?<value>\d+)(?![\w-])");
+        Match setupStyle = Regex.Match(setupMarkup, @"z-index:\s*(?<value>\d+)");
+        Assert.True(updateClass.Success && setupStyle.Success);
+        int updateZ = int.Parse(updateClass.Groups["value"].Value);
+        int setupZ = int.Parse(setupStyle.Groups["value"].Value);
+        int profilesBackdropZ = CssZIndex(css, "rt-backdrop");
+        int profilesSheetZ = CssZIndex(css, "rt-sheet");
+        int settingsZ = CssZIndex(css, "rt-settings-modal");
+        int whatsNewZ = CssZIndex(css, "rt-whats-new-backdrop");
+        int llmZ = CssZIndex(css, "rt-llm-startup-backdrop");
+        int toastZ = CssZIndex(css, "rt-toasts");
+        int[] shellZ =
+        [
+            profilesBackdropZ, settingsZ, whatsNewZ, updateZ, profilesSheetZ, setupZ, llmZ,
+        ];
+
+        Assert.Equal(100, toastZ);
+        Assert.True(toastZ > shellZ.Max(),
+            $"Toast z-index {toastZ} must exceed every shell layer: {string.Join(", ", shellZ)}.");
+        Assert.True(profilesBackdropZ < settingsZ
+            && settingsZ < updateZ
+            && updateZ < setupZ
+            && setupZ < llmZ,
+            $"Unexpected shell priority: Profiles={profilesBackdropZ}/{profilesSheetZ}, Settings={settingsZ}, What's New={whatsNewZ}, Update={updateZ}, Setup={setupZ}, LLM={llmZ}.");
+        Assert.Equal(profilesSheetZ, updateZ);
+
+        string toastStackRule = CssRule(css, "rt-toasts");
+        string toastRule = CssRule(css, "rt-toast");
+        Assert.Contains("z-index:var(--rt-z-toasts)", toastStackRule);
+        Assert.Contains("pointer-events:none", toastStackRule);
+        Assert.Contains("pointer-events:auto", toastRule);
     }
 
     [Theory]
@@ -1929,14 +2027,102 @@ public class UiSettingsContractTests
         return index;
     }
 
+    private static int RequireRootAppCloseIndex(string html)
+    {
+        int appOpenIndex = html.IndexOf("class=\"rt-app", StringComparison.Ordinal);
+        Assert.True(appOpenIndex >= 0, "Actual MainLayout markup did not render .rt-app.");
+        int scanStartIndex = html.IndexOf('>', appOpenIndex) + 1;
+        int depth = 1;
+        foreach (Match match in Regex.Matches(
+            html,
+            "<div\\b[^>]*>|</div>",
+            RegexOptions.IgnoreCase))
+        {
+            if (match.Index < scanStartIndex)
+                continue;
+
+            if (match.Value[1] == '/')
+            {
+                depth--;
+                if (depth == 0)
+                    return match.Index;
+            }
+            else
+            {
+                depth++;
+            }
+        }
+
+        Assert.Fail("Actual .rt-app markup was not closed before the root shell siblings.");
+        throw new InvalidOperationException(".rt-app was not closed.");
+    }
+
+    private static RenderedElementFrame RequireElementFrame(
+        RenderTreeFrame[] frames,
+        Func<IReadOnlyDictionary<string, object?>, bool> predicate,
+        string description)
+    {
+        for (int index = 0; index < frames.Length; index++)
+        {
+            if (frames[index].FrameType != RenderTreeFrameType.Element)
+                continue;
+
+            var attributes = new Dictionary<string, object?>(StringComparer.Ordinal);
+            for (int attributeIndex = index + 1;
+                 attributeIndex < frames.Length &&
+                 frames[attributeIndex].FrameType == RenderTreeFrameType.Attribute;
+                 attributeIndex++)
+            {
+                attributes[frames[attributeIndex].AttributeName] =
+                    frames[attributeIndex].AttributeValue;
+            }
+
+            if (predicate(attributes))
+                return new RenderedElementFrame(index, frames[index], attributes);
+        }
+
+        Assert.Fail($"Actual MainLayout markup did not render {description}.");
+        throw new InvalidOperationException(description);
+    }
+
+    private static int RequireComponentIndex(RenderTreeFrame[] frames, Type componentType)
+    {
+        int index = Array.FindIndex(frames, frame =>
+            frame.FrameType == RenderTreeFrameType.Component &&
+            frame.ComponentType == componentType);
+        Assert.True(index >= 0, $"Actual MainLayout markup did not render {componentType.Name}.");
+        return index;
+    }
+
     private static int CssZIndex(string css, string selector)
     {
         Match match = Regex.Match(css,
-            $@"\.{Regex.Escape(selector)}\{{[^}}]*\bz-index:(?<value>\d+)",
+            $@"\.{Regex.Escape(selector)}\{{[^}}]*\bz-index:(?<value>var\(--[\w-]+\)|\d+)",
             RegexOptions.CultureInvariant);
         Assert.True(match.Success, $"Generated CSS has no z-index rule for .{selector}.");
-        return int.Parse(match.Groups["value"].Value);
+        string value = match.Groups["value"].Value;
+        if (!value.StartsWith("var(", StringComparison.Ordinal))
+            return int.Parse(value, CultureInfo.InvariantCulture);
+
+        Match token = Regex.Match(value, @"var\((?<token>--[\w-]+)\)");
+        Assert.True(token.Success, $"Generated CSS z-index does not name a token: {value}.");
+        Match declaration = Regex.Match(css,
+            $"{Regex.Escape(token.Groups["token"].Value)}:\\s*(?<value>\\d+)");
+        Assert.True(declaration.Success, $"Generated CSS has no declaration for {token.Groups["token"].Value}.");
+        return int.Parse(declaration.Groups["value"].Value, CultureInfo.InvariantCulture);
     }
+
+    private static string CssRule(string css, string selector)
+    {
+        Match match = Regex.Match(css, $@"\.{Regex.Escape(selector)}\{{[^}}]*\}}");
+        Assert.True(match.Success, $"Generated CSS has no rule for .{selector}.");
+        return match.Value;
+    }
+
+    private sealed record RenderedElementFrame(
+        int Index,
+        RenderTreeFrame Frame,
+        IReadOnlyDictionary<string, object?> Attributes);
 
     private static SettingsComponentFrame RequireWhatsNew(MainLayout layout, bool open)
     {

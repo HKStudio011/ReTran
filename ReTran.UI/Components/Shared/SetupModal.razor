@@ -68,8 +68,8 @@
     </style>
 
     @* z-index 60 inline (lớn hơn z-50 của .rt-sheet): settings sheet đứng sau trong DOM nên với cùng
-       z-index nó sẽ phủ lên modal — nút "Chạy lại setup" phải để wizard hiện trên sheet. Toasts (z-70)
-       vẫn nổi trên cùng. *@
+       z-index nó sẽ phủ lên modal — nút "Chạy lại setup" phải để wizard hiện trên sheet. Root-level
+       toasts dùng --rt-z-toasts (100) nên vẫn nổi trên cùng. *@
     <LoggingErrorBoundary>
         <div class="fixed inset-0 flex items-center justify-center bg-black/50 p-4" style="z-index: 60;">
         @* max-height + overflow-y trên KHUNG dialog (BA 17-11: màn bước 4 có 2 nhóm × 6 dòng + hint +
@@ -388,7 +388,7 @@
     @if (_showSkipConfirm)
     {
         @* Popup xác nhận của nút "Bỏ qua" (spec 2026-11-13): lớp phủ TRÊN modal (z 61 > 60, dưới
-           toasts 70). [Thoát ReTran] = hành vi Skip cũ; [Bỏ qua thiết lập] = ẩn wizard + mở gate cho
+           root toasts 100). [Thoát ReTran] = hành vi Skip cũ; [Bỏ qua thiết lập] = ẩn wizard + mở gate cho
            phiên này; [Quay lại] = đóng popup. *@
         <div class="fixed inset-0 flex items-center justify-center bg-black/50 p-4" style="z-index: 61;">
             <div role="dialog" aria-modal="true" aria-label="@(L["setup.skipConfirm.message"])"

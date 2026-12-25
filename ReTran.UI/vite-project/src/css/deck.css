@@ -27,6 +27,16 @@
   --rt-r3: 12px;
   --rt-pad: 20px;
   --rt-gap: 16px;
+
+  /* Shell stacking, low to high: Profiles backdrop 40; Settings/What's New 45;
+     Update/Profiles sheet 50; Setup 60; LLM startup 65; root toasts 100.
+     Update and Setup own their component-level values; keep them in this order. */
+  --rt-z-profiles-backdrop: 40;
+  --rt-z-settings: 45;
+  --rt-z-profiles: 50;
+  --rt-z-llm: 65;
+  --rt-z-toasts: 100;
+
   color-scheme: dark;
 }
 
@@ -669,7 +679,7 @@ body { background: var(--rt-page); }
 .rt-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 40;
+  z-index: var(--rt-z-profiles-backdrop);
   background: rgba(2, 7, 8, .55);
   backdrop-filter: blur(2px);
   opacity: 0;
@@ -681,7 +691,7 @@ body { background: var(--rt-page); }
 
 .rt-sheet {
   position: fixed;
-  z-index: 50;
+  z-index: var(--rt-z-profiles);
   top: 0;
   right: 0;
   height: 100%;
@@ -796,7 +806,7 @@ body { background: var(--rt-page); }
 /* ---------- centered settings modal ---------- */
 .rt-settings-modal {
   position: fixed;
-  z-index: 45;
+  z-index: var(--rt-z-settings);
   top: 50%;
   left: 50%;
   width: min(960px, calc(100vw - 48px));
@@ -893,7 +903,7 @@ body { background: var(--rt-page); }
 .rt-whats-new-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 45;
+  z-index: var(--rt-z-settings);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -959,13 +969,15 @@ body { background: var(--rt-page); }
   position: fixed;
   right: 20px;
   bottom: 44px;
-  z-index: 70;
+  z-index: var(--rt-z-toasts);
   display: grid;
   gap: 8px;
   justify-items: end;
+  pointer-events: none;
 }
 
 .rt-toast {
+  pointer-events: auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -993,7 +1005,7 @@ body { background: var(--rt-page); }
 .rt-llm-startup-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 65;
+  z-index: var(--rt-z-llm);
   display: flex;
   align-items: center;
   justify-content: center;
