@@ -210,6 +210,35 @@ public class UiProfileAdapterTests
     }
 
     [Fact]
+    public async Task ProfilesPanel_ActionFailure_ReportsThroughErrorToast()
+    {
+        I18nService localization = new I18nService();
+        localization.Set("en");
+        var toast = new ToastService();
+        List<ToastItem> toasts = [];
+        toast.ToastAdded += toasts.Add;
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(localization);
+        services.AddSingleton(toast);
+        services.AddSingleton<IProfileStore>(new UnavailableProfileStore());
+        services.AddSingleton<IProfileFileAdapter>(new FailingProfileFileAdapter("disk on fire"));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        using var renderer = new ProfileTestRenderer(
+            provider, provider.GetRequiredService<ILoggerFactory>());
+        ProfilesPanel panel = await renderer.RenderAsync<ProfilesPanel>();
+        await WaitUntilAsync<bool>(renderer, panel, "_loadFailed", failed => failed);
+
+        await InvokePanelAsync(renderer, panel, "ExportAsync");
+
+        ToastItem failure = Assert.Single(toasts);
+        Assert.Equal(ToastSeverity.Error, failure.Severity);
+        Assert.Equal(
+            localization.Fmt("profiles.actionFailed", "disk on fire"),
+            failure.Message);
+    }
+
+    [Fact]
     public void ProfilesPanel_Css_UsesDeckTokensAndNarrowViewportRules()
     {
         string css = File.ReadAllText(Path.Combine(
@@ -428,6 +457,50 @@ public class UiProfileAdapterTests
         }
 
         throw new DirectoryNotFoundException("Could not find the ReTran solution above the test output.");
+    }
+
+    private sealed class UnavailableProfileStore : IProfileStore
+    {
+        public Task<IReadOnlyList<ProfileContextInfo>> GetContextsAsync(CancellationToken ct) =>
+            FailAsync<IReadOnlyList<ProfileContextInfo>>("store unavailable");
+
+        public Task<IReadOnlyList<ProfileEntryInfo>> GetEntriesAsync(
+            string context, string? search, int limit, CancellationToken ct) =>
+            FailAsync<IReadOnlyList<ProfileEntryInfo>>("store unavailable");
+
+        public Task<bool> UpdateEntryAsync(
+            string context, string text, string src, string dst, string translated, CancellationToken ct) =>
+            FailAsync<bool>("store unavailable");
+
+        public Task<bool> DeleteEntryAsync(
+            string context, string text, string src, string dst, CancellationToken ct) =>
+            FailAsync<bool>("store unavailable");
+
+        public Task<int> DeleteContextAsync(string context, CancellationToken ct) =>
+            FailAsync<int>("store unavailable");
+
+        public Task ExportAsync(Stream output, string? context, CancellationToken ct) =>
+            Task.FromException(new InvalidOperationException("store unavailable"));
+
+        public Task<ProfileImportResult> ImportAsync(Stream input, CancellationToken ct) =>
+            FailAsync<ProfileImportResult>("store unavailable");
+
+        private static Task<T> FailAsync<T>(string message) =>
+            Task.FromException<T>(new InvalidOperationException(message));
+    }
+
+    private sealed class FailingProfileFileAdapter(string message) : IProfileFileAdapter
+    {
+        public Task<Stream?> PickImportJsonAsync(string pickerTitle, CancellationToken ct) =>
+            Task.FromResult<Stream?>(null);
+
+        public Task<string> WriteExportAsync(
+            string suggestedFileName,
+            Func<Stream, CancellationToken, Task> writeAsync,
+            CancellationToken ct) =>
+            Task.FromException<string>(new IOException(message));
+
+        public void OpenExportFolder(string exportPath) { }
     }
 
 #pragma warning disable BL0006 // Test-only renderer for real component lifecycle and event dispatch.
