@@ -8,7 +8,7 @@ description: "Canonical task tracker for Runtime Control và Result Experience"
 
 **Execution rule:** This file is the only checkbox tracker. Each task's exact files, interfaces, RED/GREEN commands, review and commit steps live in the linked release plan. Do not create a competing Superpowers plan.
 
-**Current status:** Implementation and task verification complete (T001–T014); final whole-branch review pending. T032 from feature 005 remains open and out of scope.
+**Current status:** Implementation and task verification complete (T001–T014); final whole-branch review completed with all pre-merge findings addressed at HEAD `8f4402c`. T032 from feature 005 remains open and out of scope.
 
 ## Release 1 — Runtime lifecycle và session replacement
 
