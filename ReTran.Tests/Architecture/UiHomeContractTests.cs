@@ -380,6 +380,24 @@ public class UiHomeContractTests
     }
 
     [Fact]
+    public async Task Home_NoPreview_RendersExactlyOnePrimaryAction()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Stopped, null);
+        Home home = await fx.RenderHomeAsync();
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(home);
+        IReadOnlyList<SettingsElementFrame> primaryActions = SettingsModalContract.FindElements(
+            frames,
+            attributes => Equals(attributes.GetValueOrDefault("aria-label")?.ToString(),
+                            fx.Localization["home.control.start"]) &&
+                        attributes.ContainsKey("onclick"));
+
+        SettingsElementFrame primary = Assert.Single(primaryActions);
+        Assert.Equal("primary", primary.Attributes["data-home-control"]?.ToString());
+    }
+
+    [Fact]
     public async Task Home_PrimaryControl_FollowsSharedRuntimePhase()
     {
         await using var fx = new HomeTestHarness();
