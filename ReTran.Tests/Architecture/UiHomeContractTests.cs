@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Components.RenderTree;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using ReTran_App;
 using ReTran_App.Components.Pages;
 using ReTran_App.Core;
@@ -15,6 +16,7 @@ using ReTran_App.Services.FloatingMenu;
 using ReTran_App.Services.OverlayFeed;
 using ReTran_App.Services.OverlayWindow;
 using ReTran_App.Services.Setup;
+using ReTran_App.Services.Tray;
 using Dispatcher = Microsoft.AspNetCore.Components.Dispatcher;
 using OcrModelInfo = ReTran_App.Core.OcrModelInfo;
 
@@ -169,6 +171,7 @@ public class UiHomeContractTests
                 typeof(IHookConsentService).FullName,
                 typeof(IPreviewState).FullName, typeof(IRunStats).FullName,
                 typeof(ISetupUi).FullName, typeof(JsInteropService).FullName, typeof(ToastService).FullName,
+                typeof(SourceSelectionCoordinator).FullName,
             }.Order().ToArray(),
             injectedTypes);
         Assert.All(injected, property =>
@@ -197,6 +200,9 @@ public class UiHomeContractTests
         Assert.Same(settings, provider.GetRequiredService<IAppSettingsStore>());
         Assert.Same(setup, provider.GetRequiredService<ISetupUi>());
         Assert.Same(overlay, provider.GetRequiredService<IOverlayToggle>());
+        Assert.Same(
+            provider.GetRequiredService<SourceSelectionCoordinator>(),
+            provider.GetRequiredService<SourceSelectionCoordinator>());
 
         Type[] contracts =
         [
@@ -491,6 +497,63 @@ public class UiHomeContractTests
         Assert.Equal("0x10", settings.SourceHwnd);
         Assert.Equal(1, fx.Pipeline.ReplaceCalls);
         Assert.Equal(new SourceSelection(true, 0, "0x10"), fx.Pipeline.LastSource);
+    }
+
+    [Fact]
+    public async Task HomeAndFloatingMenu_SourceReplacement_AreSerialized()
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.SecondReplaceStarted = new TaskCompletionSource<SourceSelection>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task homeTask = fx.InvokeHomeAsync(home, "SetSourceKind", "window");
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(
+            TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        FakeMenuHost menuHost = new();
+        PreviewState preview = new();
+        OverlayState overlay = new();
+        using RunStats stats = new(preview, overlay, fx.Pipeline, now: () => 0);
+        using FloatingMenuService menu = new(
+            fx.Settings,
+            fx.SourceSelections,
+            fx.Overlay,
+            fx.Pipeline,
+            menuHost,
+            new AppNotifier(
+                new ToastService(),
+                new FakeTray(),
+                windowVisible: () => false,
+                windowIsForeground: () => false,
+                NullLogger<AppNotifier>.Instance),
+            stats,
+            fx.Localization,
+            NullLogger<FloatingMenuService>.Instance);
+        Task menuTask = menu.SelectSourceAsync(new SourceItem(true, 1, "Màn hình 2", null));
+        bool secondReplacementEnteredBeforeFirstCompleted =
+            fx.Pipeline.SecondReplaceStarted.Task.IsCompleted;
+
+        fx.Pipeline.ReplaceRelease.TrySetResult();
+        await homeTask;
+        await menuTask;
+
+        Assert.False(secondReplacementEnteredBeforeFirstCompleted);
+        Assert.Equal(1, fx.Pipeline.MaxConcurrentReplaces);
+        Assert.Equal(
+            [new SourceSelection(true, 0, "0x10"), new SourceSelection(false, 1, null)],
+            fx.Pipeline.ReplacementCalls);
+        SourceSelection requested = new(false, 1, null);
+        Assert.Equal(requested, fx.Pipeline.ActiveSource);
+        AppSettings persisted = fx.Settings.Load();
+        Assert.False(persisted.SourceUseWindow);
+        Assert.Equal(1, persisted.SourceMonitor);
+        Assert.Null(persisted.SourceHwnd);
     }
 
     [Fact]
@@ -936,6 +999,7 @@ public class UiHomeContractTests
             Directory.CreateDirectory(_root);
             SettingsPath = Path.Combine(_root, "settings.json");
             Settings = new AppSettingsService(SettingsPath);
+            SourceSelections = new SourceSelectionCoordinator(Settings);
             Localization = new I18nService();
             HookConsent = new FakeHookConsent(Pipeline);
             var services = new ServiceCollection();
@@ -944,6 +1008,7 @@ public class UiHomeContractTests
             services.AddSingleton<ToastService>();
             services.AddSingleton<JsInteropService>();
             services.AddSingleton<IAppSettingsStore>(Settings);
+            services.AddSingleton(SourceSelections);
             services.AddSingleton<IPipelineUi>(Pipeline);
             services.AddSingleton<IHookConsentService>(HookConsent);
             services.AddSingleton<IPreviewState>(Preview);
@@ -959,6 +1024,7 @@ public class UiHomeContractTests
         public ServiceProvider Provider { get; }
         public HomeTestRenderer Renderer { get; private set; }
         public AppSettingsService Settings { get; }
+        public SourceSelectionCoordinator SourceSelections { get; }
         public string SettingsPath { get; }
         public I18nService Localization { get; }
         public FakePipeline Pipeline { get; } = new();
@@ -1047,7 +1113,12 @@ public class UiHomeContractTests
         public int RunCalls { get; private set; }
         public int PauseCalls { get; private set; }
         public int RestartCalls { get; private set; }
-        public int ReplaceCalls { get; private set; }
+        private int _replaceCalls;
+        public int ReplaceCalls => _replaceCalls;
+        public List<SourceSelection> ReplacementCalls { get; } = [];
+        public TaskCompletionSource<SourceSelection>? SecondReplaceStarted { get; set; }
+        private int _activeReplaces;
+        public int MaxConcurrentReplaces { get; private set; }
         public int StopCalls { get; private set; }
         public int RuntimeSubscriberCount => _runtimeChanged?.GetInvocationList().Length ?? 0;
         public List<string> HookEvents { get; } = [];
@@ -1112,18 +1183,29 @@ public class UiHomeContractTests
 
         public async Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct)
         {
-            ReplaceCalls++;
+            int call = System.Threading.Interlocked.Increment(ref _replaceCalls);
+            ReplacementCalls.Add(source);
             RequireSession();
             LastAttemptedSource = source;
-            ReplaceStarted?.TrySetResult();
-            if (ReplaceRelease is { } release) await release.Task;
-            if (FailNextReplace)
+            int active = System.Threading.Interlocked.Increment(ref _activeReplaces);
+            MaxConcurrentReplaces = Math.Max(MaxConcurrentReplaces, active);
+            try
             {
-                FailNextReplace = false;
-                throw new InvalidOperationException("replacement failed");
+                ReplaceStarted?.TrySetResult();
+                if (call == 2) SecondReplaceStarted?.TrySetResult(source);
+                if (ReplaceRelease is { } release) await release.Task;
+                if (FailNextReplace)
+                {
+                    FailNextReplace = false;
+                    throw new InvalidOperationException("replacement failed");
+                }
+                LastSource = source;
+                SetPhase(Phase, source);
             }
-            LastSource = source;
-            SetPhase(Phase, source);
+            finally
+            {
+                System.Threading.Interlocked.Decrement(ref _activeReplaces);
+            }
         }
 
         public Task StopAsync(CancellationToken ct)
@@ -1256,6 +1338,29 @@ public class UiHomeContractTests
         public bool SkippedForSession { get; set; }
         public event Action? Changed;
         public void Publish() => Changed?.Invoke();
+    }
+
+    private sealed class FakeMenuHost : IMenuWindowHost
+    {
+        public bool MenuCreated => true;
+        public nint MenuHwnd => 0;
+        public void CreateMenu() { }
+        public void ShowMenu(int x, int y, int width, int height) { }
+        public void HideMenu() { }
+        public void DrawMenu(System.Drawing.Bitmap bitmap) { }
+
+        public event Action<int, int>? PanelClicked { add { } remove { } }
+        public event Action<int, int>? DragFinished { add { } remove { } }
+    }
+
+    private sealed class FakeTray : ITrayHost
+    {
+        public bool IsCreated => true;
+        public void Create(nint iconHandle, string tooltip, Func<IReadOnlyList<TrayCommand>> menuProvider) { }
+        public void Remove() { }
+        public void ShowBalloon(string title, string text, BalloonIcon icon) { }
+        public event Action<TrayCommandId>? CommandSelected { add { } remove { } }
+        public void Dispose() { }
     }
 
     private sealed class HomeTestRenderer(IServiceProvider services, ILoggerFactory loggerFactory)

@@ -319,6 +319,7 @@ namespace ReTran_App
         /// <param name="services">The application service collection. Service collection của app.</param>
         internal static void AddHomeUiServices(IServiceCollection services)
         {
+            services.AddSingleton<SourceSelectionCoordinator>();
             services.AddSingleton<IPreviewState>(sp => sp.GetRequiredService<PreviewState>());
             services.AddSingleton<IOverlayFeed>(sp => sp.GetRequiredService<OverlayFeedServer>());
             services.AddSingleton<IRunStats>(sp => sp.GetRequiredService<RunStats>());

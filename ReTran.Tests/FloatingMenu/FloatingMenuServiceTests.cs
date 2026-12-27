@@ -317,7 +317,8 @@ public class FloatingMenuServiceTests
             Stats = new RunStats(Preview, Overlay, Pipeline, now: () => _statsTick);
             Pipeline.SettingsReader = () => Settings.Load();
             Notifier = new AppNotifier(Toast, Tray, () => false, () => false, NullLogger<AppNotifier>.Instance);
-            Service = new FloatingMenuService(Settings, OverlayToggle, Pipeline, Host, Notifier, Stats, L,
+            Service = new FloatingMenuService(Settings, new SourceSelectionCoordinator(Settings),
+                OverlayToggle, Pipeline, Host, Notifier, Stats, L,
                 Log, redrawInterval, wallpaperStore: wallpaperStore,
                 wallpaperLog: NullLogger<WallpaperRenderCache>.Instance);
             Service.DrawClock = () => DateTime.UnixEpoch.AddMilliseconds(_drawMs);

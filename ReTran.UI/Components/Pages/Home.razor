@@ -8,6 +8,7 @@
 @inject JsInteropService Js
 @inject I18nService L
 @inject IAppSettingsStore SettingsStore
+@inject SourceSelectionCoordinator SourceSelections
 @inject IPipelineUi Pipeline
 @inject IHookConsentService HookConsent
 @inject IRunStats Stats
@@ -456,13 +457,8 @@
         _windowHwnd = settings.SourceHwnd ?? string.Empty;
     }
 
-    private void RestoreSourceSettings(AppSettings snapshot) =>
-        SettingsStore.Update(current => current with
-        {
-            SourceUseWindow = snapshot.SourceUseWindow,
-            SourceMonitor = snapshot.SourceMonitor,
-            SourceHwnd = snapshot.SourceHwnd,
-        });
+    private SourceSelectionRestoreResult RestoreSourceSettings(AppSettings snapshot, SourceSelection written) =>
+        SourceSelections.RestoreIfUnchanged(snapshot, written);
 
     // Settings drawer lưu file trên cùng UI thread — Home đọc lại để nhãn provider/ngôn ngữ không cũ.
     private void OnSettingsChanged() => _ = InvokeAsync(async () =>
@@ -585,47 +581,62 @@
         AppSettings snapshot = SettingsStore.Load();
         if (!HasCoreSession)
         {
-            if (!PersistSelection(requested))
+            await SourceSelections.RunExclusiveAsync(async () =>
             {
-                ApplyPersistedSource(snapshot);
-                StateHasChanged();
-            }
+                if (!PersistSelection(requested))
+                {
+                    ApplyPersistedSource(snapshot);
+                    StateHasChanged();
+                }
+            });
             return;
         }
 
         bool persisted = false;
+        bool rollbackFailed = false;
         await RunActionAsync(async () =>
         {
             _replacingSource = true;
+            SourceSelection written = requested;
             try
             {
-                SourceSelection selection = requested;
-                if (_sourceKind == "game")
+                await SourceSelections.RunExclusiveAsync(async () =>
                 {
-                    HookConsentInfo consent = await HookConsent.InspectAsync(selection, CancellationToken.None);
-                    if (!consent.IsAllowed)
+                    if (_sourceKind == "game")
+                    {
+                        HookConsentInfo consent = await HookConsent.InspectAsync(written, CancellationToken.None);
+                        if (!consent.IsAllowed)
+                        {
+                            RestoreCommittedSource(snapshot);
+                            _pendingHookConsent = consent;
+                            _pendingHookReplacement = requested;
+                            return;
+                        }
+                        written = HookSelection(consent.Identity);
+                    }
+                    if (!PersistSelection(written))
                     {
                         RestoreCommittedSource(snapshot);
-                        _pendingHookConsent = consent;
-                        _pendingHookReplacement = requested;
                         return;
                     }
-                    selection = HookSelection(consent.Identity);
-                }
-                if (!PersistSelection(selection))
-                {
-                    RestoreCommittedSource(snapshot);
-                    return;
-                }
-                persisted = true;
-                await Pipeline.ReplaceSourceAsync(selection, CancellationToken.None);
+                    persisted = true;
+                    await Pipeline.ReplaceSourceAsync(written, CancellationToken.None);
+                });
             }
             catch (Exception ex)
             {
-                ReconcileFailedSourceReplacement(snapshot, persisted, ex);
+                rollbackFailed = ReconcileFailedSourceReplacement(snapshot, written, persisted, ex);
                 throw;
             }
         }, "deck.error.replaceSource");
+
+        if (rollbackFailed)
+        {
+            _pipelineError = string.IsNullOrWhiteSpace(_pipelineError)
+                ? L["settings.status.saveFailed"]
+                : _pipelineError + " " + L["settings.status.saveFailed"];
+            StateHasChanged();
+        }
     }
 
     private void RestoreCommittedSource(AppSettings snapshot)
@@ -639,30 +650,42 @@
         ApplyPersistedSource(snapshot);
     }
 
-    private void ReconcileFailedSourceReplacement(AppSettings snapshot, bool persisted, Exception exception)
+    private bool ReconcileFailedSourceReplacement(
+        AppSettings snapshot,
+        SourceSelection written,
+        bool persisted,
+        Exception exception)
     {
         // A terminal Error keeps the requested source as the gated recovery intent; every other
         // cancellation or restorable failure returns Home to the session/settings that still exist.
         if (exception is not OperationCanceledException && Phase == PipelineRuntimePhase.Error
             && Pipeline.Runtime.ActiveSource is null)
         {
-            return;
+            return false;
         }
 
-        if (persisted) RestoreSourceSettings(snapshot);
+        bool rollbackFailed = false;
+        if (persisted)
+        {
+            try
+            {
+                rollbackFailed = RestoreSourceSettings(snapshot, written)
+                    == SourceSelectionRestoreResult.Failed;
+            }
+            catch (Exception)
+            {
+                rollbackFailed = true;
+            }
+        }
         RestoreCommittedSource(snapshot);
+        return rollbackFailed;
     }
 
     private bool PersistSelection(SourceSelection selection)
     {
         try
         {
-            SettingsStore.Update(current => current with
-            {
-                SourceUseWindow = selection.UseWindow,
-                SourceMonitor = selection.UseWindow ? 0 : selection.Monitor,
-                SourceHwnd = selection.UseWindow ? selection.HwndHex : null,
-            });
+            SourceSelections.Persist(selection);
             return true;
         }
         catch (Exception)
@@ -732,26 +755,30 @@
         SourceSelection? replacement = _pendingHookReplacement;
         AppSettings snapshot = SettingsStore.Load();
         bool persisted = false;
+        bool rollbackFailed = false;
         await RunActionAsync(async () =>
         {
             // Chỉ callback khẳng định của dialog mới được ghi consent; inspected identity là nguồn đã kiểm tra duy nhất.
             _replacingSource = replacement is not null;
+            SourceSelection selection = HookSelection(consent.Identity);
             try
             {
                 await HookConsent.GrantAsync(consent.Identity, CancellationToken.None);
                 _pendingHookConsent = null;
                 _pendingHookReplacement = null;
-                SourceSelection selection = HookSelection(consent.Identity);
                 if (replacement is not null)
                 {
-                    ApplySourceSelection(selection);
-                    if (!PersistSelection(selection))
+                    await SourceSelections.RunExclusiveAsync(async () =>
                     {
-                        RestoreCommittedSource(snapshot);
-                        return;
-                    }
-                    persisted = true;
-                    await Pipeline.ReplaceSourceAsync(selection, CancellationToken.None);
+                        ApplySourceSelection(selection);
+                        if (!PersistSelection(selection))
+                        {
+                            RestoreCommittedSource(snapshot);
+                            return;
+                        }
+                        persisted = true;
+                        await Pipeline.ReplaceSourceAsync(selection, CancellationToken.None);
+                    });
                 }
                 else
                 {
@@ -760,10 +787,19 @@
             }
             catch (Exception ex)
             {
-                if (replacement is not null) ReconcileFailedSourceReplacement(snapshot, persisted, ex);
+                if (replacement is not null)
+                    rollbackFailed = ReconcileFailedSourceReplacement(snapshot, selection, persisted, ex);
                 throw;
             }
         }, replacement is null ? "deck.error.start" : "deck.error.replaceSource");
+
+        if (rollbackFailed)
+        {
+            _pipelineError = string.IsNullOrWhiteSpace(_pipelineError)
+                ? L["settings.status.saveFailed"]
+                : _pipelineError + " " + L["settings.status.saveFailed"];
+            StateHasChanged();
+        }
     }
 
     private void CancelHookConsent()

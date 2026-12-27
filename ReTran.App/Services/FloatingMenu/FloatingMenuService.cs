@@ -76,6 +76,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     private (int Left, int Top, int Right, int Bottom)[] _workAreas = [FloatingMenuLayout.FallbackWorkArea];
 
     private readonly AppSettingsService _settings;
+    private readonly SourceSelectionCoordinator _sourceSelections;
     private readonly IOverlayToggle _overlay;
     private readonly IPipelineControl _pipeline;
     private readonly IMenuWindowHost _host;
@@ -111,6 +112,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     /// sổ của host (<see cref="IMenuWindowHost.PanelClicked"/> và <see cref="IMenuWindowHost.DragFinished"/>).
     /// </summary>
     /// <param name="settings">Settings store — every intent persists through it immediately. Nơi lưu cài đặt — mỗi intent lưu qua nó ngay.</param>
+    /// <param name="sourceSelections">Coordinator that serializes source apply and rollback across surfaces. Điều phối viên nối tiếp việc áp dụng và rollback nguồn giữa các bề mặt.</param>
     /// <param name="overlay">Overlay toggle surface (the local game overlay window). Bề mặt bật/tắt lớp phủ (cửa sổ overlay game local).</param>
     /// <param name="pipeline">Pipeline control surface. Bề mặt điều khiển pipeline.</param>
     /// <param name="host">Menu window host (layered, non-activating). Host cửa sổ menu (layered, không kích hoạt).</param>
@@ -121,12 +123,14 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     /// <param name="redrawInterval">Minimum gap between two draws (leading edge); null selects 66 ms. Khoảng tối thiểu giữa hai lần vẽ (leading-edge); null chọn 66 ms.</param>
     /// <param name="wallpaperStore">Optional prepared wallpaper store used by the native material cache; null keeps base-only tests and hosts. Store wallpaper đã chuẩn bị cho cache vật liệu native; null giữ host/test chỉ vẽ nền.</param>
     /// <param name="wallpaperLog">Logger for the owned wallpaper cache. Logger cho wallpaper cache thuộc sở hữu service.</param>
-    public FloatingMenuService(AppSettingsService settings, IOverlayToggle overlay, IPipelineControl pipeline,
+    public FloatingMenuService(AppSettingsService settings, SourceSelectionCoordinator sourceSelections,
+        IOverlayToggle overlay, IPipelineControl pipeline,
         IMenuWindowHost host, AppNotifier notifier, RunStats stats, I18nService L,
         ILogger<FloatingMenuService> log, TimeSpan? redrawInterval = null,
         IWallpaperStore? wallpaperStore = null, ILogger<WallpaperRenderCache>? wallpaperLog = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(sourceSelections);
         ArgumentNullException.ThrowIfNull(overlay);
         ArgumentNullException.ThrowIfNull(pipeline);
         ArgumentNullException.ThrowIfNull(host);
@@ -136,6 +140,7 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         ArgumentNullException.ThrowIfNull(log);
 
         _settings = settings;
+        _sourceSelections = sourceSelections;
         _overlay = overlay;
         _pipeline = pipeline;
         _host = host;
@@ -721,93 +726,98 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     internal async Task SelectSourceAsync(SourceItem item)
     {
         ArgumentNullException.ThrowIfNull(item);
-        SourceSelection requested;
-        AppSettings snapshot;
-        bool hasSession;
-        lock (_gate)
+        await _sourceSelections.RunExclusiveAsync(async () =>
         {
-            if (_disposed) return;
-            snapshot = _settings.Load();
-            PipelineRuntimeSnapshot runtime = _pipeline.Runtime;
-            hasSession = runtime.ActiveSource is not null
-                && (runtime.Phase is PipelineRuntimePhase.Ready
-                    or PipelineRuntimePhase.Running
-                    or PipelineRuntimePhase.Paused);
-            requested = item.IsMonitor
-                ? new SourceSelection(false, item.Id, null)
-                : new SourceSelection(true, 0, item.HwndHex);
-            _errorLine = null;
-            _sourceListOpen = false;
+            SourceSelection requested;
+            AppSettings snapshot;
+            bool hasSession;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                if (_pipeline.Runtime.IsBusy)
+                {
+                    // Another lifecycle action owns the session gate; keep the list open for a later try.
+                    RequestRedraw();
+                    return;
+                }
+                snapshot = _settings.Load();
+                PipelineRuntimeSnapshot runtime = _pipeline.Runtime;
+                hasSession = runtime.ActiveSource is not null
+                    && (runtime.Phase is PipelineRuntimePhase.Ready
+                        or PipelineRuntimePhase.Running
+                        or PipelineRuntimePhase.Paused);
+                requested = item.IsMonitor
+                    ? new SourceSelection(false, item.Id, null)
+                    : new SourceSelection(true, 0, item.HwndHex);
+                _errorLine = null;
+                _sourceListOpen = false;
+
+                try
+                {
+                    _sourceSelections.Persist(requested);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _log.LogWarning(ex, "Could not persist floating-menu source selection.");
+                    SetError(_L["settings.status.saveFailed"]);
+                    return;
+                }
+            }
+
+            if (!hasSession) return;
 
             try
             {
-                _settings.Update(current => item.IsMonitor
-                    ? current with { SourceUseWindow = false, SourceMonitor = item.Id }
-                    : current with { SourceUseWindow = true, SourceHwnd = item.HwndHex });
+                await _pipeline.ReplaceSourceAsync(requested, CancellationToken.None).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (OperationCanceledException)
             {
-                _log.LogWarning(ex, "Could not persist floating-menu source selection.");
-                SetError(_L["settings.status.saveFailed"]);
+                lock (_gate)
+                {
+                    if (_disposed) return;
+                    SourceSelectionRestoreResult restore = RestoreSourceSettings(snapshot, requested);
+                    if (restore == SourceSelectionRestoreResult.Failed)
+                        SetError(_L["settings.status.saveFailed"]);
+                    else
+                        _errorLine = null;
+                    RequestRedraw(force: true);
+                }
                 return;
             }
-        }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Pipeline source replacement failed.");
+                lock (_gate)
+                {
+                    if (_disposed) return;
+                    SourceSelectionRestoreResult restore = RestoreSourceSettings(snapshot, requested);
+                    string detail = ex.Message;
+                    if (restore == SourceSelectionRestoreResult.Failed)
+                        detail += " " + _L["settings.status.saveFailed"];
+                    SetError(_L.Fmt("deck.error.replaceSource", detail));
+                }
+                return;
+            }
 
-        if (!hasSession) return;
-
-        try
-        {
-            await _pipeline.ReplaceSourceAsync(requested, CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
             lock (_gate)
             {
                 if (_disposed) return;
-                RestoreSourceSettings(snapshot);
                 _errorLine = null;
                 RequestRedraw();
             }
-            return;
-        }
-        catch (Exception ex)
-        {
-            _log.LogWarning(ex, "Pipeline source replacement failed.");
-            lock (_gate)
-            {
-                if (_disposed) return;
-                // Set the line before restoring: the settings write can consume this redraw's leading edge.
-                SetError(_L.Fmt("deck.error.replaceSource", ex.Message));
-                RestoreSourceSettings(snapshot);
-            }
-            return;
-        }
-
-        lock (_gate)
-        {
-            if (_disposed) return;
-            _errorLine = null;
-            RequestRedraw();
-        }
+        });
     }
 
-    /// <summary>Restores only the committed source triple after a failed replacement. Chỉ khôi phục bộ ba nguồn đã commit sau khi thay thế thất bại.</summary>
+    /// <summary>Restores the committed source triple only when no newer source selection won. Chỉ khôi phục bộ ba nguồn đã commit khi không có lựa chọn mới hơn.</summary>
     /// <param name="snapshot">Settings read before the optimistic source write. Cài đặt đọc trước khi ghi nguồn lạc quan.</param>
-    private void RestoreSourceSettings(AppSettings snapshot) // caller holds _gate
+    /// <param name="written">Source persisted by this operation. Nguồn đã được thao tác này lưu.</param>
+    /// <returns>The compare-and-restore outcome. Kết quả so sánh và khôi phục.</returns>
+    private SourceSelectionRestoreResult RestoreSourceSettings(AppSettings snapshot, SourceSelection written) // caller holds _gate
     {
-        try
-        {
-            _settings.Update(current => current with
-            {
-                SourceUseWindow = snapshot.SourceUseWindow,
-                SourceMonitor = snapshot.SourceMonitor,
-                SourceHwnd = snapshot.SourceHwnd,
-            });
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            _log.LogWarning(ex, "Could not restore the committed floating-menu source after replacement failure.");
-        }
+        SourceSelectionRestoreResult result = _sourceSelections.RestoreIfUnchanged(snapshot, written);
+        if (result == SourceSelectionRestoreResult.Failed)
+            _log.LogWarning("Could not restore the committed floating-menu source after replacement failure.");
+        return result;
     }
 
     /// <summary>
