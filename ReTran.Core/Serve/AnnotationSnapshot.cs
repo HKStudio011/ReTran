@@ -4,16 +4,22 @@ using ReTran.Core.Capture;
 
 /// <summary>
 /// One text region to draw on the annotated frame, in coordinates normalized to 0–1 of the
-/// captured frame. Một vùng text cần vẽ lên khung đã ghi chú, toạ độ chuẩn hoá 0–1 theo khung chụp.
+/// captured frame and rounded to 1/1000 for the shared wire and annotation path.
+/// Một vùng text cần vẽ lên khung đã ghi chú, toạ độ chuẩn hoá 0–1 theo khung chụp và làm tròn
+/// 1/1000 cho đường wire và annotation dùng chung.
 /// </summary>
-/// <param name="X">Left edge (0–1). Cạnh trái (0–1).</param>
-/// <param name="Y">Top edge (0–1). Cạnh trên (0–1).</param>
-/// <param name="W">Width (0–1). Chiều rộng (0–1).</param>
-/// <param name="H">Height (0–1). Chiều cao (0–1).</param>
+/// <param name="X">Left edge (0–1, 1/1000). Cạnh trái (0–1, 1/1000).</param>
+/// <param name="Y">Top edge (0–1, 1/1000). Cạnh trên (0–1, 1/1000).</param>
+/// <param name="W">Width (0–1, 1/1000). Chiều rộng (0–1, 1/1000).</param>
+/// <param name="H">Height (0–1, 1/1000). Chiều cao (0–1, 1/1000).</param>
 /// <param name="Text">OCR text under the box. Text OCR dưới box.</param>
 /// <param name="Translated">Translation, or <see langword="null"/> while none exists. Bản dịch, hoặc <see langword="null"/> khi chưa có.</param>
 /// <param name="IsParagraph">True when the box is a merged multi-line paragraph block (spec 2026-11-01). Đúng khi box là block đoạn văn gộp nhiều dòng (spec 2026-11-01).</param>
-public sealed record AnnotBox(double X, double Y, double W, double H, string Text, string? Translated, bool IsParagraph = false);
+/// <param name="BackgroundColor">Validated <c>#RRGGBB</c> background color, or <see langword="null"/> to use the renderer palette. Màu nền <c>#RRGGBB</c> đã kiểm tra, hoặc <see langword="null"/> để dùng bảng màu của renderer.</param>
+/// <param name="TextColor">Validated <c>#RRGGBB</c> text color, or <see langword="null"/> to use the renderer palette. Màu chữ <c>#RRGGBB</c> đã kiểm tra, hoặc <see langword="null"/> để dùng bảng màu của renderer.</param>
+public sealed record AnnotBox(
+    double X, double Y, double W, double H, string Text, string? Translated, bool IsParagraph = false,
+    string? BackgroundColor = null, string? TextColor = null);
 
 /// <summary>
 /// Immutable set of text regions for one captured frame, with the frame size the coordinates

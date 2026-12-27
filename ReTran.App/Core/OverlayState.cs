@@ -13,7 +13,11 @@ namespace ReTran_App.Core;
 /// <param name="Text">Recognized source text. / Văn bản gốc được nhận dạng.</param>
 /// <param name="Translated">Translated text for display. / Văn bản dịch để hiển thị.</param>
 /// <param name="IsParagraph">True when the box is a merged multi-line block; false for a single line. Đúng khi hộp là khối nhiều dòng đã gộp; sai với một dòng đơn.</param>
-public sealed record OverlayBox(double X, double Y, double W, double H, string Text, string Translated, bool IsParagraph = false);
+/// <param name="BackgroundColor">Validated <c>#RRGGBB</c> background color, or <see langword="null"/> to use the renderer palette. Màu nền <c>#RRGGBB</c> đã kiểm tra, hoặc <see langword="null"/> để dùng bảng màu của renderer.</param>
+/// <param name="TextColor">Validated <c>#RRGGBB</c> text color, or <see langword="null"/> to use the renderer palette. Màu chữ <c>#RRGGBB</c> đã kiểm tra, hoặc <see langword="null"/> để dùng bảng màu của renderer.</param>
+public sealed record OverlayBox(
+    double X, double Y, double W, double H, string Text, string Translated, bool IsParagraph = false,
+    string? BackgroundColor = null, string? TextColor = null);
 
 /// <summary>
 /// One annotated frame: dimensions, capture timestamp and its text boxes.

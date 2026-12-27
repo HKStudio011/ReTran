@@ -5,11 +5,25 @@ public class FloatingMenuLayoutTests
 {
     private static MenuState State(bool collapsed = false, bool running = true,
         bool statsOpen = false, bool sourceListOpen = false,
-        IReadOnlyList<SourceItem>? sources = null) => new(
-        Collapsed: collapsed, Running: running, SourceLabel: "Màn hình 1",
-        OverlayOn: true, Dst: "vi", Src: "auto", OcrFps: 3, CaptureFps: 10,
-        MergeLines: true, StatsOpen: statsOpen, SourceListOpen: sourceListOpen,
-        Sources: sources ?? (IReadOnlyList<SourceItem>)Array.Empty<SourceItem>(), ErrorLine: null);
+        IReadOnlyList<SourceItem>? sources = null,
+        PipelineRuntimePhase phase = PipelineRuntimePhase.Stopped,
+        SourceSelection? activeSource = null, bool isBusy = false)
+    {
+        PipelineRuntimePhase actualPhase = phase;
+        SourceSelection? actualSource = activeSource;
+        if (running && actualPhase == PipelineRuntimePhase.Stopped) actualPhase = PipelineRuntimePhase.Running;
+        if (actualPhase != PipelineRuntimePhase.Stopped && actualSource is null)
+            actualSource = new SourceSelection(false, 0, null);
+        if (actualPhase == PipelineRuntimePhase.Stopped) actualSource = null;
+
+        return new MenuState(
+            Collapsed: collapsed,
+            Runtime: new PipelineRuntimeSnapshot(actualPhase, isBusy, actualSource, actualSource, null),
+            SourceLabel: "Màn hình 1",
+            OverlayOn: true, Dst: "vi", Src: "auto", OcrFps: 3, CaptureFps: 10,
+            MergeLines: true, StatsOpen: statsOpen, SourceListOpen: sourceListOpen,
+            Sources: sources ?? (IReadOnlyList<SourceItem>)Array.Empty<SourceItem>(), ErrorLine: null);
+    }
 
     [Fact]
     public void WindowSize_Collapsed_IsChipPlusMargins()
@@ -101,7 +115,7 @@ public class FloatingMenuLayoutTests
         int x = FloatingMenuLayout.ShadowMargin + FloatingMenuLayout.PanelWidth / 2;
         var expected = new (int Id, int Y)[]
         {
-            (FloatingMenuLayout.RowStartStop, 44 + 22),    // 66
+            (FloatingMenuLayout.RowRuntime, 44 + 22),      // 66
             (FloatingMenuLayout.RowSource, 88 + 22),       // 110
             (FloatingMenuLayout.RowOverlay, 132 + 22),     // 154
             (FloatingMenuLayout.RowDst, 176 + 22),         // 198
@@ -112,11 +126,44 @@ public class FloatingMenuLayoutTests
             (FloatingMenuLayout.RowStats, 396 + 22),       // 418
             (FloatingMenuLayout.RowCloseMenu, 458 + 22),   // 480 — after the hint line at 440..458
         };
-        foreach (var (id, y) in expected)
+        foreach (var (id, y) in expected.Skip(1))
             Assert.Equal(new MenuHit(id, MenuZone.Whole), FloatingMenuLayout.HitTest(x, y, s));
+
+        // The first row is the runtime control row; its center belongs to the primary zone.
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowRuntime, MenuZone.Primary),
+            FloatingMenuLayout.HitTest(x, 66, s));
 
         // The hint line itself is inside the panel but not a row → no hit.
         Assert.Null(FloatingMenuLayout.HitTest(x, 449, s));
+    }
+
+    [Fact]
+    public void HitTest_RuntimeRow_HasSeparatePrimaryRestartStopZones()
+    {
+        var s = State();
+        const int y = 66; // first row center in window coordinates
+
+        // Three contiguous 72 px zones begin at panel-relative x=104 (window x=112).
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowRuntime, MenuZone.Primary),
+            FloatingMenuLayout.HitTest(112, y, s));
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowRuntime, MenuZone.Restart),
+            FloatingMenuLayout.HitTest(184, y, s));
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowRuntime, MenuZone.Stop),
+            FloatingMenuLayout.HitTest(256, y, s));
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowRuntime, MenuZone.Primary),
+            FloatingMenuLayout.HitTest(183, y, s));
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowRuntime, MenuZone.Restart),
+            FloatingMenuLayout.HitTest(255, y, s));
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowRuntime, MenuZone.Whole),
+            FloatingMenuLayout.HitTest(111, y, s)); // label side remains inert
+
+        var noSession = State(running: false);
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowRuntime, MenuZone.Primary),
+            FloatingMenuLayout.HitTest(112, y, noSession));
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowRuntime, MenuZone.Whole),
+            FloatingMenuLayout.HitTest(184, y, noSession));
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowRuntime, MenuZone.Whole),
+            FloatingMenuLayout.HitTest(256, y, noSession));
     }
 
     [Fact]
@@ -185,16 +232,16 @@ public class FloatingMenuLayoutTests
     }
 
     [Fact]
-    public void Rows_OverlayAlwaysPresent_StartStopLabelSwitchesWithRunning()
+    public void Rows_OverlayAlwaysPresent_RuntimeRowDoesNotDependOnPhase()
     {
-        // Presence is state-independent: the Start/Stop row and the overlay row exist in both
-        // pipeline states (the label text is resolved from Running by the renderer/service).
-        var running = FloatingMenuLayout.Rows(State(running: true));
+        // Presence is state-independent: the runtime row and overlay row exist in every phase.
+        // Sự hiện diện không phụ thuộc trạng thái: row runtime và overlay row có mặt trong mọi phase.
+        var running = FloatingMenuLayout.Rows(State(phase: PipelineRuntimePhase.Running));
         var stopped = FloatingMenuLayout.Rows(State(running: false));
 
         Assert.Equal(10, running.Count);
         Assert.Equal(running.Select(r => r.Id), stopped.Select(r => r.Id));
-        Assert.Contains((FloatingMenuLayout.RowStartStop, "startstop"), running);
+        Assert.Contains((FloatingMenuLayout.RowRuntime, "runtime"), running);
         Assert.Contains((FloatingMenuLayout.RowOverlay, "overlay"), running);
         Assert.Contains((FloatingMenuLayout.RowCloseMenu, "close"), running);
 

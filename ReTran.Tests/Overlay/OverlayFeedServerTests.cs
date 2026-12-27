@@ -424,6 +424,30 @@ public sealed class OverlayFeedServerTests
         Assert.True(para.GetProperty("paragraph").GetBoolean());
     }
 
+    [Fact]
+    public async Task Events_PublishesOnlyACompleteSampledColorPair()
+    {
+        var state = new OverlayState();
+        await using var server = new OverlayFeedServer(state, FreePort());
+        await server.StartAsync(CancellationToken.None);
+
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        await using var events = await SseCollector.OpenAsync(http, server.Port);
+        await events.NextEventAsync("initial snapshot");
+        state.Publish(new OverlayFrame(1920, 1080, DateTime.UtcNow,
+        [
+            new OverlayBox(0.1, 0.2, 0.3, 0.1, "A", "B",
+                BackgroundColor: "#123456", TextColor: "#FEDCBA"),
+            new OverlayBox(0.1, 0.4, 0.3, 0.1, "C", "D", BackgroundColor: "#654321"),
+        ]));
+
+        JsonElement boxes = PayloadRoot(await events.NextBoxEventAsync("colored frame")).GetProperty("boxes");
+        Assert.Equal("#123456", boxes[0].GetProperty("backgroundColor").GetString());
+        Assert.Equal("#FEDCBA", boxes[0].GetProperty("textColor").GetString());
+        Assert.False(boxes[1].TryGetProperty("backgroundColor", out _));
+        Assert.False(boxes[1].TryGetProperty("textColor", out _));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -774,6 +798,35 @@ public sealed class OverlayFeedServerTests
         using var late = await http.GetAsync(WallpaperUrl(fx.Server.Port, 41));
         Assert.Equal(HttpStatusCode.OK, late.StatusCode);
         await late.Content.CopyToAsync(Stream.Null);
+    }
+
+    [Fact]
+    public async Task PipelineFrameTranslated_PreservesOnlyCompleteColorPair()
+    {
+        await using var harness = new PipelineFeedHarness();
+        await harness.Server.StartAsync(CancellationToken.None);
+        await harness.StartPipelineAsync();
+
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        await using var events = await SseCollector.OpenAsync(http, harness.Server.Port);
+        await events.NextEventAsync("snapshot before the colored frame");
+
+        harness.PushTranslatedFrame("HELLO",
+            backgroundColor: "#123456", textColor: "#FEDCBA");
+        JsonElement complete = PayloadRoot(
+            await events.NextBoxEventAsync("complete sampled pair")).GetProperty("boxes")[0];
+        Assert.Equal("#123456", complete.GetProperty("backgroundColor").GetString());
+        Assert.Equal("#FEDCBA", complete.GetProperty("textColor").GetString());
+        Assert.Equal("#123456", harness.State.Latest!.Boxes[0].BackgroundColor);
+        Assert.Equal("#FEDCBA", harness.State.Latest.Boxes[0].TextColor);
+
+        harness.PushTranslatedFrame("WORLD", backgroundColor: "#654321");
+        JsonElement incomplete = PayloadRoot(
+            await events.NextBoxEventAsync("incomplete sampled pair")).GetProperty("boxes")[0];
+        Assert.False(incomplete.TryGetProperty("backgroundColor", out _));
+        Assert.False(incomplete.TryGetProperty("textColor", out _));
+        Assert.Null(harness.State.Latest!.Boxes[0].BackgroundColor);
+        Assert.Null(harness.State.Latest.Boxes[0].TextColor);
     }
 
     [Fact]
@@ -1685,18 +1738,23 @@ public sealed class OverlayFeedServerTests
         /// Pushes one <c>frame.translated</c> through the wired handler so the feed has real boxes to
         /// lose. Đẩy một <c>frame.translated</c> qua handler đã gắn để feed có box thật cần mất.
         /// </summary>
-        public void PushTranslatedFrame(string text, bool? cornerTicks = null)
+        public void PushTranslatedFrame(
+            string text, bool? cornerTicks = null,
+            string? backgroundColor = null, string? textColor = null)
         {
+            var box = new JsonObject
+            {
+                ["x"] = 0.10, ["y"] = 0.20, ["w"] = 0.30, ["h"] = 0.05,
+                ["text"] = text, ["translated"] = "dịch của " + text,
+            };
+            if (backgroundColor is not null) box["backgroundColor"] = backgroundColor;
+            if (textColor is not null) box["textColor"] = textColor;
             var payload = new JsonObject
             {
                 ["seq"] = 1,
                 ["w"] = 1920,
                 ["h"] = 1080,
-                ["boxes"] = new JsonArray(new JsonObject
-                {
-                    ["x"] = 0.10, ["y"] = 0.20, ["w"] = 0.30, ["h"] = 0.05,
-                    ["text"] = text, ["translated"] = "dịch của " + text,
-                }),
+                ["boxes"] = new JsonArray(box),
             };
             if (cornerTicks is bool enabled) payload["cornerTicks"] = enabled;
             Peer.RaiseNotification("frame.translated", payload);

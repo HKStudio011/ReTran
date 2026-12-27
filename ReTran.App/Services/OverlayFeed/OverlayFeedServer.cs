@@ -6,6 +6,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using ReTran_App.Core;
 using ReTran_App.Services.Appearance;
+using ReTran_App.Services.OverlayWindow;
 
 namespace ReTran_App.Services.OverlayFeed;
 
@@ -832,7 +833,7 @@ public sealed class OverlayFeedServer : IAsyncDisposable, IOverlayFeed
         {
             foreach (var box in frame.Boxes)
             {
-                boxes.Add(new JsonObject
+                JsonObject wire = new()
                 {
                     ["x"] = box.X,
                     ["y"] = box.Y,
@@ -841,7 +842,14 @@ public sealed class OverlayFeedServer : IAsyncDisposable, IOverlayFeed
                     ["text"] = box.Text,
                     ["translated"] = box.Translated,
                     ["paragraph"] = box.IsParagraph,
-                });
+                };
+                if (BoxAnnotationStyle.IsValidColor(box.BackgroundColor)
+                    && BoxAnnotationStyle.IsValidColor(box.TextColor))
+                {
+                    wire["backgroundColor"] = box.BackgroundColor;
+                    wire["textColor"] = box.TextColor;
+                }
+                boxes.Add(wire);
             }
         }
         var payload = new JsonObject

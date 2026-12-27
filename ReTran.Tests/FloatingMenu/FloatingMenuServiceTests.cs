@@ -84,34 +84,124 @@ public class FloatingMenuServiceTests
     }
 
     /// <summary>
-    /// Pipeline fake: records Start/Stop/ListSources calls, carries an optional start fault, raises
-    /// nothing automatically. Fake pipeline: ghi log các lời gọi Start/Stop/ListSources, mang lỗi
-    /// start tùy chọn, không tự phát event.
+    /// Pipeline fake backed by one mutable runtime snapshot. It records lifecycle calls and raises
+    /// nothing automatically, so tests stay in control of state transitions.
+    /// Fake pipeline dựa trên một snapshot runtime có thể đổi. Nó ghi log các lời gọi vòng đời và
+    /// không tự phát event để test kiểm soát các chuyển trạng thái.
     /// </summary>
     private sealed class FakePipeline : IPipelineControl
     {
-        public bool IsRunning { get; set; }
+        private PipelineRuntimePhase _phase = PipelineRuntimePhase.Stopped;
+
+        public PipelineRuntimePhase Phase
+        {
+            get => _phase;
+            set => _phase = value;
+        }
+
+        public bool IsBusy { get; set; }
+        public bool IsRunning
+        {
+            get => Phase == PipelineRuntimePhase.Running;
+            set => Phase = value ? PipelineRuntimePhase.Running : PipelineRuntimePhase.Stopped;
+        }
+
         public SourceSelection? ActiveSource { get; set; }
+        public string? Error { get; set; }
+        public Exception? RuntimeException { get; set; }
+        public PipelineRuntimeSnapshot Runtime
+        {
+            get
+            {
+                if (RuntimeException is not null) throw RuntimeException;
+                return new(Phase, IsBusy, ActiveSource, ActiveSource, Error);
+            }
+        }
         public List<SourceSelection> Started { get; } = new();
+        public List<SourceSelection> Replaced { get; } = new();
+        public List<AppSettings> SettingsAtReplace { get; } = new();
+        public TaskCompletionSource? ReplaceStarted { get; set; }
+        public TaskCompletionSource? ReplaceRelease { get; set; }
+        private int _activeReplaces;
+        public int ActiveReplaces => _activeReplaces;
+        public int MaxConcurrentReplaces { get; private set; }
+        public int RunCalls { get; private set; }
+        public int PauseCalls { get; private set; }
+        public int RestartCalls { get; private set; }
         public int StopCalls { get; private set; }
         public int ListSourcesCalls { get; private set; }
         public (IReadOnlyList<MonitorInfo> Monitors, IReadOnlyList<WindowInfo> Windows) SourcesResult { get; set; } =
             (Array.Empty<MonitorInfo>(), Array.Empty<WindowInfo>());
         public Exception? StartException { get; set; }
+        public Exception? ReplaceException { get; set; }
+        public Exception? StopException { get; set; }
+        public Func<AppSettings>? SettingsReader { get; set; }
 
         public Task StartAsync(SourceSelection source, CancellationToken ct)
         {
             Started.Add(source);
             if (StartException is not null) return Task.FromException(StartException);
-            IsRunning = true;
+            Phase = PipelineRuntimePhase.Running;
             ActiveSource = source;
             return Task.CompletedTask;
+        }
+
+        public Task StartCoreAsync(SourceSelection source, CancellationToken ct)
+        {
+            Started.Add(source);
+            if (StartException is not null) return Task.FromException(StartException);
+            Phase = PipelineRuntimePhase.Ready;
+            ActiveSource = source;
+            return Task.CompletedTask;
+        }
+
+        public Task RunAsync(CancellationToken ct)
+        {
+            RunCalls++;
+            if (StartException is not null) return Task.FromException(StartException);
+            Phase = PipelineRuntimePhase.Running;
+            return Task.CompletedTask;
+        }
+
+        public Task PauseAsync(CancellationToken ct)
+        {
+            PauseCalls++;
+            if (StartException is not null) return Task.FromException(StartException);
+            Phase = PipelineRuntimePhase.Paused;
+            return Task.CompletedTask;
+        }
+
+        public Task RestartAsync(CancellationToken ct)
+        {
+            RestartCalls++;
+            if (StartException is not null) return Task.FromException(StartException);
+            return Task.CompletedTask;
+        }
+
+        public async Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct)
+        {
+            Replaced.Add(source);
+            SettingsAtReplace.Add(SettingsReader?.Invoke() ?? throw new InvalidOperationException("settings reader is not configured"));
+            int active = System.Threading.Interlocked.Increment(ref _activeReplaces);
+            MaxConcurrentReplaces = Math.Max(MaxConcurrentReplaces, active);
+            try
+            {
+                ReplaceStarted?.TrySetResult();
+                if (ReplaceRelease is { } release) await release.Task;
+                if (ReplaceException is not null) throw ReplaceException;
+                ActiveSource = source;
+            }
+            finally
+            {
+                System.Threading.Interlocked.Decrement(ref _activeReplaces);
+            }
         }
 
         public Task StopAsync(CancellationToken ct)
         {
             StopCalls++;
-            IsRunning = false;
+            if (StopException is not null) return Task.FromException(StopException);
+            Phase = PipelineRuntimePhase.Stopped;
             ActiveSource = null;
             return Task.CompletedTask;
         }
@@ -123,17 +213,17 @@ public class FloatingMenuServiceTests
             return Task.FromResult(SourcesResult);
         }
 
-        // Real accessors so the two subscriptions (RunStats + service) are actually exercised: the
-        // add/remove counts back the subscribe-at-ctor / unsubscribe-at-Dispose assertions, and the
-        // Raise* helpers fire the events for tests. Accessor thật để hai đăng ký (RunStats + service)
-        // được chạy thực sự: số đếm add/remove phục vụ assert subscribe-khi-dựng /
-        // unsubscribe-khi-Dispose; Raise* để test phát event.
+        // Real accessors so subscriptions are exercised and add/remove counts prove wiring and teardown.
+        // Accessor thật để các đăng ký được chạy và số đếm add/remove chứng minh việc nối/ngắt event.
         public int StateChangedAdds { get; private set; }
         public int StateChangedRemoves { get; private set; }
+        public int RuntimeChangedAdds { get; private set; }
+        public int RuntimeChangedRemoves { get; private set; }
         public int PipelineStateChangedAdds { get; private set; }
         public int PipelineStateChangedRemoves { get; private set; }
 
         private Action? _stateChanged;
+        private Action? _runtimeChanged;
         private Action<bool, string?>? _pipelineStateChanged;
 
         public event Action? StateChanged
@@ -142,16 +232,20 @@ public class FloatingMenuServiceTests
             remove { _stateChanged -= value; StateChangedRemoves++; }
         }
 
+        public event Action? RuntimeChanged
+        {
+            add { _runtimeChanged += value; RuntimeChangedAdds++; }
+            remove { _runtimeChanged -= value; RuntimeChangedRemoves++; }
+        }
+
         public event Action<bool, string?>? PipelineStateChanged
         {
             add { _pipelineStateChanged += value; PipelineStateChangedAdds++; }
             remove { _pipelineStateChanged -= value; PipelineStateChangedRemoves++; }
         }
 
-        /// <summary>Fires StateChanged as the pipeline would after a start/stop. Phát StateChanged như pipeline sau một lần start/stop.</summary>
         public void RaiseStateChanged() => _stateChanged?.Invoke();
-
-        /// <summary>Fires PipelineStateChanged (abrupt stop etc.). Phát PipelineStateChanged (dừng đột xuất v.v.).</summary>
+        public void RaiseRuntimeChanged() => _runtimeChanged?.Invoke();
         public void RaisePipelineStateChanged(bool running, string? reason) => _pipelineStateChanged?.Invoke(running, reason);
     }
 
@@ -159,10 +253,15 @@ public class FloatingMenuServiceTests
     private sealed class FakeTray : ITrayHost
     {
         public List<(string Title, string Text, BalloonIcon Icon)> Balloons { get; } = new();
+        public TaskCompletionSource<(string Title, string Text, BalloonIcon Icon)>? BalloonShown { get; set; }
         public bool IsCreated => true;
         public void Create(nint iconHandle, string tooltip, Func<IReadOnlyList<TrayCommand>> menuProvider) { }
         public void Remove() { }
-        public void ShowBalloon(string title, string text, BalloonIcon icon) => Balloons.Add((title, text, icon));
+        public void ShowBalloon(string title, string text, BalloonIcon icon)
+        {
+            Balloons.Add((title, text, icon));
+            BalloonShown?.TrySetResult((title, text, icon));
+        }
         // Accessor rỗng: fake không bao giờ bắn event — tránh CS0067 mà vẫn đúng hợp đồng ITrayHost.
         public event Action<TrayCommandId>? CommandSelected { add { } remove { } }
         public void Dispose() { }
@@ -198,11 +297,15 @@ public class FloatingMenuServiceTests
         public FloatingMenuService Service { get; }
         public IWallpaperStore? WallpaperStore { get; }
 
-        private Fixture(string dir, TimeSpan? redrawInterval, IWallpaperStore? wallpaperStore)
+        private Fixture(string dir, TimeSpan? redrawInterval, IWallpaperStore? wallpaperStore,
+            Func<string, string>? readText)
         {
             _dir = dir;
             WallpaperStore = wallpaperStore;
-            Settings = new AppSettingsService(Path.Combine(dir, "settings.json"));
+            string path = Path.Combine(dir, "settings.json");
+            Settings = readText is null
+                ? new AppSettingsService(path)
+                : new AppSettingsService(path, File.Exists, readText);
             // Pin vi: the default follows the machine's UI culture and tests must not depend on it — CI
             // runners are en-US, where an unpinned service would label monitors "Monitor N" and break
             // assertions written against the Vietnamese defaults.
@@ -212,21 +315,23 @@ public class FloatingMenuServiceTests
             L = new I18nService();
             L.Set("vi");
             Stats = new RunStats(Preview, Overlay, Pipeline, now: () => _statsTick);
+            Pipeline.SettingsReader = () => Settings.Load();
             Notifier = new AppNotifier(Toast, Tray, () => false, () => false, NullLogger<AppNotifier>.Instance);
-            Service = new FloatingMenuService(Settings, OverlayToggle, Pipeline, Host, Notifier, Stats, L,
+            Service = new FloatingMenuService(Settings, new SourceSelectionCoordinator(Settings),
+                OverlayToggle, Pipeline, Host, Notifier, Stats, L,
                 Log, redrawInterval, wallpaperStore: wallpaperStore,
                 wallpaperLog: NullLogger<WallpaperRenderCache>.Instance);
             Service.DrawClock = () => DateTime.UnixEpoch.AddMilliseconds(_drawMs);
         }
 
         public static Fixture Create(TimeSpan? redrawInterval = null, bool withWallpaperStore = false,
-            IWallpaperStore? wallpaperStore = null)
+            IWallpaperStore? wallpaperStore = null, Func<string, string>? readText = null)
         {
             string dir = Path.Combine(Path.GetTempPath(), "retran-menu-tests", Guid.NewGuid().ToString("N"));
             IWallpaperStore? store = wallpaperStore ?? (withWallpaperStore
                 ? new AppWallpaperStore(Path.Combine(dir, "appearance"))
                 : null);
-            return new Fixture(dir, redrawInterval, store);
+            return new Fixture(dir, redrawInterval, store, readText);
         }
 
         /// <summary>Advances the virtual redraw clock past the default 66 ms window. Đẩy đồng hồ redraw ảo qua cửa sổ 66 ms mặc định.</summary>
@@ -255,7 +360,7 @@ public class FloatingMenuServiceTests
         fx.Save(new AppSettings("google", "auto", "vi", null, SourceUseWindow: false, SourceMonitor: 1));
         fx.Service.Start();
 
-        await fx.Service.StartPipelineAsync();
+        await fx.Service.PrimaryActionAsync();
 
         Assert.Equal(new SourceSelection(false, 1, null), fx.Pipeline.Started.Single());
     }
@@ -269,7 +374,7 @@ public class FloatingMenuServiceTests
         string before = File.ReadAllText(fx.SettingsPath);
         fx.Advance();
 
-        await fx.Service.StartPipelineAsync();
+        await fx.Service.PrimaryActionAsync();
 
         Assert.Empty(fx.Pipeline.Started);                        // D10: StartAsync không được gọi
         Assert.Equal(before, File.ReadAllText(fx.SettingsPath));  // settings giữ nguyên
@@ -288,7 +393,7 @@ public class FloatingMenuServiceTests
         fx.Service.Start();
         fx.Advance();
 
-        await fx.Service.StartPipelineAsync();
+        await fx.Service.PrimaryActionAsync();
 
         MenuState state = fx.Service.LastDrawnState!;
         Assert.NotNull(state.ErrorLine);
@@ -297,6 +402,130 @@ public class FloatingMenuServiceTests
         var balloon = fx.Tray.Balloons.Single();
         Assert.Equal(state.ErrorLine, balloon.Text);
         Assert.Equal(BalloonIcon.Error, balloon.Icon);
+    }
+
+    [Fact]
+    public async Task PrimaryAction_Stopped_CallsStartCoreWithPersistedSource()
+    {
+        using var fx = Fixture.Create();
+        fx.Save(new AppSettings("google", "auto", "vi", null, SourceUseWindow: false, SourceMonitor: 1));
+        fx.Service.Start();
+
+        await fx.Service.PrimaryActionAsync();
+
+        Assert.Equal(new SourceSelection(false, 1, null), fx.Pipeline.Started.Single());
+        Assert.Equal(PipelineRuntimePhase.Ready, fx.Pipeline.Phase);
+    }
+
+    [Fact]
+    public async Task PrimaryAction_Ready_CallsRun()
+    {
+        using var fx = Fixture.Create();
+        fx.Pipeline.Phase = PipelineRuntimePhase.Ready;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Service.Start();
+
+        await fx.Service.PrimaryActionAsync();
+
+        Assert.Equal(1, fx.Pipeline.RunCalls);
+        Assert.Equal(PipelineRuntimePhase.Running, fx.Pipeline.Phase);
+    }
+
+    [Fact]
+    public async Task PrimaryAction_Running_CallsPause()
+    {
+        using var fx = Fixture.Create();
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Service.Start();
+
+        await fx.Service.PrimaryActionAsync();
+
+        Assert.Equal(1, fx.Pipeline.PauseCalls);
+        Assert.Equal(PipelineRuntimePhase.Paused, fx.Pipeline.Phase);
+    }
+
+    [Fact]
+    public async Task PrimaryAction_Transitioning_DoesNotCallController()
+    {
+        using var fx = Fixture.Create();
+        fx.Pipeline.Phase = PipelineRuntimePhase.Starting;
+        fx.Pipeline.IsBusy = true;
+        fx.Service.Start();
+
+        await fx.Service.PrimaryActionAsync();
+
+        Assert.Empty(fx.Pipeline.Started);
+        Assert.Equal(0, fx.Pipeline.RunCalls);
+        Assert.Equal(0, fx.Pipeline.PauseCalls);
+    }
+
+    [Fact]
+    public async Task RestartAction_CallsControllerRestart()
+    {
+        using var fx = Fixture.Create();
+        fx.Pipeline.Phase = PipelineRuntimePhase.Ready;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Service.Start();
+
+        await fx.Service.RestartActionAsync();
+
+        Assert.Equal(1, fx.Pipeline.RestartCalls);
+    }
+
+    [Fact]
+    public async Task StopAction_CallsControllerStop()
+    {
+        using var fx = Fixture.Create();
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Service.Start();
+
+        await fx.Service.StopActionAsync();
+
+        Assert.Equal(1, fx.Pipeline.StopCalls);
+        Assert.Equal(PipelineRuntimePhase.Stopped, fx.Pipeline.Phase);
+    }
+
+    [Fact]
+    public async Task StopAction_UnacknowledgedFailure_ReportsErrorLineAndNotifier()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        string message = "core.stop was not acknowledged; the pipeline state was preserved. Retry Stop.";
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.StopException = new InvalidOperationException(message);
+        fx.Service.Start();
+        fx.Advance();
+
+        await fx.Service.StopActionAsync();
+
+        Assert.Equal(1, fx.Pipeline.StopCalls);
+        Assert.Equal(PipelineRuntimePhase.Running, fx.Pipeline.Phase);
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        string error = fx.L.Fmt("deck.error.stop", message);
+        Assert.Equal(error, fx.Service.LastDrawnState!.ErrorLine);
+        Assert.Equal(error, fx.Tray.Balloons.Single().Text);
+        Assert.Contains("Pipeline stop failed.", fx.Log.Warnings.Single());
+    }
+
+    [Fact]
+    public void RuntimeRowClicks_UseSeparatePrimaryRestartStopZones()
+    {
+        using var fx = Fixture.Create();
+        fx.Pipeline.Phase = PipelineRuntimePhase.Ready;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Service.Start();
+
+        // OnPanelClicked takes panel coordinates; the 72 px zones start at window x=112.
+        fx.Service.OnPanelClicked(124, 58); // primary
+        fx.Service.OnPanelClicked(196, 58); // restart
+        fx.Service.OnPanelClicked(268, 58); // stop
+
+        Assert.Equal(1, fx.Pipeline.RunCalls);
+        Assert.Equal(1, fx.Pipeline.RestartCalls);
+        Assert.Equal(1, fx.Pipeline.StopCalls);
     }
 
     [Fact]
@@ -327,6 +556,48 @@ public class FloatingMenuServiceTests
         fx.Service.ToggleOverlay();
         Assert.False(fx.OverlayToggle.IsEnabled);
         Assert.Equal([true, false], fx.OverlayToggle.Calls);
+        Assert.Empty(fx.Pipeline.Replaced);
+    }
+
+    [Fact]
+    public void FloatingMenuToggle_OwnerServiceDoesNotReplaceSession()
+    {
+        using var fx = Fixture.Create();
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Service.Start();
+
+        fx.Service.SetEnabled(false);
+
+        Assert.False(fx.Service.IsVisible);
+        Assert.False(fx.Settings.Load().FloatingMenuOn);
+        Assert.Empty(fx.Pipeline.Replaced);
+        Assert.Empty(fx.OverlayToggle.Calls);
+    }
+
+    [Fact]
+    public void SettingsChanged_ExternalValueRedrawsMenuWithoutAnotherWrite()
+    {
+        using var fx = Fixture.Create();
+        fx.Service.Start();
+        fx.Advance();
+        int changes = 0;
+        void CountChanged() => changes++;
+        fx.Settings.Changed += CountChanged;
+        try
+        {
+            fx.Save(new AppSettings("google", "auto", "ja", null, OcrFps: 7));
+        }
+        finally
+        {
+            fx.Settings.Changed -= CountChanged;
+        }
+
+        Assert.Equal(1, changes); // store phát một lần; menu chỉ redraw, không ghi giá trị trùng
+        Assert.Equal("ja", fx.Settings.Load().Dst);
+        Assert.Equal(7, fx.Settings.Load().OcrFps);
+        Assert.Equal("ja", fx.Service.LastDrawnState!.Dst);
+        Assert.Equal(7, fx.Service.LastDrawnState.OcrFps);
     }
 
     // T23e lock-discipline regression (reviewer, task 23d): the Overlay row must dispatch
@@ -380,34 +651,370 @@ public class FloatingMenuServiceTests
         Assert.False(fx.OverlayToggle.IsEnabled);
     }
 
+    [Theory]
+    [InlineData("dst")]
+    [InlineData("src")]
+    [InlineData("ocrFps")]
+    [InlineData("captureFps")]
+    [InlineData("mergeLines")]
+    public async Task QuickSetting_Session_PersistsThenReplacesSameActiveSource(string setting)
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 1, null);
+        fx.Save(new AppSettings("google", "auto", "vi", null,
+            OcrFps: 3, CaptureFps: 10, OcrMergeLines: true,
+            SourceUseWindow: false, SourceMonitor: 1));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Ready;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Service.Start();
+
+        switch (setting)
+        {
+            case "dst": await fx.Service.CycleDst(true); break;
+            case "src": await fx.Service.CycleSrc(true); break;
+            case "ocrFps": await fx.Service.StepOcrFps(+1); break;
+            case "captureFps": await fx.Service.StepCaptureFps(-1); break;
+            case "mergeLines": await fx.Service.ToggleMergeLines(); break;
+            default: throw new ArgumentOutOfRangeException(nameof(setting), setting, null);
+        }
+
+        AppSettings persisted = fx.Settings.Load();
+        AppSettings expected = setting switch
+        {
+            "dst" => persisted with { Dst = "en" },
+            "src" => persisted with { Src = "en" },
+            "ocrFps" => persisted with { OcrFps = 4 },
+            "captureFps" => persisted with { CaptureFps = 9 },
+            _ => persisted with { OcrMergeLines = false },
+        };
+        Assert.Equal(expected.Dst, persisted.Dst);
+        Assert.Equal(expected.Src, persisted.Src);
+        Assert.Equal(expected.OcrFps, persisted.OcrFps);
+        Assert.Equal(expected.CaptureFps, persisted.CaptureFps);
+        Assert.Equal(expected.OcrMergeLines, persisted.OcrMergeLines);
+        Assert.Equal(new SourceSelection(false, 1, null), fx.Pipeline.Replaced.Single());
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        Assert.Equal(setting switch
+        {
+            "dst" => "en",
+            "src" => "en",
+            "ocrFps" => 4,
+            "captureFps" => 9,
+            _ => false,
+        }, setting switch
+        {
+            "dst" => (object)fx.Pipeline.SettingsAtReplace.Single().Dst,
+            "src" => fx.Pipeline.SettingsAtReplace.Single().Src,
+            "ocrFps" => fx.Pipeline.SettingsAtReplace.Single().OcrFps,
+            "captureFps" => fx.Pipeline.SettingsAtReplace.Single().CaptureFps,
+            _ => fx.Pipeline.SettingsAtReplace.Single().OcrMergeLines,
+        });
+        Assert.Empty(fx.Pipeline.Started);
+        Assert.Equal(0, fx.Pipeline.RunCalls);
+        Assert.Equal(0, fx.Pipeline.PauseCalls);
+        Assert.Equal(0, fx.Pipeline.RestartCalls);
+        Assert.Equal(0, fx.Pipeline.StopCalls);
+    }
+
     [Fact]
-    public void CycleDst_WrapsAndPersistsImmediately()
+    public async Task QuickSetting_ReplaceFailure_RestoresCommittedValueAndReportsError()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        fx.Save(new AppSettings("google", "auto", "vi", null));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.ReplaceException = new RpcException(-32000, "replace failed");
+        fx.Service.Start();
+        fx.Advance();
+
+        await fx.Service.CycleDst(true);
+
+        Assert.Equal("vi", fx.Settings.Load().Dst);
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        string error = fx.L.Fmt("deck.error.replaceSource", "replace failed");
+        Assert.Equal(error, fx.Service.LastDrawnState!.ErrorLine);
+        Assert.Equal("vi", fx.Service.LastDrawnState.Dst);
+        Assert.Equal(error, fx.Tray.Balloons.Single().Text);
+    }
+
+    [Fact]
+    public async Task QuickSetting_ReplaceCancelled_RestoresCommittedValueAndDraw()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        fx.Save(new AppSettings("google", "auto", "vi", null));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.ReplaceException = new OperationCanceledException();
+        fx.Service.Start();
+        fx.Advance();
+
+        await fx.Service.CycleDst(true);
+
+        Assert.Equal("vi", fx.Settings.Load().Dst);
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        Assert.Null(fx.Service.LastDrawnState!.ErrorLine);
+        Assert.Equal("vi", fx.Service.LastDrawnState.Dst);
+        Assert.Empty(fx.Tray.Balloons);
+    }
+
+    [Fact]
+    public async Task QuickSetting_NewerChangeDuringReplacement_IsNotOverwritten()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        AppSettings initial = new("google", "auto", "vi", null);
+        fx.Save(initial);
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.ReplaceException = new RpcException(-32000, "replace failed");
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Service.Start();
+        fx.Advance();
+
+        Task apply = fx.Service.CycleDst(true);
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        fx.Save(initial with { Dst = "ko" });
+        fx.Pipeline.ReplaceRelease.TrySetResult();
+        await apply;
+
+        Assert.Equal("ko", fx.Settings.Load().Dst);
+        Assert.Equal("ko", fx.Service.LastDrawnState!.Dst);
+        Assert.Contains("replace failed", fx.Service.LastDrawnState.ErrorLine!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task QuickSetting_CapturesPreviousAtomically_AgainstCrossSurfaceWrite()
+    {
+        int reads = 0;
+        int readsAtReplace = -1;
+        bool replacementStarted = false;
+        string newerJson = string.Empty;
+        using var fx = Fixture.Create(readText: path =>
+        {
+            int read = Interlocked.Increment(ref reads);
+            // The legacy Load-then-Update path exposes a second read before the replacement starts.
+            // A second surface writes there; the atomic path has no such gap and reaches rollback only
+            // after replacementStarted is true.
+            if (read == 2 && !replacementStarted)
+            {
+                File.WriteAllText(path, newerJson);
+                return File.ReadAllText(path);
+            }
+
+            return File.ReadAllText(path);
+        });
+        AppSettings initial = new("google", "auto", "vi", null);
+        fx.Save(initial);
+        string initialJson = File.ReadAllText(fx.SettingsPath);
+        fx.Save(initial with { Dst = "ja" });
+        newerJson = File.ReadAllText(fx.SettingsPath);
+        File.WriteAllText(fx.SettingsPath, initialJson);
+
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Pipeline.ReplaceException = new RpcException(-32000, "replace failed");
+        fx.Pipeline.SettingsReader = () =>
+        {
+            readsAtReplace = Volatile.Read(ref reads);
+            replacementStarted = true;
+            return fx.Settings.Load();
+        };
+
+        // Keep the menu hidden so the only reads are the quick-update path and its rollback.
+        await fx.Service.CycleDst(true);
+
+        Assert.Equal(1, readsAtReplace);
+        Assert.Equal("en", fx.Pipeline.SettingsAtReplace.Single().Dst);
+        Assert.Equal("vi", fx.Settings.Load().Dst);
+    }
+
+    [Fact]
+    public async Task QuickSetting_ReplaceFailure_RollbackPersistenceFailureIsReported()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        fx.Save(new AppSettings("google", "auto", "vi", null));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.ReplaceException = new RpcException(-32000, "replace failed");
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Service.Start();
+        fx.Advance();
+
+        Task apply = fx.Service.CycleDst(true);
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        File.SetAttributes(fx.SettingsPath, FileAttributes.ReadOnly);
+        try
+        {
+            fx.Pipeline.ReplaceRelease.TrySetResult();
+            await apply;
+        }
+        finally
+        {
+            File.SetAttributes(fx.SettingsPath, FileAttributes.Normal);
+        }
+
+        Assert.Equal("en", fx.Settings.Load().Dst);
+        string error = fx.Service.LastDrawnState!.ErrorLine!;
+        Assert.Contains("replace failed", error, StringComparison.Ordinal);
+        Assert.Contains(fx.L["settings.status.saveFailed"], error, StringComparison.Ordinal);
+        Assert.Equal("en", fx.Service.LastDrawnState.Dst);
+        Assert.Contains(fx.L["settings.status.saveFailed"], fx.Tray.Balloons.Single().Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task QuickSetting_ReplaceCancelled_RollbackPersistenceFailureIsReported()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        fx.Save(new AppSettings("google", "auto", "vi", null));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.ReplaceException = new OperationCanceledException();
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Service.Start();
+        fx.Advance();
+
+        Task apply = fx.Service.CycleDst(true);
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        File.SetAttributes(fx.SettingsPath, FileAttributes.ReadOnly);
+        try
+        {
+            fx.Pipeline.ReplaceRelease.TrySetResult();
+            await apply;
+        }
+        finally
+        {
+            File.SetAttributes(fx.SettingsPath, FileAttributes.Normal);
+        }
+
+        Assert.Equal("en", fx.Settings.Load().Dst);
+        string saveFailed = fx.L["settings.status.saveFailed"];
+        Assert.Equal(saveFailed, fx.Service.LastDrawnState!.ErrorLine);
+        Assert.Equal("en", fx.Service.LastDrawnState.Dst);
+        Assert.Equal(saveFailed, fx.Tray.Balloons.Single().Text);
+    }
+
+    [Fact]
+    public async Task QuickSetting_FireAndForgetRuntimeFailure_IsObservedAndReported()
+    {
+        using var fx = Fixture.Create();
+        fx.Save(new AppSettings("google", "auto", "vi", null));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Tray.BalloonShown = new TaskCompletionSource<(string, string, BalloonIcon)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Service.Start();
+        fx.Advance();
+
+        try
+        {
+            fx.Pipeline.RuntimeException = new InvalidOperationException("runtime failed");
+            fx.Host.RaisePanelClicked(160, 190); // Dst row.
+            var balloon = await fx.Tray.BalloonShown.Task.WaitAsync(
+                TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.Equal(fx.L.Fmt("menu.error.quickSettingFailed", "runtime failed"), balloon.Item2);
+            Assert.Contains("Floating-menu quick setting failed.", fx.Log.Warnings);
+        }
+        finally
+        {
+            fx.Pipeline.RuntimeException = null;
+        }
+    }
+
+    [Fact]
+    public async Task QuickSetting_FireAndForgetRedrawFailure_IsObservedAndReported()
+    {
+        using var fx = Fixture.Create();
+        fx.Save(new AppSettings("google", "auto", "vi", null));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Pipeline.ReplaceException = new OperationCanceledException();
+        int draws = 0;
+        TaskCompletionSource redrawFailed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Tray.BalloonShown = new TaskCompletionSource<(string, string, BalloonIcon)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Service.Start();
+        fx.Advance();
+        fx.Host.OnDrawMenu = _ =>
+        {
+            if (Interlocked.Increment(ref draws) == 2)
+            {
+                redrawFailed.TrySetResult();
+                throw new InvalidOperationException("draw failed");
+            }
+        };
+
+        fx.Host.RaisePanelClicked(160, 190); // Dst row.
+        await redrawFailed.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        var balloon = await fx.Tray.BalloonShown.Task.WaitAsync(
+            TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(fx.L.Fmt("menu.error.quickSettingFailed", "draw failed"), balloon.Item2);
+        Assert.Contains("Floating-menu quick setting failed.", fx.Log.Warnings);
+    }
+
+    [Fact]
+    public async Task QuickSteps_SecondWaitsForFirstAndKeepsLastIntendedValue()
+    {
+        using var fx = Fixture.Create();
+        fx.Pipeline.Phase = PipelineRuntimePhase.Ready;
+        fx.Pipeline.ActiveSource = new SourceSelection(false, 0, null);
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Service.Start();
+
+        Task first = fx.Service.StepOcrFps(+1);
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(4, fx.Settings.Load().OcrFps);
+
+        Task second = fx.Service.StepOcrFps(+1);
+        Assert.False(second.IsCompleted);
+        Assert.Equal(4, fx.Settings.Load().OcrFps);
+        Assert.Single(fx.Pipeline.Replaced);
+
+        fx.Pipeline.ReplaceRelease.TrySetResult();
+        await first;
+        await second;
+
+        Assert.Equal(5, fx.Settings.Load().OcrFps);
+        Assert.Equal(2, fx.Pipeline.Replaced.Count);
+        Assert.Equal(1, fx.Pipeline.MaxConcurrentReplaces);
+        Assert.Equal(new[] { 4, 5 }, fx.Pipeline.SettingsAtReplace.Select(s => s.OcrFps).ToArray());
+    }
+
+    [Fact]
+    public async Task CycleDst_WrapsAndPersistsImmediately()
     {
         using var fx = Fixture.Create();
         fx.Save(new AppSettings("google", "auto", "es", null));  // mã cuối của DstCodes
         fx.Service.Start();
 
-        fx.Service.CycleDst(true);   // es → vi (vòng về đầu)
+        await fx.Service.CycleDst(true);   // es → vi (vòng về đầu)
         Assert.Equal("vi", fx.Settings.Load().Dst);
 
-        fx.Service.CycleDst(false);  // vi → es (vòng về cuối)
+        await fx.Service.CycleDst(false);  // vi → es (vòng về cuối)
         Assert.Equal("es", fx.Settings.Load().Dst);
     }
 
     [Fact]
-    public void StepFps_ClampsAtBounds()
+    public async Task StepFps_ClampsAtBounds()
     {
         using var fx = Fixture.Create();
         fx.Save(new AppSettings("google", "auto", "vi", null, OcrFps: 60, CaptureFps: 1));
         fx.Service.Start();
 
-        fx.Service.StepOcrFps(+1);     // 60 + 1 → kẹp về 60
+        await fx.Service.StepOcrFps(+1);     // 60 + 1 → kẹp về 60
         Assert.Equal(60, fx.Settings.Load().OcrFps);
 
-        fx.Service.StepCaptureFps(-1); // 1 − 1 → kẹp về 1
+        await fx.Service.StepCaptureFps(-1); // 1 − 1 → kẹp về 1
         Assert.Equal(1, fx.Settings.Load().CaptureFps);
 
-        fx.Service.StepOcrFps(-5);     // 60 − 5 = 55 (bước thường, không dính biên)
+        await fx.Service.StepOcrFps(-5);     // 60 − 5 = 55 (bước thường, không dính biên)
         Assert.Equal(55, fx.Settings.Load().OcrFps);
     }
 
@@ -430,23 +1037,93 @@ public class FloatingMenuServiceTests
     }
 
     [Fact]
-    public void SelectSource_Window_PersistsTriple()
+    public async Task SelectSource_WithoutSession_PersistsPendingSourceWithoutReplacing()
     {
         using var fx = Fixture.Create();
-        fx.Pipeline.IsRunning = true;  // pipeline đang chạy: chọn nguồn không được Stop nó
+        fx.Save(new AppSettings("google", "auto", "vi", null, SourceUseWindow: false, SourceMonitor: 0));
         fx.Service.Start();
 
-        fx.Service.SelectSource(new SourceItem(false, -1, "game.exe — Game", "0xABC"));
+        await fx.Service.SelectSourceAsync(new SourceItem(false, -1, "game.exe — Game", "0xABC"));
 
         AppSettings s = fx.Settings.Load();
         Assert.True(s.SourceUseWindow);
         Assert.Equal("0xABC", s.SourceHwnd);
-        Assert.Equal(0, fx.Pipeline.StopCalls);  // không Stop hộ pipeline đang chạy
+        Assert.Empty(fx.Pipeline.Replaced);
+        Assert.Equal(0, fx.Pipeline.StopCalls);
 
-        fx.Service.SelectSource(new SourceItem(true, 1, "Màn hình 2", null));
+        await fx.Service.SelectSourceAsync(new SourceItem(true, 1, "Màn hình 2", null));
         s = fx.Settings.Load();
         Assert.False(s.SourceUseWindow);
         Assert.Equal(1, s.SourceMonitor);
+        Assert.Empty(fx.Pipeline.Replaced);
+    }
+
+    [Fact]
+    public async Task SelectSource_Session_PersistsBeforeReplaceSource()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        fx.Save(new AppSettings("google", "auto", "vi", null, SourceUseWindow: false, SourceMonitor: 0));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Ready;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Service.Start();
+
+        await fx.Service.SelectSourceAsync(new SourceItem(false, -1, "game.exe — Game", "0xABC"));
+
+        AppSettings persisted = fx.Settings.Load();
+        Assert.True(persisted.SourceUseWindow);
+        Assert.Equal("0xABC", persisted.SourceHwnd);
+        Assert.Equal(new SourceSelection(true, 0, "0xABC"), fx.Pipeline.Replaced.Single());
+        Assert.True(fx.Pipeline.SettingsAtReplace.Single().SourceUseWindow);
+        Assert.Equal("0xABC", fx.Pipeline.SettingsAtReplace.Single().SourceHwnd);
+        Assert.Equal(new SourceSelection(true, 0, "0xABC"), fx.Pipeline.ActiveSource);
+    }
+
+    [Fact]
+    public async Task SelectSource_ReplaceFailure_RestoresCommittedSourceAndReportsError()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        fx.Save(new AppSettings("google", "auto", "vi", null, SourceUseWindow: false, SourceMonitor: 0));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Ready;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.ReplaceException = new RpcException(-32000, "replace failed");
+        fx.Service.Start();
+        fx.Advance();
+
+        await fx.Service.SelectSourceAsync(new SourceItem(false, -1, "game.exe — Game", "0xABC"));
+
+        AppSettings restored = fx.Settings.Load();
+        Assert.False(restored.SourceUseWindow);
+        Assert.Equal(0, restored.SourceMonitor);
+        Assert.Null(restored.SourceHwnd);
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        string error = fx.L.Fmt("deck.error.replaceSource", "replace failed");
+        Assert.Equal(error, fx.Service.LastDrawnState!.ErrorLine);
+        Assert.Equal(error, fx.Tray.Balloons.Single().Text);
+    }
+
+    [Fact]
+    public async Task SelectSource_ReplaceCancelled_RestoresCommittedSourceWithoutError()
+    {
+        using var fx = Fixture.Create();
+        SourceSelection committed = new(false, 0, null);
+        fx.Save(new AppSettings("google", "auto", "vi", null, SourceUseWindow: false, SourceMonitor: 0));
+        fx.Pipeline.Phase = PipelineRuntimePhase.Running;
+        fx.Pipeline.ActiveSource = committed;
+        fx.Pipeline.ReplaceException = new OperationCanceledException();
+        fx.Service.Start();
+        fx.Advance();
+
+        await fx.Service.SelectSourceAsync(new SourceItem(true, 1, "Màn hình 2", null));
+
+        AppSettings restored = fx.Settings.Load();
+        Assert.False(restored.SourceUseWindow);
+        Assert.Equal(0, restored.SourceMonitor);
+        Assert.Null(restored.SourceHwnd);
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        Assert.Null(fx.Service.LastDrawnState!.ErrorLine);
+        Assert.Empty(fx.Tray.Balloons);
     }
 
     [Fact]
@@ -491,16 +1168,17 @@ public class FloatingMenuServiceTests
     }
 
     [Fact]
-    public void RapidStateChanges_DrawnAtMostEveryInterval()
+    public async Task RapidStateChanges_DrawnAtMostEveryInterval()
     {
         using var fx = Fixture.Create(redrawInterval: TimeSpan.FromHours(1));  // cửa sổ throttle khổng lồ
         fx.Service.Start();  // vẽ ban đầu (bypass throttle — window vừa hiện không được để trống)
 
-        fx.Service.CycleDst(true);
-        fx.Service.CycleSrc(true);
-        fx.Service.StepOcrFps(+1);
-        fx.Service.StepCaptureFps(+1);
-        fx.Service.ToggleMergeLines();  // 5 intent dồn dập, cùng mili-giây ảo
+        await Task.WhenAll(
+            fx.Service.CycleDst(true),
+            fx.Service.CycleSrc(true),
+            fx.Service.StepOcrFps(+1),
+            fx.Service.StepCaptureFps(+1),
+            fx.Service.ToggleMergeLines());  // 5 intent dồn dập, cùng mili-giây ảo
 
         Assert.True(fx.Host.DrawnBitmaps.Count <= 2,
             $"expected at most 2 draws in the throttle window, got {fx.Host.DrawnBitmaps.Count}");
@@ -559,7 +1237,7 @@ public class FloatingMenuServiceTests
         fx.Service.Start();
         fx.Advance();
 
-        await fx.Service.StartPipelineAsync();
+        await fx.Service.PrimaryActionAsync();
         string errorLine = fx.L.Fmt("menu.error.startFailed", "model OCR chưa được cài"); // Task 21: chuỗi i18n thật
         Assert.Equal(errorLine, fx.Service.LastDrawnState!.ErrorLine);  // drawn on the failure
 
@@ -740,38 +1418,41 @@ public class FloatingMenuServiceTests
     public async Task PipelineEvents_SubscribedAtCtor_RedrawOnRaise_UnsubscribedAtDispose()
     {
         using var fx = Fixture.Create();
-        // Ctor wiring: RunStats (created first in the fixture) and the service both subscribe to both
-        // pipeline events → two adds each before anything else happens.
-        Assert.Equal(2, fx.Pipeline.StateChangedAdds);
+        // RunStats keeps the legacy state event; the menu mirrors the shared runtime event instead.
+        // RunStats giữ event state cũ; menu phản chiếu event runtime dùng chung.
+        Assert.Equal(1, fx.Pipeline.StateChangedAdds);
+        Assert.Equal(1, fx.Pipeline.RuntimeChangedAdds);
         Assert.Equal(2, fx.Pipeline.PipelineStateChangedAdds);
 
         fx.Service.Start();
         int draws = fx.Host.DrawnBitmaps.Count;
         fx.Advance(); // open the leading-edge window
 
-        fx.Pipeline.IsRunning = true;      // an observable state change ...
-        fx.Pipeline.RaiseStateChanged();   // ... raised through the real event → exactly one more draw
+        fx.Pipeline.Phase = PipelineRuntimePhase.Ready; // an observable shared-state change
+        fx.Pipeline.RaiseRuntimeChanged();              // must redraw from Pipeline.Runtime
         Assert.Equal(draws + 1, fx.Host.DrawnBitmaps.Count);
+        Assert.Equal(PipelineRuntimePhase.Ready, fx.Service.LastDrawnState!.Runtime.Phase);
 
         fx.Service.Dispose();
-        Assert.Equal(1, fx.Pipeline.StateChangedRemoves);
+        Assert.Equal(0, fx.Pipeline.StateChangedRemoves); // RunStats still owns its legacy subscription.
+        Assert.Equal(1, fx.Pipeline.RuntimeChangedRemoves);
         Assert.Equal(1, fx.Pipeline.PipelineStateChangedRemoves);
 
         // Post-dispose: events and intents are safe no-ops — no draw, no persist, no re-create.
         // Sau Dispose: event và intent là no-op an toàn — không vẽ, không lưu, không tạo lại window.
         int shows = fx.Host.ShowCalls.Count;
-        fx.Pipeline.IsRunning = false;
-        fx.Pipeline.RaiseStateChanged();
+        fx.Pipeline.Phase = PipelineRuntimePhase.Stopped;
+        fx.Pipeline.RaiseRuntimeChanged();
         fx.Pipeline.RaisePipelineStateChanged(false, "test");
         fx.Save(new AppSettings("google", "auto", "vi", null)); // settings.Changed — already unsubscribed
         fx.StatsTick += 1000;
         fx.Stats.TickForTest();                                   // stats.Changed — already unsubscribed
         fx.Advance();
-        await fx.Service.StartPipelineAsync();
+        await fx.Service.PrimaryActionAsync();
         fx.Service.ToggleStats();
-        fx.Service.CycleDst(true);
+        await fx.Service.CycleDst(true);
         Assert.Equal("vi", fx.Settings.Load().Dst);                 // post-dispose intent: no mutation
-        fx.Service.SelectSource(new SourceItem(false, -1, "game.exe — Game", "0xABC"));
+        await fx.Service.SelectSourceAsync(new SourceItem(false, -1, "game.exe — Game", "0xABC"));
         Assert.False(fx.Settings.Load().SourceUseWindow);
         fx.Service.OnPanelClicked(20, 20);
         fx.Service.OnDragFinished(100, 100);
@@ -816,7 +1497,7 @@ public class FloatingMenuServiceTests
         {
             await Task.Delay(10, TestContext.Current.CancellationToken);
             fx.Advance();
-            fx.Pipeline.RaiseStateChanged();
+            fx.Pipeline.RaiseRuntimeChanged();
         }
 
         Assert.Equal(2, fx.Host.DrawnBitmaps.Count);
@@ -865,7 +1546,7 @@ public class FloatingMenuServiceTests
         {
             await Task.Delay(10, TestContext.Current.CancellationToken);
             fx.Advance();
-            fx.Pipeline.RaiseStateChanged();
+            fx.Pipeline.RaiseRuntimeChanged();
         }
 
         Assert.Equal(2, store.OpenCalls);
@@ -907,7 +1588,7 @@ public class FloatingMenuServiceTests
         {
             fx.Pipeline.IsRunning = i % 2 == 0;
             fx.Advance();
-            fx.Pipeline.RaiseStateChanged();
+            fx.Pipeline.RaiseRuntimeChanged();
         }
         Assert.True(fx.Host.DrawnBitmaps.Count >= 3);
         Assert.Equal(1, store.OpenCalls);

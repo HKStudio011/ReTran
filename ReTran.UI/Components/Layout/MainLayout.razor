@@ -1,5 +1,6 @@
 ﻿@inherits LayoutComponentBase
 @implements IDisposable
+@using ReTran_App.Core
 @using ReTran_App.Services
 @using ReTran_App.Services.Update
 @inject ToastService Toast
@@ -14,7 +15,7 @@
 @inject IJSRuntime JS
 @inject NavigationManager Navigation
 
-<div class="rt-app @(_running ? "is-live" : "")">
+<div class="rt-app @(IsRunning ? "is-live" : "")">
     <header class="rt-topbar" inert="@((_settingsOpen || _whatsNewOpen) ? "true" : null)">
         <div class="rt-brand">
             <svg class="rt-brand-mark" viewBox="0 0 128 128" aria-hidden="true">
@@ -29,17 +30,17 @@
         </div>
 
         <div class="rt-top-right">
-            @if (_errorReason is not null && !_running)
+            @if (ErrorReason is not null)
             {
-                <span class="rt-chip error" title="@(L.Fmt("deck.status.error", _errorReason))">
+                <span class="rt-chip error" title="@(L.Fmt("deck.status.error", ErrorReason))">
                     <span class="rt-lamp"></span><span class="rt-txt">@(L["deck.chip.error"])</span>
                 </span>
             }
             else
             {
-                <span class="rt-chip @(_running ? "live" : "")">
+                <span class="rt-chip @(IsRunning ? "live" : "")">
                     <span class="rt-lamp"></span>
-                    <span class="rt-txt">@(_running ? L["deck.chip.live"] : L["deck.chip.stopped"])</span>
+                    <span class="rt-txt">@(IsRunning ? L["deck.chip.live"] : L["deck.chip.stopped"])</span>
                 </span>
             }
 
@@ -92,16 +93,6 @@
 
     @* Start local LLM từ Home hoặc floating menu đều đi qua cùng concrete controller. *@
     <LlmStartupModal Pipeline="Pipeline" />
-
-    @* Toast stack: fixed góc dưới phải, z-index cao để nổi trên nội dung *@
-    <div class="rt-toasts" aria-live="polite">
-        @foreach (var toast in _toasts)
-        {
-            <div class="rt-toast @(toast.Severity == ToastSeverity.Error ? "err" : "")" @key="toast.Id">
-                @toast.Message
-            </div>
-        }
-    </div>
 </div>
 
 <SettingsModal Open="_settingsOpen"
@@ -137,11 +128,19 @@
     </div>
 </aside>
 
+@* Toast stack: root-level sibling keeps the fixed stack above every shell stacking context. *@
+<div class="rt-toasts" aria-live="polite">
+    @foreach (var toast in _toasts)
+    {
+        <div class="rt-toast @(toast.Severity == ToastSeverity.Error ? "err" : "")" @key="toast.Id">
+            @toast.Message
+        </div>
+    }
+</div>
+
 @code {
     private readonly List<ToastItem> _toasts = [];
     private string _appVersion = string.Empty;
-    private bool _running;
-    private string? _errorReason;
     private bool _settingsOpen;
     private int _sheetGeneration;
     private ReTran_App.Core.SettingsSection _settingsSection = ReTran_App.Core.SettingsSection.Translation;
@@ -163,21 +162,24 @@
 
     private bool HigherPriorityModalOpen => _higherPriorityModalOpen;
 
+    private PipelineRuntimeSnapshot Runtime => Pipeline.Runtime;
+    private bool IsRunning => Runtime.Phase == PipelineRuntimePhase.Running;
+    private string? ErrorReason => Runtime.Phase == PipelineRuntimePhase.Error ? Runtime.Error : null;
+
     private bool ReadHigherPriorityModalOpen() =>
         (UpdateUi is not null && (UpdateUi.UpdateInProgress || UpdateUi.IsFinalizing))
         || (Setup is not null && !((Setup.IsComplete || Setup.SkippedForSession) && !Setup.IsRunning))
         || (Pipeline is not null && Pipeline.LlmStartup is not null);
 
-    private string StatusDotClass => _errorReason is not null && !_running ? "error" : _running ? "" : "idle";
+    private string StatusDotClass => ErrorReason is not null ? "error" : IsRunning ? "" : "idle";
 
-    private string StatusText => _errorReason is not null && !_running
-        ? L.Fmt("deck.status.error", _errorReason)
-        : _running ? L["deck.status.live"] : L["deck.status.ready"];
+    private string StatusText => ErrorReason is not null
+        ? L.Fmt("deck.status.error", ErrorReason)
+        : IsRunning ? L["deck.status.live"] : L["deck.status.ready"];
 
     protected override void OnInitialized()
     {
         _appVersion = UpdateUi.Version;
-        _running = Pipeline.IsRunning;
         Toast.ToastAdded += OnToastAdded;
         UpdateUi.UpdateFound += OnUpdateFound;
         UpdateUi.StateChanged += OnWhatsNewGateChanged;
@@ -185,8 +187,7 @@
         UpdateUi.Failed += OnUpdateFailed;
         UpdateUi.Cancelled += OnUpdateCancelled;
         Setup.Changed += OnWhatsNewGateChanged;
-        Pipeline.PipelineStateChanged += OnPipelineStateChanged;
-        Pipeline.StateChanged += OnPipelineStateChanged2;
+        Pipeline.RuntimeChanged += OnRuntimeChanged;
         Pipeline.LlmStartupChanged += OnWhatsNewGateChanged;
         Js.OnWebViewReady += OnWhatsNewGateChanged;
         L.Changed += OnStateChanged;
@@ -408,7 +409,7 @@
         (Setup.IsComplete || Setup.SkippedForSession) && !Setup.IsRunning,
         UpdateUi.UpdateInProgress || UpdateUi.IsFinalizing,
         Pipeline.LlmStartup is not null,
-        Pipeline.IsRunning,
+        IsRunning,
         !ignoreShellModals && (_settingsOpen || _profilesOpen),
         manual);
 
@@ -573,21 +574,9 @@
     private void OnUpdateCancelled() => _ = InvokeAsync(() =>
         Toast.Show(L["update.cancelled"]));
 
-    // PipelineStateChanged nổ trên read-loop thread — marshal về renderer trước khi re-render.
-    private void OnPipelineStateChanged(bool running, string? reason) => _ = InvokeAsync(() =>
+    // RuntimeChanged là tín hiệu trạng thái duy nhất của shell; marshaled về renderer trước khi re-render.
+    private void OnRuntimeChanged() => _ = InvokeAsync(() =>
     {
-        _running = running;
-        if (running) _errorReason = null;
-        else if (reason is not null) _errorReason = reason;
-        EvaluateWhatsNewVisibility();
-        StateHasChanged();
-    });
-
-    // Start/Stop do người dùng bấm không bắn PipelineStateChanged — StateChanged giữ topbar đồng bộ.
-    private void OnPipelineStateChanged2() => _ = InvokeAsync(() =>
-    {
-        _running = Pipeline.IsRunning;
-        if (_running) _errorReason = null;
         EvaluateWhatsNewVisibility();
         StateHasChanged();
     });
@@ -603,8 +592,7 @@
         UpdateUi.Failed -= OnUpdateFailed;
         UpdateUi.Cancelled -= OnUpdateCancelled;
         Setup.Changed -= OnWhatsNewGateChanged;
-        Pipeline.PipelineStateChanged -= OnPipelineStateChanged;
-        Pipeline.StateChanged -= OnPipelineStateChanged2;
+        Pipeline.RuntimeChanged -= OnRuntimeChanged;
         Pipeline.LlmStartupChanged -= OnWhatsNewGateChanged;
         Js.OnWebViewReady -= OnWhatsNewGateChanged;
         L.Changed -= OnStateChanged;

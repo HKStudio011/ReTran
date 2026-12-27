@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using ReTran.Core.Serve;
 using ReTran_App.Core;
 using ReTran_App.Services;
 using ReTran_App.Services.Appearance;
@@ -162,25 +163,67 @@ public class Win32OverlayHostRenderTests
     }
 
     /// <summary>
-    /// Long text in a tiny box grows the pill below the box instead of truncating at the floor size.
-    /// Chữ dài trong box nhỏ làm pill nở xuống dưới đáy box thay vì bị cắt tại cỡ sàn.
+    /// Long text in a tiny box stays inside the stable OCR box after shrinking to the floor size.
+    /// Chữ dài trong box nhỏ co về cỡ sàn và nằm trong box OCR ổn định.
     /// </summary>
     [Fact]
-    public void DrawBoxes_TinyBox_LongText_PillGrowsBelowBox()
+    public void DrawBoxes_TinyBox_LongText_TruncatesInsideStableBox()
     {
         const string longText =
             "Đây là bản dịch tiếng Việt khá dài cho một đoạn hội thoại trong game, cần xuống dòng nhiều lần để hiển thị đầy đủ nội dung bên trong chiếc hộp này";
         using Bitmap bitmap = Render(new DrawBox(100, 40, 240, 24, longText));
 
-        // Box bottom is y=64; the pill must grow below it (the viewport guard allows that).
-        // Đáy box là y=64; pill phải nở xuống dưới đáy (guard viewport cho phép điều đó).
         int maxDarkY = -1;
         for (int y = 36; y <= 170; y++)
             for (int x = 100; x <= 340; x++)
                 if (IsDark(bitmap.GetPixel(x, y))) maxDarkY = Math.Max(maxDarkY, y);
 
-        Assert.True(maxDarkY > 66,
-            $"expected pill pixels below the box bottom (64), got max dark y {maxDarkY}");
+        Assert.InRange(maxDarkY, 36, 66);
+    }
+
+    [Fact]
+    public void DrawBoxes_FullBoxCoversSourceAndUsesSampledColorPair()
+    {
+        using Bitmap bitmap = Render(
+            new DrawBox(100, 100, 240, 48, "Xin chào",
+                BackgroundColor: "#123456", TextColor: "#FEDCBA"));
+
+        AssertColor(Color.FromArgb(255, 18, 52, 86), bitmap.GetPixel(102, 124));
+        AssertColor(Color.White, bitmap.GetPixel(99, 124));
+        bool sampledText = false;
+        for (int y = 100; y < 148; y++)
+            for (int x = 100; x < 340; x++)
+            {
+                Color pixel = bitmap.GetPixel(x, y);
+                if (Math.Abs(pixel.R - 254) <= 2 && Math.Abs(pixel.G - 220) <= 2
+                    && Math.Abs(pixel.B - 186) <= 2) sampledText = true;
+            }
+        Assert.True(sampledText, "expected the sampled text colour inside the full box");
+    }
+
+    [Fact]
+    public void DrawBoxes_CorePreviewAndNativeShareRectAndColorForOneFixture()
+    {
+        const string text = "Xin chào";
+        AnnotBox coreBox = new(64d / 640d, 36d / 360d, 192d / 640d, 36d / 360d,
+            "HELLO", text, BackgroundColor: "#123456", TextColor: "#FEDCBA");
+        var snapshot = new AnnotSnapshot(640, 360, [coreBox], CornerTicks: false);
+        using Bitmap core = new(640, 360, PixelFormat.Format32bppArgb);
+        using (Graphics coreGraphics = Graphics.FromImage(core))
+        {
+            ConfigureGraphics(coreGraphics);
+            coreGraphics.Clear(Color.White);
+            FrameAnnotator.DrawBoxes(coreGraphics, snapshot, 1f, 640, 360, null);
+        }
+        using Bitmap native = Render(new DrawBox(64, 36, 192, 36, text,
+            BackgroundColor: "#123456", TextColor: "#FEDCBA", CornerTicks: false));
+
+        AssertColor(Color.FromArgb(255, 18, 52, 86), core.GetPixel(66, 54));
+        AssertColor(core.GetPixel(66, 54), native.GetPixel(66, 54));
+        AssertColor(Color.White, core.GetPixel(63, 54));
+        AssertColor(Color.White, native.GetPixel(63, 54));
+        Assert.True(HasSampledText(core), "Core preview must draw the sampled text colour.");
+        Assert.True(HasSampledText(native), "Native overlay must draw the sampled text colour.");
     }
 
     [Fact]
@@ -240,6 +283,20 @@ public class Win32OverlayHostRenderTests
 
         AssertColor(Color.FromArgb(111, 5, 12, 14), bitmap.GetPixel(110, 30), tolerance: 2);
         Assert.Equal(0, bitmap.GetPixel(0, 0).A);
+    }
+
+    [Fact]
+    public void SampledColorPair_GlassReducesOnlyFillAlpha()
+    {
+        OverlayAppearanceSnapshot appearance = Appearance("transparent", strength: 60,
+            hasWallpaper: false);
+        DrawBox box = new(20, 20, 104, 48, "X",
+            BackgroundColor: "#123456", TextColor: "#FEDCBA", CornerTicks: false);
+
+        using Bitmap bitmap = RenderMaterial(appearance, null,
+            new RectangleF(0, 0, 200, 200), 200, 200, box);
+
+        AssertColor(Color.FromArgb(178, 18, 52, 86), bitmap.GetPixel(110, 30));
     }
 
     [Fact]
@@ -333,8 +390,8 @@ public class Win32OverlayHostRenderTests
         // the split instead of restarting a wallpaper at its own left edge.
         AssertColor(Color.FromArgb(255, 255, 0, 0), bitmap.GetPixel(contentX + 86, 30));
         AssertColor(Color.FromArgb(255, 0, 0, 255), bitmap.GetPixel(contentX + split + 5, 30));
-        Assert.Equal(0, bitmap.GetPixel(contentX + 3, 24).A);
-        Assert.Equal(0, bitmap.GetPixel(contentX + 4, 23).A);
+        Assert.Equal(0, bitmap.GetPixel(contentX + 3, 19).A);
+        Assert.Equal(0, bitmap.GetPixel(contentX + 40, 19).A);
         Assert.Equal(0, bitmap.GetPixel(0, 0).A);
     }
 
@@ -360,10 +417,10 @@ public class Win32OverlayHostRenderTests
     }
 
     [Fact]
-    public void ParagraphPillGrow_UsesFinalPillForCropAndPreservesGeometry()
+    public void ParagraphTruncatesInsideStableBoxAndUsesExactBoxCrop()
     {
         const string longText =
-            "Đây là một đoạn hội thoại đủ dài để pill phải nở xuống dưới OCR box, và wallpaper vẫn phải lấy đúng crop ở phần mới nở này";
+            "Đây là một đoạn hội thoại đủ dài để nội dung bị cắt trong OCR box, nhưng wallpaper vẫn phải lấy đúng crop của box này";
         DrawBox box = new(20, 20, 140, 24, longText, IsParagraph: true, CornerTicks: false);
         OverlayAppearanceSnapshot appearance = Appearance(hasWallpaper: true);
         using Bitmap wallpaper = SolidBitmap(320, 240, Color.FromArgb(255, 0, 255, 0));
@@ -372,16 +429,8 @@ public class Win32OverlayHostRenderTests
         using Bitmap material = RenderMaterial(appearance, wallpaper,
             new RectangleF(0, 0, 320, 240), 320, 240, box);
 
-        int grownBottom = MaxAlphaY(legacy);
-        Assert.True(grownBottom > 44, $"expected pill growth below y=44, got {grownBottom}");
-        bool greenBelowOriginalBox = false;
-        for (int y = 45; y <= grownBottom; y++)
-        for (int x = 24; x < 160; x++)
-        {
-            Color pixel = material.GetPixel(x, y);
-            if (pixel is { A: 255, R: 0, G: 255, B: 0 }) greenBelowOriginalBox = true;
-        }
-        Assert.True(greenBelowOriginalBox, "wallpaper must reach the final grown pill, not only the OCR box");
+        Assert.InRange(MaxAlphaY(legacy), 20, 46);
+        AssertColor(Color.FromArgb(255, 0, 255, 0), material.GetPixel(22, 30));
         AssertNonzeroAlphaMaskEqual(legacy, material);
     }
 
@@ -403,11 +452,11 @@ public class Win32OverlayHostRenderTests
     [InlineData("off")]
     [InlineData("transparent")]
     [InlineData("frosted")]
-    public void MaterialCornerTicks_TinyBox_MatchesLegacyWithoutPill(string glass)
+    public void MaterialCornerTicks_SubpixelBox_MatchesLegacyWithoutPill(string glass)
     {
-        // Width 5 and height 9 leave a 1×1 inner rect, so no pill can be produced.
+        // A one-pixel box keeps its ticks but has no drawable two-pixel result surface.
         AssertNoPillTicksMatchLegacy(glass,
-            new DrawBox(20, 20, 5, 9, "X", CornerTicks: true));
+            new DrawBox(20, 20, 1, 1, "X", CornerTicks: true));
     }
 
     private static void AssertNoPillTicksMatchLegacy(string glass, DrawBox box)
@@ -584,6 +633,18 @@ public class Win32OverlayHostRenderTests
     {
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+    }
+
+    private static bool HasSampledText(Bitmap bitmap)
+    {
+        for (int y = 36; y < 72; y++)
+            for (int x = 64; x < 256; x++)
+            {
+                Color pixel = bitmap.GetPixel(x, y);
+                if (Math.Abs(pixel.R - 254) <= 2 && Math.Abs(pixel.G - 220) <= 2
+                    && Math.Abs(pixel.B - 186) <= 2) return true;
+            }
+        return false;
     }
 
     private static Bitmap SolidBitmap(int width, int height, Color color)

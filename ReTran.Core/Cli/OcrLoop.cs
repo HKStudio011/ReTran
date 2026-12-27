@@ -4,6 +4,7 @@ using ReTran.Core.Capture;
 using ReTran.Core.Capture.Hook;
 using ReTran.Core.Ocr;
 using ReTran.Core.OcrClient;
+using ReTran.Core.Serve.Results;
 
 namespace ReTran.Core.Cli;
 
@@ -33,7 +34,10 @@ namespace ReTran.Core.Cli;
 /// không phải hằng số lúc biên dịch nên không làm giá trị mặc định của tham số được (CS1736), và
 /// <c>default(MergeThresholds)</c> (0/0/0) thì ngoài dải cho phép.
 /// </param>
-public sealed record OcrLoopOptions(bool UseWindow, int Monitor, nint Hwnd, int Fps, int MaxFrames, int CaptureFps = 10, bool MergeLines = false, MergeThresholds? Merge = null);
+/// <param name="Composition">Optional result-composition policy for this session; <see langword="null"/> keeps the fixed-palette default. Chính sách ghép kết quả tùy chọn cho phiên này; <see langword="null"/> giữ mặc định bảng màu cố định.</param>
+public sealed record OcrLoopOptions(
+    bool UseWindow, int Monitor, nint Hwnd, int Fps, int MaxFrames, int CaptureFps = 10,
+    bool MergeLines = false, MergeThresholds? Merge = null, ResultCompositionOptions? Composition = null);
 
 /// <summary>
 /// Continuous OCR loop engine: capture buffer -> periodic tick -> pipeline -> cycle sink.
@@ -41,6 +45,9 @@ public sealed record OcrLoopOptions(bool UseWindow, int Monitor, nint Hwnd, int 
 /// </summary>
 public static class OcrLoop
 {
+    private static readonly ResultCompositionOptions DefaultCompositionOptions =
+        new(AdaptiveStyle: false);
+
     /// <summary>
     /// Names of the three line-merge threshold flags accepted by <c>ocr</c> and <c>ocr loop</c>.
     /// Holding them in one place keeps the parser, the validation messages and both usage lines in
@@ -294,6 +301,12 @@ public static class OcrLoop
     /// Tên vùng shared memory OCR để ghi khung; mặc định là <see cref="OcrShm.Name"/>,
     /// test truyền tên riêng để không đụng nhau.
     /// </param>
+    /// <param name="composer">
+    /// Optional session-scoped result composer. When supplied, each spot result is stabilized before
+    /// the sink receives it; when <see langword="null"/>, the pipeline result is forwarded unchanged.
+    /// Composer kết quả phạm vi phiên tùy chọn. Khi được cấp, mỗi kết quả spot được ổn định trước khi
+    /// tới sink; khi <see langword="null"/>, kết quả pipeline được chuyển nguyên trạng.
+    /// </param>
     /// <returns>0 = clean stop; 1 = first-frame timeout, sidecar lost, or fatal hook capture error. 0 = dừng sạch; 1 = hết chờ frame đầu, mất sidecar hoặc lỗi capture hook nghiêm trọng.</returns>
     /// <exception cref="ArgumentNullException">Thrown when any reference parameter is null.</exception>
     public static async Task<int> RunAsync(
@@ -304,7 +317,8 @@ public static class OcrLoop
         TextWriter stderr,
         CancellationToken ct,
         Action<string>? onFatal = null,
-        string shmName = OcrShm.Name)
+        string shmName = OcrShm.Name,
+        IResultFrameComposer? composer = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(source);
@@ -370,8 +384,10 @@ public static class OcrLoop
                     {
                         long frameSeq = writer.Publish(frame);
                         JsonObject result = await pipeline.SpotAsync(frameSeq, frame.Width, frame.Height, ct);
+                        JsonObject cycleResult = composer?.Compose(
+                            frame, result, options.Composition ?? DefaultCompositionOptions) ?? result;
                         seq++;
-                        await sink.OnCycleAsync(seq, frame.Width, frame.Height, result, ct);
+                        await sink.OnCycleAsync(seq, frame.Width, frame.Height, cycleResult, ct);
                         if (options.MaxFrames > 0 && seq >= options.MaxFrames)
                             break;
                     }

@@ -186,8 +186,7 @@ public class UiProjectBoundaryTests
         Type layoutType = RequireUiType("ReTran_App.Components.Layout.MainLayout");
         var layout = Assert.IsAssignableFrom<IComponent>(Activator.CreateInstance(layoutType));
         SetInjected(layout, new I18nService());
-        SetInjected<IPipelineUi>(layout, (IPipelineUi)RuntimeHelpers.GetUninitializedObject(
-            typeof(PipelineController)));
+        SetInjected<IPipelineUi>(layout, CreateRenderOnlyPipelineController());
         SetInjected<IUpdateUi>(layout, new ShellUpdateUi());
 
         RenderTreeFrame[] initial = RenderFrames(layout);
@@ -308,6 +307,17 @@ public class UiProjectBoundaryTests
         Assert.Equal(
             typeof(ReTran_App.Core.LlmStartupInfo),
             contract.GetProperty("LlmStartup")?.PropertyType);
+    }
+
+    private static PipelineController CreateRenderOnlyPipelineController()
+    {
+        PipelineController controller = (PipelineController)RuntimeHelpers.GetUninitializedObject(
+            typeof(PipelineController));
+        BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        typeof(PipelineController).GetField("_runtimeGate", flags)!.SetValue(controller, new());
+        typeof(PipelineController).GetField("_runtime", flags)!.SetValue(controller,
+            new PipelineRuntimeSnapshot(PipelineRuntimePhase.Stopped, false, null, null, null));
+        return controller;
     }
 
     private static Type RequireUiType(string typeName)

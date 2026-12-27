@@ -3,21 +3,19 @@
  * Subscribes to the SSE feed at /events and renders one absolutely-positioned
  * element per translated box, using the 0-1 coordinates sent by the server.
  * Font size follows the same rule as the native overlays: the largest size
- * whose wrapped block fits the box interior (no line cap; the pill grows
- * downward when even the floor size does not fit) — spec 2026-11-13.
+ * whose wrapped block fits the full result box. Text that cannot fit at the
+ * floor size is truncated inside that exact box.
  * No external network resources: everything is served by the same loopback server.
  */
 (function () {
   "use strict";
 
-  // Mirror of BoxAnnotationStyle constants (Core/App): change all three together.
-  // Bản sao hằng số BoxAnnotationStyle (Core/App): sửa thì sửa cả ba nơi.
-  var INSET_PX = 4;
+  // Mirror of BoxAnnotationStyle constants (Core/App): change all together.
+  // Bản sao hằng số BoxAnnotationStyle (Core/App): sửa thì sửa cùng lúc.
   var MIN_FONT_PX = 9;
   var MAX_FONT_PX = 40;
   var FONT_HEIGHT_RATIO = 0.5;
   var FONT_FAMILY = "'Segoe UI', system-ui, sans-serif";
-  var NATIVE_PILL_ALPHA = 222 / 255;
   var FADE_MASK = "linear-gradient(to right, transparent 0%, #000 12%, #000 88%, transparent 100%)";
 
   function padX(px) { return Math.max(4, px * 0.35); }
@@ -60,6 +58,41 @@
       else { to = mid - 1; }
     }
     return best;
+  }
+
+  function truncateToFit(text, px, innerWidth, innerHeight) {
+    var lineHeight = px * 1.15;
+    var maxLines = Math.max(1, Math.floor((innerHeight - 2 * padY(px)) / lineHeight));
+    var low = 0, high = text.length, best = 0;
+    while (low <= high) {
+      var mid = (low + high) >> 1;
+      var candidate = prefix(text, mid) + "…";
+      var measured = measureHeight(candidate, px, innerWidth);
+      var lines = Math.max(1, Math.round(measured / lineHeight));
+      if (measured + 2 * padY(px) <= innerHeight + 0.5 && lines <= maxLines) {
+        best = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return best >= text.length ? text : prefix(text, best) + "…";
+  }
+
+  function prefix(text, length) {
+    var cut = Math.min(length, text.length);
+    if (cut > 0 && cut < text.length && /[\uD800-\uDBFF]/.test(text.charAt(cut - 1))) cut--;
+    return text.slice(0, cut).replace(/\s+$/, "");
+  }
+
+  function isValidColor(value) {
+    return typeof value === "string" && /^#[0-9A-F]{6}$/i.test(value);
+  }
+
+  function sampledColors(box) {
+    return isValidColor(box.backgroundColor) && isValidColor(box.textColor)
+      ? { background: box.backgroundColor, text: box.textColor }
+      : null;
   }
 
   function clearStage() {
@@ -212,13 +245,21 @@
       : null;
   }
 
-  function materialBaseFill(appearance) {
+  function materialBaseFill(appearance, colors) {
+    var rgb = colors
+      ? [
+          Number.parseInt(colors.background.slice(1, 3), 16),
+          Number.parseInt(colors.background.slice(3, 5), 16),
+          Number.parseInt(colors.background.slice(5, 7), 16),
+        ]
+      : [5, 12, 14];
+    var baseAlpha = colors ? 255 : 222;
     if (appearance.glass !== "transparent" && appearance.glass !== "frosted") {
-      return "rgba(5, 12, 14, " + NATIVE_PILL_ALPHA + ")";
+      return "rgba(" + rgb.join(", ") + ", " + baseAlpha / 255 + ")";
     }
-    // Native ResultPillFill truncates the 222-alpha base after applying strength.
-    var alpha = Math.floor(222 * (1 - appearance.strength * 0.005)) / 255;
-    return "rgba(5, 12, 14, " + alpha + ")";
+    // Native ResultPillFill truncates the base alpha after applying strength.
+    var alpha = Math.floor(baseAlpha * (1 - appearance.strength * 0.005)) / 255;
+    return "rgba(" + rgb.join(", ") + ", " + alpha + ")";
   }
 
   /* One content-sized layer is translated behind each final pill, producing a continuous crop. */
@@ -271,13 +312,17 @@
 
     var text = box.translated ? box.translated : box.text;
     text = text === null || typeof text === "undefined" ? "" : String(text);
-    var innerWidth = Math.max(1, width - INSET_PX);
-    var innerHeight = Math.max(1, height - 2 * INSET_PX);
+    var innerWidth = Math.max(1, width);
+    var innerHeight = Math.max(1, height);
     var hasText = !/^\s*$/.test(text);
-    // Native no-pill behavior is material-only; legacy always creates and fits its pill.
+    var colors = sampledColors(box);
+    // Native no-box behavior is material-only; legacy always creates and fits its box.
     var canDrawPill = !material || (hasText && innerWidth >= 2 && innerHeight >= 2);
     if (canDrawPill) {
       var fontPx = fitFont(text, innerWidth, innerHeight, height);
+      if (!fits(text, fontPx, innerWidth, innerHeight)) {
+        text = truncateToFit(text, fontPx, innerWidth, innerHeight);
+      }
       var pill = document.createElement("div");
       pill.className = material ? "pill material glass-" + appearance.glass : "pill";
       pill.style.fontSize = fontPx + "px";
@@ -285,32 +330,29 @@
 
       if (!material) {
         // Off without wallpaper deliberately retains the legacy DOM and CSS path.
+        if (colors) {
+          pill.style.background = colors.background;
+          pill.style.color = colors.text;
+        }
         pill.textContent = text;
       } else {
-        var blockHeight = measureHeight(text, fontPx, innerWidth);
-        var pillWidth = innerWidth;
-        var pillHeight = Math.max(innerHeight, blockHeight + 2 * padY(fontPx));
-        var pillRect = {
-          x: clamp(x + INSET_PX, 0, Math.max(0, viewWidth - pillWidth)),
-          y: clamp(y + INSET_PX, 0, Math.max(0, viewHeight - pillHeight)),
-          w: pillWidth,
-          h: pillHeight,
-        };
+        var pillRect = { x: x, y: y, w: width, h: height };
         var ui = Math.max(0.5, viewWidth / 1280);
-        pill.style.left = (pillRect.x - x) + "px";
-        pill.style.top = (pillRect.y - y) + "px";
+        pill.style.left = "0px";
+        pill.style.top = "0px";
         pill.style.right = "auto";
         pill.style.bottom = "auto";
         pill.style.width = pillRect.w + "px";
         pill.style.height = pillRect.h + "px";
         pill.style.minHeight = "0px";
-        pill.style.background = materialBaseFill(appearance);
+        pill.style.background = materialBaseFill(appearance, colors);
         pill.style["--pill-radius"] = (3 * ui) + "px";
         pill.style["--pill-border-width"] = Math.max(1, ui) + "px";
 
         if (wallpaper) pill.appendChild(wallpaperLayer(content, pillRect, appearance, wallpaper));
         var textEl = document.createElement("span");
         textEl.className = "pill-text";
+        if (colors) textEl.style.color = colors.text;
         textEl.textContent = text;
         pill.appendChild(textEl);
       }

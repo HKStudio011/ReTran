@@ -27,6 +27,16 @@
   --rt-r3: 12px;
   --rt-pad: 20px;
   --rt-gap: 16px;
+
+  /* Shell stacking, low to high: Profiles backdrop 40; Settings/What's New 45;
+     Update/Profiles sheet 50; Setup 60; LLM startup 65; root toasts 100.
+     Update and Setup own their component-level values; keep them in this order. */
+  --rt-z-profiles-backdrop: 40;
+  --rt-z-settings: 45;
+  --rt-z-profiles: 50;
+  --rt-z-llm: 65;
+  --rt-z-toasts: 100;
+
   color-scheme: dark;
 }
 
@@ -669,7 +679,7 @@ body { background: var(--rt-page); }
 .rt-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 40;
+  z-index: var(--rt-z-profiles-backdrop);
   background: rgba(2, 7, 8, .55);
   backdrop-filter: blur(2px);
   opacity: 0;
@@ -681,7 +691,7 @@ body { background: var(--rt-page); }
 
 .rt-sheet {
   position: fixed;
-  z-index: 50;
+  z-index: var(--rt-z-profiles);
   top: 0;
   right: 0;
   height: 100%;
@@ -699,7 +709,7 @@ body { background: var(--rt-page); }
 }
 
 .rt-sheet button, .rt-sheet input, .rt-sheet select { font: inherit; color: inherit; }
-.rt-sheet button { cursor: pointer; background: none; border: 0; }
+.rt-sheet button:not(.rt-btn):not(.rt-icon-btn) { cursor: pointer; background: none; border: 0; }
 .rt-sheet h2, .rt-sheet h3, .rt-sheet p { margin: 0; padding: 0; }
 
 .rt-sheet.open { translate: 0 0; visibility: visible; }
@@ -716,6 +726,20 @@ body { background: var(--rt-page); }
 .rt-sheet-head h2 { font-size: 14px; font-weight: 600; }
 .rt-sheet-head .rt-icon-btn { margin-left: auto; }
 .rt-sheet-body { overflow: auto; padding: 6px 18px 18px; }
+
+.rt-profiles { display: grid; gap: 10px; min-width: 0; }
+.rt-profiles-status { display: grid; gap: 8px; min-width: 0; }
+.rt-profiles-status.rt-alert .rt-hint { color: inherit; }
+.rt-profiles-controls { min-width: 0; }
+.rt-profiles-count { min-width: 0; overflow-wrap: anywhere; }
+.rt-profiles-list { display: grid; gap: 10px; min-width: 0; }
+.rt-profiles-entry { display: grid; gap: 8px; min-width: 0; border-color: var(--rt-line); }
+.rt-profiles-entry-source { min-width: 0; overflow-wrap: anywhere; }
+.rt-profiles-entry-actions { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.rt-profiles-actions { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; margin-top: 2px; }
+.rt-profiles-export { display: grid; gap: 8px; min-width: 0; }
+.rt-profiles-export-path { min-width: 0; overflow-wrap: anywhere; }
+.rt-profiles-hint { min-width: 0; margin-top: 2px; overflow-wrap: anywhere; }
 
 .rt-sect { padding: 15px 0; border-bottom: 1px solid var(--rt-line); }
 .rt-sect:last-child { border-bottom: 0; }
@@ -796,7 +820,7 @@ body { background: var(--rt-page); }
 /* ---------- centered settings modal ---------- */
 .rt-settings-modal {
   position: fixed;
-  z-index: 45;
+  z-index: var(--rt-z-settings);
   top: 50%;
   left: 50%;
   width: min(960px, calc(100vw - 48px));
@@ -893,7 +917,7 @@ body { background: var(--rt-page); }
 .rt-whats-new-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 45;
+  z-index: var(--rt-z-settings);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -959,13 +983,17 @@ body { background: var(--rt-page); }
   position: fixed;
   right: 20px;
   bottom: 44px;
-  z-index: 70;
+  z-index: var(--rt-z-toasts);
   display: grid;
   gap: 8px;
   justify-items: end;
+  pointer-events: none;
+  font-family: var(--rt-ui);
+  -webkit-font-smoothing: antialiased;
 }
 
 .rt-toast {
+  pointer-events: auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -993,7 +1021,7 @@ body { background: var(--rt-page); }
 .rt-llm-startup-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 65;
+  z-index: var(--rt-z-llm);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1110,6 +1138,8 @@ body { background: var(--rt-page); }
 }
 
 @media (max-width: 520px) {
+  .rt-profiles-entry-actions > .rt-btn,
+  .rt-profiles-actions > .rt-btn { flex: 1 1 120px; }
   .rt-topbar { padding: 8px 12px; row-gap: 8px; }
   .rt-top-right { gap: 6px; }
   .rt-chip .rt-txt { display: none; }

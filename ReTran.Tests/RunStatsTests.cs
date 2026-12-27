@@ -12,8 +12,16 @@ public class RunStatsTests
 
         public bool IsRunning { get; set; }
         public SourceSelection? ActiveSource { get; set; }
+        public PipelineRuntimeSnapshot Runtime => new(
+            IsRunning ? PipelineRuntimePhase.Running : PipelineRuntimePhase.Stopped,
+            false, ActiveSource, ActiveSource, null);
 
         public Task StartAsync(SourceSelection source, CancellationToken ct) => Task.CompletedTask;
+        public Task StartCoreAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
+        public Task RunAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task PauseAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task RestartAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct) => throw new NotSupportedException();
         public Task StopAsync(CancellationToken ct) => Task.CompletedTask;
         public Task<(IReadOnlyList<MonitorInfo> Monitors, IReadOnlyList<WindowInfo> Windows)> ListSourcesAsync(
             CancellationToken ct)
@@ -24,6 +32,7 @@ public class RunStatsTests
         }
 
         public event Action? StateChanged;
+        public event Action? RuntimeChanged;
         public event Action<bool, string?>? PipelineStateChanged;
 
         public void RaiseStateChanged() => StateChanged?.Invoke();

@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using ReTran_App.Services;
 using ReTran_App.Services.Appearance;
+using ReTran_App.Services.OverlayWindow;
 using ReTran_App.Services.Preview;
 
 namespace ReTran_App.Core;
@@ -37,6 +38,9 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     private OverlayAppearanceSnapshot? _sessionAppearance;
     private SessionWallpaperCopy? _sessionWallpaper;
     private bool _appearanceMismatchLogged;
+    private readonly object _runtimeGate = new();
+    private PipelineRuntimeSnapshot _runtime = new(PipelineRuntimePhase.Stopped, false, null, null, null);
+    private long _runtimeGeneration;
     private readonly SemaphoreSlim _cacheGate = new(1, 1);
     private readonly object _startupGate = new();
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
@@ -129,6 +133,12 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     public event Action? StateChanged;
 
     /// <summary>
+    /// Raised after every shared runtime snapshot transition.
+    /// Được phát sau mỗi lần chuyển ảnh chụp runtime dùng chung.
+    /// </summary>
+    public event Action? RuntimeChanged;
+
+    /// <summary>
     /// Raised when the local LLM startup snapshot appears, changes, or closes.
     /// Được phát khi snapshot khởi động LLM local xuất hiện, thay đổi hoặc đóng.
     /// </summary>
@@ -144,18 +154,24 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     }
 
     /// <summary>
-    /// Whether the pipeline was last known to be running. Read by a page on its first render so
+    /// Whether the full pipeline is currently running. Read by a page on its first render so
     /// navigating back to the control page shows the real badge instead of a stale "stopped".
-    /// Pipeline có đang chạy theo lần biết cuối hay không. Trang đọc ở render đầu để quay lại trang
-    /// điều khiển thấy badge đúng thay vì "stopped" cũ.
+    /// Pipeline đầy đủ có đang chạy hay không. Trang đọc ở render đầu để quay lại trang điều khiển
+    /// thấy badge đúng thay vì "stopped" cũ.
     /// </summary>
-    public bool IsRunning { get; private set; }
+    public bool IsRunning => Runtime.Phase == PipelineRuntimePhase.Running;
 
     /// <summary>
     /// The capture source of the current session, or <see langword="null"/> when no session is active.
     /// Nguồn capture của phiên hiện tại, hoặc <see langword="null"/> khi không có phiên đang chạy.
     /// </summary>
-    public SourceSelection? ActiveSource { get; private set; }
+    public SourceSelection? ActiveSource => Runtime.ActiveSource;
+
+    /// <inheritdoc/>
+    public PipelineRuntimeSnapshot Runtime
+    {
+        get { lock (_runtimeGate) return _runtime; }
+    }
 
     /// <summary>
     /// Ensures the core is running, wires the Core→App handlers once, then sends
@@ -203,9 +219,23 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         ArgumentNullException.ThrowIfNull(source);
         if (!_sessionGate.Wait(0, ct))
             throw new InvalidOperationException("pipeline start is already in progress");
+        long operation = 0;
         try
         {
-            await StartAcceptedAsync(source, ct).ConfigureAwait(false);
+            EnsureStartAllowed();
+            operation = BeginRuntimeOperation(
+                PipelineRuntimePhase.Starting, Runtime.ActiveSource, source);
+            await StartAcceptedAsync(source, ct, "full", waitForWarmup: false, operation).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            PublishStartCanceled(operation);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            PublishStartFailure(operation, ex.Message);
+            throw;
         }
         finally
         {
@@ -213,7 +243,42 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         }
     }
 
-    private async Task StartAcceptedAsync(SourceSelection source, CancellationToken ct)
+    /// <inheritdoc/>
+    public async Task StartCoreAsync(SourceSelection source, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (!_sessionGate.Wait(0, ct))
+            throw new InvalidOperationException("pipeline start is already in progress");
+        long operation = 0;
+        try
+        {
+            EnsureStartAllowed();
+            operation = BeginRuntimeOperation(
+                PipelineRuntimePhase.Starting, Runtime.ActiveSource, source);
+            await StartAcceptedAsync(source, ct, "preview", waitForWarmup: true, operation).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            PublishStartCanceled(operation);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            PublishStartFailure(operation, ex.Message);
+            throw;
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
+    private async Task StartAcceptedAsync(
+        SourceSelection source,
+        CancellationToken ct,
+        string mode,
+        bool waitForWarmup,
+        long operation)
     {
         AppSettings settings = _settings.Load();
         bool localLlm = string.Equals(settings.Provider, "llm", StringComparison.OrdinalIgnoreCase)
@@ -223,7 +288,6 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         long generation;
         lock (_startupGate)
         {
-            if (IsRunning) throw new InvalidOperationException("pipeline already running");
             if (_startupCts is not null)
                 throw new InvalidOperationException("pipeline start is already in progress");
             startupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -248,7 +312,9 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             // This event is deliberately before the first await: pre-accept failures and cancellation
             // need a visible local generation even when Core never allocates an attempt.
             if (localLlm) LlmStartupChanged?.Invoke();
-            await StartFlowAsync(source, settings, localLlm, startupCts.Token, generation).ConfigureAwait(false);
+            await StartFlowAsync(
+                source, settings, localLlm, startupCts.Token, generation, mode, waitForWarmup, operation)
+                .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -347,6 +413,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         HookStartState? pending;
         HookStartState? active;
         Guid permit;
+        CancellationTokenSource? operationCancellation;
         lock (_hookGate)
         {
             pending = _pendingHook is { } p && p.PathKey == pathKey ? p : null;
@@ -355,6 +422,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             if (matching is null) return;
             matching.Revoked = true;
             permit = matching.Permit;
+            operationCancellation = matching.OperationCancellation;
         }
 
         var errors = new List<Exception>();
@@ -374,7 +442,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         try
         {
             if (pending is not null)
-                await CancelLlmStartupAsync(pending.Generation, ct).ConfigureAwait(false);
+            {
+                if (operationCancellation is not null) CancelHookOperation(operationCancellation);
+                else await CancelLlmStartupAsync(pending.Generation, ct).ConfigureAwait(false);
+            }
             else if (active is not null)
                 await StopActiveHookAsync(active, ct).ConfigureAwait(false);
         }
@@ -391,6 +462,12 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         }
     }
 
+    private static void CancelHookOperation(CancellationTokenSource cancellation)
+    {
+        try { cancellation.Cancel(); }
+        catch (ObjectDisposedException) { /* The replacement already finished and disposed its operation. */ }
+    }
+
     private async Task StopActiveHookAsync(HookStartState expected, CancellationToken ct)
     {
         await _sessionGate.WaitAsync(ct).ConfigureAwait(false);
@@ -400,9 +477,9 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             {
                 if (!ReferenceEquals(_activeHook, expected)) return;
             }
-            // StartAsync uses this same gate through Core acknowledgement, so no replacement can
-            // commit between this identity check and the matching core.stop.
-            await StopAsync(ct).ConfigureAwait(false);
+            // Start/replacement uses this same gate through Core acknowledgement, so no replacement
+            // can commit between this identity check and the matching core.stop.
+            await StopCoreAsync(ct).ConfigureAwait(false);
         }
         finally
         {
@@ -411,10 +488,18 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     }
 
     private async Task StartFlowAsync(
-        SourceSelection source, AppSettings settings, bool localLlm, CancellationToken ct, long generation)
+        SourceSelection source,
+        AppSettings settings,
+        bool localLlm,
+        CancellationToken ct,
+        long generation,
+        string mode,
+        bool waitForWarmup,
+        long operation)
     {
         bool llmStopNeeded = false;
         bool coreStartSent = false;
+        bool warmupRequested = false;
         Guid hookPermit = Guid.Empty;
         HookStartState? hookState = null;
         long attempt = 0;
@@ -427,93 +512,9 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             await EnsureCoreStartedAsync(ct).ConfigureAwait(false);
             EnsureHandlersWired();
 
-            if (source.UseHook)
-            {
-                HookInspection inspected = await InspectHookIdentityAsync(source, ct).ConfigureAwait(false);
-                await RequireHookAllowedAsync(inspected.ExecutablePath, inspected.Sha256, ct).ConfigureAwait(false);
-                source = source with
-                {
-                    UseWindow = true,
-                    HwndHex = inspected.HwndHex,
-                    ProcessId = inspected.ProcessId,
-                };
-                hookState = new HookStartState(
-                    inspected.ExecutablePath, inspected.Sha256, generation);
-                lock (_hookGate) _pendingHook = hookState;
-            }
-
-            var ocr = new JsonObject { ["det"] = settings.OcrDet, ["rec"] = settings.OcrRec };
-            ocr["mergeLines"] = settings.OcrMergeLines;
-            ocr["mergeGapRatio"] = settings.OcrMergeGap;
-            ocr["mergeHeightRatio"] = settings.OcrMergeHeight;
-            ocr["mergeOverlapRatio"] = settings.OcrMergeOverlap;
-            JsonObject? ocrParams = BuildOcrParams(settings.OcrEngine ?? new Dictionary<string, JsonNode?>());
-            if (ocrParams is not null) ocr["params"] = ocrParams;
-
-            var translate = new JsonObject
-            {
-                ["provider"] = settings.Provider,
-                ["src"] = settings.Src,
-                ["dst"] = settings.Dst,
-            };
-            if (string.Equals(settings.Provider, "llm", StringComparison.OrdinalIgnoreCase))
-            {
-                var llm = new JsonObject { ["mode"] = settings.LlmMode };
-                if (string.Equals(settings.LlmMode, "api", StringComparison.OrdinalIgnoreCase))
-                {
-                    llm["baseUrl"] = settings.LlmBaseUrl;
-                    llm["apiKey"] = settings.LlmApiKey;
-                    llm["model"] = settings.LlmApiModel;
-                }
-                else
-                {
-                    llm["model"] = settings.LlmActiveModel;
-                }
-                if (!string.IsNullOrWhiteSpace(settings.LlmSystemPrompt)) llm["systemPrompt"] = settings.LlmSystemPrompt;
-                if (!string.IsNullOrWhiteSpace(settings.LlmUserPrompt)) llm["userPrompt"] = settings.LlmUserPrompt;
-                translate["llm"] = llm;
-            }
-
-            if (_wallpaperStore is not null && appearanceSettings.WallpaperAssetId is string assetId)
-            {
-                try
-                {
-                    preparedWallpaper = await _wallpaperStore.PrepareSessionCopyAsync(
-                        assetId, sessionAppearance.Blur, sessionAppearance.Revision, ct).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (IsWallpaperPreparationFailure(ex))
-                {
-                    _log.LogWarning(ex,
-                        "Wallpaper preparation failed for appearance revision {Revision}; capture continues without wallpaper.",
-                        sessionAppearance.Revision);
-                }
-            }
-            var appearance = new JsonObject
-            {
-                ["revision"] = sessionAppearance.Revision,
-                ["glass"] = sessionAppearance.Glass,
-                ["strength"] = sessionAppearance.Strength,
-                ["fit"] = sessionAppearance.Fit,
-                ["opacity"] = sessionAppearance.Opacity,
-                ["blur"] = sessionAppearance.Blur,
-                ["fade"] = sessionAppearance.Fade,
-                ["wallpaperPath"] = preparedWallpaper?.Path,
-            };
-            var @params = new JsonObject
-            {
-                ["source"] = source.UseWindow
-                    ? new JsonObject { ["kind"] = "window", ["hwnd"] = source.HwndHex ?? string.Empty }
-                    : new JsonObject { ["kind"] = "screen", ["monitor"] = source.Monitor },
-                ["translate"] = translate,
-                ["ocr"] = ocr,
-                ["overlay"] = new JsonObject
-                {
-                    ["cornerTicks"] = settings.OverlayCornerTicks,
-                    ["appearance"] = appearance,
-                },
-                ["ocrFps"] = settings.OcrFps,
-                ["captureFps"] = settings.CaptureFps,
-            };
+            (source, hookState) = await PrepareHookSourceAsync(source, ct, generation).ConfigureAwait(false);
+            preparedWallpaper = await PrepareWallpaperAsync(settings, sessionAppearance, ct).ConfigureAwait(false);
+            var @params = BuildStartParams(source, settings, sessionAppearance, preparedWallpaper, mode);
             _lastPreviewSeq = 0;
 
             if (localLlm)
@@ -576,12 +577,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                 await RequireHookAllowedAsync(hookState.ExecutablePath, hookState.Sha256, ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 // Once sent, wait for the permit even after cancellation so rollback can revoke it.
-                JsonNode? authorized = await _peer.CallAsync("hook.authorize", new JsonObject
-                {
-                    ["processId"] = source.ProcessId,
-                    ["hwnd"] = source.HwndHex,
-                }, CancellationToken.None).ConfigureAwait(false);
-                hookPermit = ReadHookPermit(authorized);
+                hookPermit = await AuthorizeHookAsync(source, CancellationToken.None).ConfigureAwait(false);
                 lock (_hookGate) hookState.Permit = hookPermit;
                 @params["source"] = new JsonObject
                 {
@@ -592,20 +588,31 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                 };
             }
 
+            if (waitForWarmup)
+            {
+                // Core owns the warmup CTS; core.stop is the only App-visible cancellation path.
+                warmupRequested = true;
+                await StartOcrWarmupAsync(settings, ct).ConfigureAwait(false);
+                EnsureRuntimeGeneration(operation);
+            }
+
             // Once sent, wait for the sequential RPC even after cancellation; core.stop must run
             // afterwards so a session that just opened cannot survive the cancelled Start.
             ct.ThrowIfCancellationRequested();
+            EnsureRuntimeGeneration(operation);
             coreStartSent = true;
             await _peer.CallAsync("core.start", @params, CancellationToken.None).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
+            EnsureRuntimeGeneration(operation);
+            PipelineRuntimePhase successPhase = waitForWarmup
+                ? PipelineRuntimePhase.Ready
+                : PipelineRuntimePhase.Running;
             if (hookState is not null)
             {
                 lock (_hookGate)
                 {
                     ct.ThrowIfCancellationRequested();
                     if (hookState.Revoked) throw new OperationCanceledException(ct);
-                    IsRunning = true;
-                    ActiveSource = source;
                     _activeHook = hookState;
                     if (ReferenceEquals(_pendingHook, hookState)) _pendingHook = null;
                     preparedWallpaper?.CompleteStart();
@@ -614,14 +621,14 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                     _appearanceMismatchLogged = false;
                     preparedWallpaper = null;
                 }
-                StateChanged?.Invoke();
+                if (!TryPublishRuntime(operation, successPhase, source, source, null))
+                    throw new InvalidOperationException("pipeline runtime state changed during the current operation.");
                 if (localLlm) PublishLlmStartup(generation, null);
             }
             else
             {
-                IsRunning = true;
-                ActiveSource = source;
-                StateChanged?.Invoke();
+                if (!TryPublishRuntime(operation, successPhase, source, source, null))
+                    throw new InvalidOperationException("pipeline runtime state changed during the current operation.");
                 if (localLlm) PublishLlmStartup(generation, null);
                 // Commit last: any earlier Start failure leaves retention untouched and disposes the
                 // unowned copy. Commit cuối: mọi lỗi Start trước đó giữ nguyên retention và dọn copy unowned.
@@ -636,7 +643,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         catch (OperationCanceledException)
         {
             InvalidOperationException? cleanupError = await RollbackStartAsync(
-                coreStartSent, llmStopNeeded, hookPermit, hookState).ConfigureAwait(false);
+                coreStartSent || warmupRequested, llmStopNeeded, hookPermit, hookState).ConfigureAwait(false);
             if (cleanupError is not null)
             {
                 if (localLlm) PublishLlmStartupError(generation, attempt, model, cleanupError.Message);
@@ -664,7 +671,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         catch (Exception ex)
         {
             InvalidOperationException? cleanupError = await RollbackStartAsync(
-                coreStartSent, llmStopNeeded, hookPermit, hookState).ConfigureAwait(false);
+                coreStartSent || warmupRequested, llmStopNeeded, hookPermit, hookState).ConfigureAwait(false);
             if (cleanupError is not null)
             {
                 var combined = new InvalidOperationException(
@@ -684,10 +691,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     }
 
     private async Task<InvalidOperationException?> RollbackStartAsync(
-        bool coreStartSent, bool llmStopNeeded, Guid hookPermit, HookStartState? hookState)
+        bool stopCoreNeeded, bool llmStopNeeded, Guid hookPermit, HookStartState? hookState)
     {
         var failures = new List<string>();
-        if (coreStartSent)
+        if (stopCoreNeeded)
         {
             try { await _peer.CallAsync("core.stop", null, CancellationToken.None).ConfigureAwait(false); }
             catch (Exception ex)
@@ -715,8 +722,6 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         }
 
         ClearHookState(hookState);
-        IsRunning = false;
-        ActiveSource = null;
         ClearOverlayFrames();
         return null;
     }
@@ -801,6 +806,21 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         }
     }
 
+    private async Task EnsureHookStillAllowedAsync(HookStartState state, CancellationToken ct)
+    {
+        EnsureHookNotRevoked(state, ct);
+        await RequireHookAllowedAsync(state.ExecutablePath, state.Sha256, ct).ConfigureAwait(false);
+        EnsureHookNotRevoked(state, ct);
+    }
+
+    private void EnsureHookNotRevoked(HookStartState state, CancellationToken ct)
+    {
+        lock (_hookGate)
+        {
+            if (state.Revoked) throw new OperationCanceledException(ct);
+        }
+    }
+
     private static Guid ReadHookPermit(JsonNode? authorized)
     {
         if (authorized is JsonObject obj
@@ -847,6 +867,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
         public long Generation { get; } = generation;
         public Guid Permit { get; set; }
         public bool Revoked { get; set; }
+        public CancellationTokenSource? OperationCancellation { get; set; }
     }
 
     private void PublishLlmStartupError(long generation, long attempt, string model, string error)
@@ -892,20 +913,518 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     /// <exception cref="InvalidOperationException">Thrown when stop is not acknowledged; running/source state is preserved and Stop must be retried. Ném khi stop không được xác nhận; trạng thái running/source được giữ và phải thử Stop lại.</exception>
     public async Task StopAsync(CancellationToken ct)
     {
+        if (!_sessionGate.Wait(0, ct))
+            throw new InvalidOperationException("pipeline stop is already in progress");
+        try
+        {
+            await StopCoreAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
+    private async Task StopCoreAsync(CancellationToken ct)
+    {
+        PipelineRuntimeSnapshot previous = Runtime;
+        long operation = BeginRuntimeOperation(
+            PipelineRuntimePhase.Stopping, previous.ActiveSource, previous.PendingSource, previous.Error);
         try
         {
             await _peer.CallAsync("core.stop", null, ct).ConfigureAwait(false);
+            EnsureRuntimeGeneration(operation);
+            ClearOverlayFrames();
+            if (!TryPublishRuntime(operation, PipelineRuntimePhase.Stopped, null, previous.PendingSource, null))
+                throw new InvalidOperationException("pipeline runtime state changed during the current operation.");
         }
         catch (Exception ex)
         {
+            TryPublishRuntime(operation, previous.Phase, previous.ActiveSource, previous.PendingSource, previous.Error);
+            if (ex is InvalidOperationException) throw;
             throw new InvalidOperationException(
                 "core.stop was not acknowledged; the pipeline state was preserved. Retry Stop.", ex);
         }
-        IsRunning = false;
-        ActiveSource = null;
-        ClearOverlayFrames();
+    }
+
+    /// <inheritdoc/>
+    public Task RunAsync(CancellationToken ct) => ReplaceSessionPhaseAsync(
+        PipelineRuntimePhase.Running, "full", ct);
+
+    /// <inheritdoc/>
+    public Task PauseAsync(CancellationToken ct) => ReplaceSessionPhaseAsync(
+        PipelineRuntimePhase.Paused, "preview", ct);
+
+    /// <inheritdoc/>
+    public async Task RestartAsync(CancellationToken ct)
+    {
+        if (!_sessionGate.Wait(0, ct))
+            throw new InvalidOperationException("pipeline restart is already in progress");
+
+        PipelineRuntimeSnapshot current = Runtime;
+        SourceSelection? fallbackSource = null;
+        try
+        {
+            current = Runtime;
+            if (current.ActiveSource is { } source && HasSessionPhase(current.Phase))
+            {
+                string mode = current.Phase == PipelineRuntimePhase.Running ? "full" : "preview";
+                await ReplaceSessionCoreAsync(source, mode, current.Phase, current, ct).ConfigureAwait(false);
+                return;
+            }
+
+            AppSettings settings = _settings.Load();
+            fallbackSource = current.PendingSource ?? new SourceSelection(
+                settings.SourceUseWindow, settings.SourceMonitor,
+                settings.SourceUseWindow ? settings.SourceHwnd : null);
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+
+        await StartCoreAsync(fallbackSource!, ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (!_sessionGate.Wait(0, ct))
+            throw new InvalidOperationException("pipeline replacement is already in progress");
+        try
+        {
+            PipelineRuntimeSnapshot current = Runtime;
+            RequireSession(current);
+            string mode = current.Phase == PipelineRuntimePhase.Running ? "full" : "preview";
+            await ReplaceSessionCoreAsync(source, mode, current.Phase, current, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
+    private async Task ReplaceSessionPhaseAsync(
+        PipelineRuntimePhase targetPhase, string mode, CancellationToken ct)
+    {
+        if (!_sessionGate.Wait(0, ct))
+            throw new InvalidOperationException("pipeline replacement is already in progress");
+        try
+        {
+            PipelineRuntimeSnapshot current = Runtime;
+            RequireSession(current);
+            if (current.Phase == targetPhase) return;
+            await ReplaceSessionCoreAsync(current.ActiveSource!, mode, targetPhase, current, ct)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
+    private static bool HasSessionPhase(PipelineRuntimePhase phase) =>
+        phase is PipelineRuntimePhase.Ready or PipelineRuntimePhase.Running or PipelineRuntimePhase.Paused;
+
+    private static void RequireSession(PipelineRuntimeSnapshot snapshot)
+    {
+        if (snapshot.ActiveSource is null || !HasSessionPhase(snapshot.Phase))
+            throw new InvalidOperationException("no pipeline session to replace");
+    }
+
+    private async Task ReplaceSessionCoreAsync(
+        SourceSelection source,
+        string mode,
+        PipelineRuntimePhase successPhase,
+        PipelineRuntimeSnapshot previous,
+        CancellationToken ct)
+    {
+        using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        long operation = BeginRuntimeOperation(
+            previous.Phase, previous.ActiveSource, source, previous.Error);
+        SessionWallpaperCopy? preparedWallpaper = null;
+        Guid hookPermit = Guid.Empty;
+        HookStartState? hookState = null;
+        bool replaceSent = false;
+        try
+        {
+            AppSettings settings = _settings.Load();
+            (source, hookState) = await PrepareHookSourceAsync(
+                source, operationCts.Token, Interlocked.Increment(ref _startupGeneration)).ConfigureAwait(false);
+            if (hookState is not null)
+            {
+                lock (_hookGate)
+                {
+                    if (hookState.Revoked) throw new OperationCanceledException(operationCts.Token);
+                    hookState.OperationCancellation = operationCts;
+                }
+            }
+
+            OverlayAppearanceSnapshot sessionAppearance = OverlayAppearanceSnapshot.FromSettings(
+                AppearanceRules.SanitizeAppearance(settings));
+            preparedWallpaper = await PrepareWallpaperAsync(
+                settings, sessionAppearance, operationCts.Token).ConfigureAwait(false);
+            JsonObject @params = BuildStartParams(source, settings, sessionAppearance, preparedWallpaper, mode);
+            if (hookState is not null)
+            {
+                await EnsureHookStillAllowedAsync(hookState, operationCts.Token).ConfigureAwait(false);
+                hookPermit = await AuthorizeHookAsync(source, operationCts.Token).ConfigureAwait(false);
+                lock (_hookGate)
+                {
+                    if (hookState.Revoked) throw new OperationCanceledException(operationCts.Token);
+                    hookState.Permit = hookPermit;
+                }
+                @params["source"] = new JsonObject
+                {
+                    ["kind"] = "hook",
+                    ["processId"] = source.ProcessId,
+                    ["hwnd"] = source.HwndHex,
+                    ["permit"] = hookPermit.ToString(),
+                };
+                await EnsureHookStillAllowedAsync(hookState, operationCts.Token).ConfigureAwait(false);
+            }
+
+            _lastPreviewSeq = 0;
+            EnsureRuntimeGeneration(operation);
+            replaceSent = true;
+            await _peer.CallAsync("core.session.replace", @params, operationCts.Token).ConfigureAwait(false);
+            EnsureRuntimeGeneration(operation);
+            lock (_hookGate)
+            {
+                if (hookState is not null)
+                {
+                    if (hookState.Revoked) throw new OperationCanceledException(operationCts.Token);
+                    hookState.OperationCancellation = null;
+                    _activeHook = hookState;
+                    if (ReferenceEquals(_pendingHook, hookState)) _pendingHook = null;
+                }
+                else
+                {
+                    _activeHook = null;
+                }
+            }
+            preparedWallpaper?.CompleteStart();
+            SessionWallpaperCopy? oldWallpaper = _sessionWallpaper;
+            _sessionWallpaper = preparedWallpaper;
+            oldWallpaper?.Dispose();
+            _sessionAppearance = sessionAppearance;
+            _appearanceMismatchLogged = false;
+            preparedWallpaper = null;
+            if (!TryPublishRuntime(operation, successPhase, source, source, null))
+                throw new InvalidOperationException("pipeline runtime state changed during the current operation.");
+            _overlay.Clear();
+        }
+        catch (Exception ex)
+        {
+            bool unrestorable = ex is RpcException rpc &&
+                IsSessionReplaceRollbackRefused(rpc);
+            bool outcomeUnknown = replaceSent && ex is not RpcException;
+            string? revokeFailure = await RevokeHookPermitAsync(hookPermit).ConfigureAwait(false);
+            ClearHookState(hookState);
+            preparedWallpaper?.Dispose();
+            if (unrestorable || outcomeUnknown || revokeFailure is not null)
+            {
+                string? stopFailure = null;
+                if (outcomeUnknown)
+                {
+                    try { await _peer.CallAsync("core.stop", null, CancellationToken.None).ConfigureAwait(false); }
+                    catch (Exception stopEx)
+                    {
+                        stopFailure = stopEx.Message;
+                        _log.LogWarning(stopEx, "core.stop cleanup after uncertain session replacement failed.");
+                    }
+                }
+                string error = ex.Message;
+                if (revokeFailure is not null) error += $" {revokeFailure}";
+                if (stopFailure is not null) error += $" core.stop: {stopFailure}";
+                bool published = TryPublishRuntime(
+                    operation, PipelineRuntimePhase.Error, null, source, error);
+                ClearOverlayFrames();
+                if (!published || (unrestorable && revokeFailure is null)) throw;
+                throw new InvalidOperationException(error, ex);
+            }
+            else
+            {
+                TryPublishRuntime(operation, previous.Phase, previous.ActiveSource, previous.PendingSource, previous.Error);
+            }
+            throw;
+        }
+    }
+
+    private async Task<(SourceSelection Source, HookStartState? HookState)> PrepareHookSourceAsync(
+        SourceSelection source,
+        CancellationToken ct,
+        long generation)
+    {
+        if (!source.UseHook) return (source, null);
+        HookInspection inspected = await InspectHookIdentityAsync(source, ct).ConfigureAwait(false);
+        await RequireHookAllowedAsync(inspected.ExecutablePath, inspected.Sha256, ct).ConfigureAwait(false);
+        source = source with
+        {
+            UseWindow = true,
+            HwndHex = inspected.HwndHex,
+            ProcessId = inspected.ProcessId,
+        };
+        HookStartState state = new(inspected.ExecutablePath, inspected.Sha256, generation);
+        lock (_hookGate) _pendingHook = state;
+        return (source, state);
+    }
+
+    private async Task<SessionWallpaperCopy?> PrepareWallpaperAsync(
+        AppSettings settings, OverlayAppearanceSnapshot appearance, CancellationToken ct)
+    {
+        if (_wallpaperStore is null || settings.WallpaperAssetId is not string assetId)
+            return null;
+        try
+        {
+            return await _wallpaperStore.PrepareSessionCopyAsync(
+                assetId, appearance.Blur, appearance.Revision, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsWallpaperPreparationFailure(ex))
+        {
+            _log.LogWarning(ex,
+                "Wallpaper preparation failed for appearance revision {Revision}; capture continues without wallpaper.",
+                appearance.Revision);
+            return null;
+        }
+    }
+
+    private JsonObject BuildStartParams(
+        SourceSelection source,
+        AppSettings settings,
+        OverlayAppearanceSnapshot sessionAppearance,
+        SessionWallpaperCopy? preparedWallpaper,
+        string mode)
+    {
+        var ocr = new JsonObject { ["det"] = settings.OcrDet, ["rec"] = settings.OcrRec };
+        ocr["mergeLines"] = settings.OcrMergeLines;
+        ocr["mergeGapRatio"] = settings.OcrMergeGap;
+        ocr["mergeHeightRatio"] = settings.OcrMergeHeight;
+        ocr["mergeOverlapRatio"] = settings.OcrMergeOverlap;
+        JsonObject? ocrParams = BuildOcrParams(settings.OcrEngine ?? new Dictionary<string, JsonNode?>());
+        if (ocrParams is not null) ocr["params"] = ocrParams;
+
+        var translate = new JsonObject
+        {
+            ["provider"] = settings.Provider,
+            ["src"] = settings.Src,
+            ["dst"] = settings.Dst,
+        };
+        if (string.Equals(settings.Provider, "llm", StringComparison.OrdinalIgnoreCase))
+        {
+            var llm = new JsonObject { ["mode"] = settings.LlmMode };
+            if (string.Equals(settings.LlmMode, "api", StringComparison.OrdinalIgnoreCase))
+            {
+                llm["baseUrl"] = settings.LlmBaseUrl;
+                llm["apiKey"] = settings.LlmApiKey;
+                llm["model"] = settings.LlmApiModel;
+            }
+            else
+            {
+                llm["model"] = settings.LlmActiveModel;
+            }
+            if (!string.IsNullOrWhiteSpace(settings.LlmSystemPrompt)) llm["systemPrompt"] = settings.LlmSystemPrompt;
+            if (!string.IsNullOrWhiteSpace(settings.LlmUserPrompt)) llm["userPrompt"] = settings.LlmUserPrompt;
+            translate["llm"] = llm;
+        }
+
+        var appearance = new JsonObject
+        {
+            ["revision"] = sessionAppearance.Revision,
+            ["glass"] = sessionAppearance.Glass,
+            ["strength"] = sessionAppearance.Strength,
+            ["fit"] = sessionAppearance.Fit,
+            ["opacity"] = sessionAppearance.Opacity,
+            ["blur"] = sessionAppearance.Blur,
+            ["fade"] = sessionAppearance.Fade,
+            ["wallpaperPath"] = preparedWallpaper?.Path,
+        };
+        return new JsonObject
+        {
+            ["mode"] = mode,
+            ["source"] = source.UseWindow
+                ? new JsonObject { ["kind"] = "window", ["hwnd"] = source.HwndHex ?? string.Empty }
+                : new JsonObject { ["kind"] = "screen", ["monitor"] = source.Monitor },
+            ["translate"] = translate,
+            ["ocr"] = ocr,
+            ["overlay"] = new JsonObject
+            {
+                ["cornerTicks"] = settings.OverlayCornerTicks,
+                ["appearance"] = appearance,
+            },
+            ["result"] = new JsonObject
+            {
+                ["gameStyle"] = settings.ResultGameStyle,
+            },
+            ["ocrFps"] = settings.OcrFps,
+            ["captureFps"] = settings.CaptureFps,
+        };
+    }
+
+    private async Task<Guid> AuthorizeHookAsync(SourceSelection source, CancellationToken ct)
+    {
+        JsonNode? authorized = await _peer.CallAsync("hook.authorize", new JsonObject
+        {
+            ["processId"] = source.ProcessId,
+            ["hwnd"] = source.HwndHex,
+        }, ct).ConfigureAwait(false);
+        return ReadHookPermit(authorized);
+    }
+
+    private async Task StartOcrWarmupAsync(AppSettings settings, CancellationToken ct)
+    {
+        JsonNode? acceptedNode = await _peer.CallAsync("core.warmup.start", new JsonObject
+        {
+            ["det"] = settings.OcrDet,
+            ["rec"] = settings.OcrRec,
+        }, ct).ConfigureAwait(false);
+        if (acceptedNode is not JsonObject accepted
+            || accepted["accepted"] is not JsonValue acceptedValue
+            || !acceptedValue.TryGetValue(out bool isAccepted)
+            || !isAccepted)
+            throw new InvalidOperationException("OCR warmup was not accepted; retry Start.");
+
+        long attempt = ReadLong(accepted, "attempt");
+        if (attempt <= 0) throw new InvalidOperationException("OCR warmup returned an invalid attempt.");
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            JsonNode? statusNode = await _peer.CallAsync("core.warmup.status", null, ct).ConfigureAwait(false);
+            if (statusNode is not JsonObject status)
+                throw new InvalidOperationException("OCR warmup status was malformed.");
+            long statusAttempt = ReadLong(status, "attempt");
+            if (statusAttempt != attempt)
+                throw new InvalidOperationException(
+                    $"OCR warmup attempt {attempt} was superseded by attempt {statusAttempt}.");
+            string state = ReadNullableString(status, "state") ?? "idle";
+            if (state == "ready") return;
+            if (state == "error")
+                throw new InvalidOperationException(ReadNullableString(status, "error") ?? "OCR warmup failed.");
+            if (state == "idle")
+                throw new InvalidOperationException("OCR warmup stopped before becoming ready; retry Start.");
+            if (state != "loading")
+                throw new InvalidOperationException($"OCR warmup returned unknown state '{state}'.");
+            await Task.Delay(LlmStatusPollInterval, ct).ConfigureAwait(false);
+        }
+    }
+
+    private long BeginRuntimeOperation(
+        PipelineRuntimePhase phase,
+        SourceSelection? activeSource,
+        SourceSelection? pendingSource,
+        string? error = null)
+    {
+        long generation;
+        lock (_runtimeGate)
+        {
+            generation = ++_runtimeGeneration;
+            _runtime = new PipelineRuntimeSnapshot(
+                phase,
+                true,
+                activeSource,
+                pendingSource,
+                error);
+        }
+        RuntimeChanged?.Invoke();
+        StateChanged?.Invoke();
+        return generation;
+    }
+
+    private void PublishRuntime(
+        PipelineRuntimePhase phase,
+        SourceSelection? activeSource,
+        SourceSelection? pendingSource,
+        string? error)
+    {
+        lock (_runtimeGate)
+        {
+            _runtime = new PipelineRuntimeSnapshot(
+                phase,
+                false,
+                activeSource,
+                pendingSource,
+                error);
+        }
+        RuntimeChanged?.Invoke();
         StateChanged?.Invoke();
     }
+
+    private bool TryPublishRuntime(
+        long operation,
+        PipelineRuntimePhase phase,
+        SourceSelection? activeSource,
+        SourceSelection? pendingSource,
+        string? error)
+    {
+        lock (_runtimeGate)
+        {
+            if (operation != _runtimeGeneration) return false;
+            _runtime = new PipelineRuntimeSnapshot(
+                phase,
+                false,
+                activeSource,
+                pendingSource,
+                error);
+        }
+        RuntimeChanged?.Invoke();
+        StateChanged?.Invoke();
+        return true;
+    }
+
+    private void EnsureStartAllowed()
+    {
+        if (Runtime.Phase is PipelineRuntimePhase.Ready
+            or PipelineRuntimePhase.Running
+            or PipelineRuntimePhase.Paused)
+            throw new InvalidOperationException("pipeline already running");
+    }
+
+    private void PublishStartFailure(long operation, string error)
+    {
+        lock (_runtimeGate)
+        {
+            if (operation != _runtimeGeneration) return;
+            _runtime = _runtime with
+            {
+                Phase = PipelineRuntimePhase.Error,
+                IsBusy = false,
+                Error = error,
+                ActiveSource = null,
+            };
+        }
+        RuntimeChanged?.Invoke();
+        StateChanged?.Invoke();
+    }
+
+    private void PublishStartCanceled(long operation)
+    {
+        lock (_runtimeGate)
+        {
+            if (operation != _runtimeGeneration) return;
+            _runtime = _runtime with
+            {
+                Phase = PipelineRuntimePhase.Stopped,
+                IsBusy = false,
+                Error = null,
+                ActiveSource = null,
+            };
+        }
+        RuntimeChanged?.Invoke();
+        StateChanged?.Invoke();
+    }
+
+    private void EnsureRuntimeGeneration(long operation)
+    {
+        lock (_runtimeGate)
+        {
+            if (operation == _runtimeGeneration) return;
+        }
+        throw new InvalidOperationException("pipeline runtime state changed during the current operation.");
+    }
+
+    private static bool IsSessionReplaceRollbackRefused(RpcException ex) =>
+        ex.Message.Contains("could not be restored", StringComparison.Ordinal);
 
     /// <summary>
     /// Ensures the core <b>process</b> is running (spawning it when needed — this starts the
@@ -1294,18 +1813,18 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     }
 
     /// <summary>
-    /// Applies a new det/rec pair only while no pipeline session is running (spec C8): switching
+    /// Applies a new det/rec pair only while no pipeline session is active (spec C8): switching
     /// the sidecar's models mid-session would drop its cached predictor and cost a full model
-    /// reload (worst measured 27.1 s), so the change is deferred to the next
-    /// <see cref="StartAsync"/> instead. When <see cref="IsRunning"/> is true the call returns
-    /// <see langword="false"/> without sending any RPC — callers persist the pair in settings
-    /// (which the next <c>core.start</c> sends) and hint that it applies after Stop.
-    /// Chỉ áp dụng cặp det/rec mới khi không có phiên pipeline đang chạy (spec C8): đổi model
-    /// giữa phiên làm mất predictor đã nạp của sidecar và tốn một lần nạp lại cả model (đo
-    /// được tối đa 27,1 s), nên thay đổi được hoãn tới <see cref="StartAsync"/> kế tiếp. Khi
-    /// <see cref="IsRunning"/> là true, lời gọi trả <see langword="false"/> và không gửi RPC
-    /// nào — bên gọi lưu cặp vào settings (lần <c>core.start</c> kế sẽ gửi nó) và gợi ý rằng
-    /// cặp mới áp dụng sau khi Dừng.
+    /// reload (worst measured 27.1 s), so the change is deferred to the next start instead.
+    /// When a Ready, Running or Paused session exists the call returns <see langword="false"/>
+    /// without sending any RPC — callers persist the pair in settings (which the next
+    /// <c>core.start</c> sends) and hint that it applies after Stop.
+    /// Chỉ áp dụng cặp det/rec mới khi không có phiên pipeline nào đang hoạt động (spec C8): đổi
+    /// model giữa phiên làm mất predictor đã nạp của sidecar và tốn một lần nạp lại cả model (đo
+    /// được tối đa 27,1 s), nên thay đổi được hoãn tới lần start kế tiếp. Khi có phiên ở trạng
+    /// thái Ready, Running hoặc Paused, lời gọi trả <see langword="false"/> và không gửi RPC nào
+    /// — bên gọi lưu cặp vào settings (lần <c>core.start</c> kế sẽ gửi nó) và gợi ý rằng cặp mới
+    /// áp dụng sau khi Dừng.
     /// </summary>
     /// <param name="det">Catalog det model name. Tên model det trong catalog.</param>
     /// <param name="rec">Catalog rec model name. Tên model rec trong catalog.</param>
@@ -1319,7 +1838,7 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     /// <exception cref="RpcException">Propagated from Core when a name is unknown or has the wrong kind. Đẩy ra từ Core khi tên lạ hoặc sai loại model.</exception>
     public async Task<bool> ApplyOcrPairIfIdleAsync(string det, string rec, CancellationToken ct)
     {
-        if (IsRunning)
+        if (HasSessionPhase(Runtime.Phase))
         {
             return false;
         }
@@ -1457,11 +1976,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
     private void HandleCoreExited(int exitCode)
     {
         _log.LogWarning("Core process exited with code {ExitCode}; the pipeline is gone.", exitCode);
-        IsRunning = false;
-        ActiveSource = null;
+        lock (_runtimeGate) _runtimeGeneration++;
+        PublishRuntime(PipelineRuntimePhase.Error, null, Runtime.PendingSource, CoreExitedReason);
         ClearOverlayFrames();
         PipelineStateChanged?.Invoke(false, CoreExitedReason);
-        StateChanged?.Invoke();
     }
 
     // Mọi đường chuyển sang không-chạy (StopAsync, core exit, notification running:false) đều xóa
@@ -1645,6 +2163,10 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                 string translated = ReadString(box, "translated", text);
                 // Core gộp nhiều dòng thành một khối sẽ đánh dấu "paragraph":true; key vắng → false.
                 bool paragraph = box["paragraph"] is JsonValue pv && pv.GetValueKind() == JsonValueKind.True;
+                string? backgroundColor = ReadNullableString(box, "backgroundColor");
+                string? textColor = ReadNullableString(box, "textColor");
+                bool hasColors = BoxAnnotationStyle.IsValidColor(backgroundColor)
+                    && BoxAnnotationStyle.IsValidColor(textColor);
                 boxes.Add(new OverlayBox(
                     ReadDouble(box, "x"),
                     ReadDouble(box, "y"),
@@ -1652,7 +2174,9 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                     ReadDouble(box, "h"),
                     text,
                     translated,
-                    paragraph));
+                    paragraph,
+                    hasColors ? backgroundColor : null,
+                    hasColors ? textColor : null));
             }
         }
         _overlay.Publish(new OverlayFrame(
@@ -1708,10 +2232,18 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
             && reasonValue.GetValueKind() == JsonValueKind.String
             ? reasonValue.GetValue<string>()
             : null;
-        IsRunning = running;
-        if (!running) ClearOverlayFrames();
+        if (running)
+        {
+            PublishRuntime(PipelineRuntimePhase.Running, Runtime.ActiveSource, Runtime.PendingSource, null);
+        }
+        else
+        {
+            lock (_runtimeGate) _runtimeGeneration++;
+            PublishRuntime(PipelineRuntimePhase.Error, null, Runtime.PendingSource,
+                reason ?? "pipeline stopped");
+            ClearOverlayFrames();
+        }
         PipelineStateChanged?.Invoke(running, reason);
-        StateChanged?.Invoke();
     }
 
     private void HandleTranslatePut(JsonNode? @params)

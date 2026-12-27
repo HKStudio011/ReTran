@@ -80,6 +80,195 @@ public class UiProfileAdapterTests
         Assert.Single(services, descriptor => descriptor.ServiceType == typeof(ProfileStore));
     }
 
+#pragma warning disable BL0006 // Test-only render-tree inspection.
+    [Fact]
+    public void ProfilesPanel_Presentation_UsesSharedDeckClassesAndPreservesAccessibleControls()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        I18nService localization = new I18nService();
+        localization.Set("en");
+        ProfilesPanel panel = CreatePresentationPanel(localization);
+        string rowKey = "a.exe\u001fhello\u001fen\u001fvi";
+        string exportPath = Path.Combine(repositoryRoot, "profiles-a.exe.json");
+        SetField(panel, "_contexts", new[] { new ProfileContextInfo("a.exe", 1) });
+        SetField(panel, "_selected", "a.exe");
+        SetField(panel, "_entries", new[]
+        {
+            new ProfileEntryInfo("a.exe", "hello", "en", "vi", "xin chào", DateTime.UtcNow),
+        });
+        GetField<Dictionary<string, string>>(panel, "_edit")[rowKey] = "đã sửa";
+        SetField(panel, "_pendingDeleteKey", rowKey);
+        SetField(panel, "_pendingContextDelete", true);
+        SetField(panel, "_lastExportPath", exportPath);
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(panel);
+        Assert.NotNull(SettingsModalContract.FindElement(
+            frames, attributes => SettingsModalContract.HasClass(attributes, "rt-profiles")));
+        Assert.DoesNotContain(frames, frame => frame.FrameType == RenderTreeFrameType.Attribute
+            && frame.AttributeName == "style");
+        Assert.NotNull(SettingsModalContract.FindElement(frames, attributes =>
+            SettingsModalContract.HasClass(attributes, "rt-settings-group") &&
+            SettingsModalContract.HasClass(attributes, "rt-profiles-controls")));
+        Assert.NotNull(SettingsModalContract.FindElement(frames, attributes =>
+            SettingsModalContract.HasClass(attributes, "rt-profiles-list")));
+        Assert.NotNull(SettingsModalContract.FindElement(frames, attributes =>
+            SettingsModalContract.HasClass(attributes, "rt-subcard") &&
+            SettingsModalContract.HasClass(attributes, "rt-profiles-entry")));
+        Assert.NotNull(SettingsModalContract.FindElement(frames, attributes =>
+            SettingsModalContract.HasClass(attributes, "rt-profiles-entry-source")));
+        Assert.NotNull(SettingsModalContract.FindElement(frames, attributes =>
+            SettingsModalContract.HasClass(attributes, "rt-profiles-entry-actions")));
+        Assert.NotNull(SettingsModalContract.FindElement(frames, attributes =>
+            SettingsModalContract.HasClass(attributes, "rt-profiles-actions")));
+        Assert.NotNull(SettingsModalContract.FindElement(frames, attributes =>
+            SettingsModalContract.HasClass(attributes, "rt-profiles-export")));
+        Assert.NotNull(SettingsModalContract.FindElement(frames, attributes =>
+            SettingsModalContract.HasClass(attributes, "rt-profiles-export-path")));
+        SettingsElementFrame contextSelect = SettingsModalContract.FindElement(frames, attributes =>
+            Equals(attributes.GetValueOrDefault("aria-label")?.ToString(), localization["profiles.col.context"]));
+        SettingsElementFrame searchInput = SettingsModalContract.FindElement(frames, attributes =>
+            Equals(attributes.GetValueOrDefault("type")?.ToString(), "text") &&
+            Equals(attributes.GetValueOrDefault("aria-label")?.ToString(), localization["profiles.search"]));
+        SettingsElementFrame translationInput = SettingsModalContract.FindElement(frames, attributes =>
+            Equals(attributes.GetValueOrDefault("aria-label")?.ToString(), localization["profiles.col.translated"]));
+        Assert.NotNull(contextSelect);
+        Assert.NotNull(searchInput);
+        Assert.NotNull(translationInput);
+
+        IReadOnlyList<SettingsElementFrame> buttons = SettingsModalContract.FindElements(
+            frames, attributes => SettingsModalContract.HasClass(attributes, "rt-btn"));
+        Assert.Equal(8, buttons.Count);
+        Assert.All(buttons, button => Assert.Equal("button", button.Attributes.GetValueOrDefault("type")?.ToString()));
+        Assert.Contains(buttons, button => SettingsModalContract.HasClass(button.Attributes, "rt-btn-primary"));
+        Assert.Contains(buttons, button => (button.Attributes.GetValueOrDefault("class")?.ToString() ?? string.Empty)
+            .Contains("rt-profiles-entry-action", StringComparison.Ordinal));
+
+        string text = RenderedText(panel);
+        Assert.Contains(localization["profiles.col.context"], text, StringComparison.Ordinal);
+        Assert.Contains(localization["profiles.confirmDelete"], text, StringComparison.Ordinal);
+        Assert.Contains(localization["profiles.confirmDeleteContext"], text, StringComparison.Ordinal);
+        Assert.Contains(localization.Fmt("profiles.exportedTo", exportPath), text, StringComparison.Ordinal);
+        Assert.Contains(localization["profiles.hintSession"], text, StringComparison.Ordinal);
+
+        string source = File.ReadAllText(Path.Combine(
+            repositoryRoot, "ReTran.UI", "Components", "Shared", "ProfilesPanel.razor"));
+        string[] keys =
+        [
+            "profiles.col.context", "profiles.search", "profiles.col.translated", "profiles.save",
+            "profiles.delete", "profiles.confirmDelete", "profiles.deleteContext",
+            "profiles.confirmDeleteContext", "profiles.export", "profiles.exportAll",
+            "profiles.exportedTo", "profiles.openFolder", "profiles.import", "profiles.reload",
+            "profiles.entriesShown", "profiles.hintSession",
+        ];
+        foreach (string key in keys)
+            Assert.Contains($"\"{key}\"", source, StringComparison.Ordinal);
+        Assert.Contains("@bind:after=\"OnContextChangedAsync\"", source, StringComparison.Ordinal);
+        Assert.Contains("@bind:after=\"OnSearchChangedAsync\"", source, StringComparison.Ordinal);
+        Assert.Contains("@onclick=\"() => SaveEntryAsync(e)\"", source, StringComparison.Ordinal);
+        Assert.Contains("@onclick=\"() => RequestDeleteEntryAsync(e)\"", source, StringComparison.Ordinal);
+        Assert.Contains("@onclick=\"RequestDeleteContextAsync\"", source, StringComparison.Ordinal);
+        Assert.Contains("@onclick=\"ExportAsync\"", source, StringComparison.Ordinal);
+        Assert.Contains("@onclick=\"ExportAllAsync\"", source, StringComparison.Ordinal);
+        Assert.Contains("@onclick=\"ImportAsync\"", source, StringComparison.Ordinal);
+        Assert.Contains("@onclick=\"ReloadAsync\"", source, StringComparison.Ordinal);
+        Assert.Contains("@onclick=\"OpenExportFolder\"", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ProfilesPanel_Statuses_KeepLoadingEmptyAndFailureAccessible()
+    {
+        I18nService localization = new I18nService();
+        localization.Set("en");
+
+        ProfilesPanel loading = CreatePresentationPanel(localization);
+        RenderTreeFrame[] loadingFrames = SettingsModalContract.RenderFrames(loading);
+        SettingsElementFrame loadingStatus = SettingsModalContract.FindElement(
+            loadingFrames, attributes => SettingsModalContract.HasClass(attributes, "rt-profiles-status") &&
+                Equals(attributes.GetValueOrDefault("role"), "status"));
+        Assert.Equal("polite", loadingStatus.Attributes.GetValueOrDefault("aria-live")?.ToString());
+        Assert.Contains(localization["profiles.loading"], RenderedText(loading), StringComparison.Ordinal);
+
+        ProfilesPanel empty = CreatePresentationPanel(localization);
+        SetField(empty, "_contexts", Array.Empty<ProfileContextInfo>());
+        RenderTreeFrame[] emptyFrames = SettingsModalContract.RenderFrames(empty);
+        SettingsElementFrame emptyStatus = SettingsModalContract.FindElement(
+            emptyFrames, attributes => SettingsModalContract.HasClass(attributes, "rt-profiles-status") &&
+                Equals(attributes.GetValueOrDefault("role"), "status"));
+        Assert.Equal("polite", emptyStatus.Attributes.GetValueOrDefault("aria-live")?.ToString());
+        Assert.Contains(localization["profiles.empty"], RenderedText(empty), StringComparison.Ordinal);
+
+        ProfilesPanel failure = CreatePresentationPanel(localization);
+        SetField(failure, "_loadFailed", true);
+        RenderTreeFrame[] failureFrames = SettingsModalContract.RenderFrames(failure);
+        SettingsElementFrame failureStatus = SettingsModalContract.FindElement(
+            failureFrames, attributes => SettingsModalContract.HasClass(attributes, "rt-profiles-status") &&
+                SettingsModalContract.HasClass(attributes, "rt-alert") &&
+                Equals(attributes.GetValueOrDefault("role"), "alert"));
+        Assert.Contains(localization["profiles.loadFailed"], RenderedText(failure), StringComparison.Ordinal);
+        Assert.Contains(failureFrames, frame => frame.FrameType == RenderTreeFrameType.Element &&
+            frame.ElementName == "button");
+    }
+
+    [Fact]
+    public async Task ProfilesPanel_ActionFailure_ReportsThroughErrorToast()
+    {
+        I18nService localization = new I18nService();
+        localization.Set("en");
+        var toast = new ToastService();
+        List<ToastItem> toasts = [];
+        toast.ToastAdded += toasts.Add;
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(localization);
+        services.AddSingleton(toast);
+        services.AddSingleton<IProfileStore>(new UnavailableProfileStore());
+        services.AddSingleton<IProfileFileAdapter>(new FailingProfileFileAdapter("disk on fire"));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        using var renderer = new ProfileTestRenderer(
+            provider, provider.GetRequiredService<ILoggerFactory>());
+        ProfilesPanel panel = await renderer.RenderAsync<ProfilesPanel>();
+        await WaitUntilAsync<bool>(renderer, panel, "_loadFailed", failed => failed);
+
+        await InvokePanelAsync(renderer, panel, "ExportAsync");
+
+        ToastItem failure = Assert.Single(toasts);
+        Assert.Equal(ToastSeverity.Error, failure.Severity);
+        Assert.Equal(
+            localization.Fmt("profiles.actionFailed", "disk on fire"),
+            failure.Message);
+    }
+
+    [Fact]
+    public void ProfilesPanel_Css_UsesDeckTokensAndNarrowViewportRules()
+    {
+        string css = File.ReadAllText(Path.Combine(
+            FindRepositoryRoot(), "ReTran.UI", "wwwroot", "build", "assets", "styles.css"));
+
+        Assert.Matches(@"\.rt-profiles\{[^}]*display:grid", css);
+        Assert.Matches(@"\.rt-profiles-entry\{[^}]*min-width:0", css);
+        Assert.Matches(@"\.rt-profiles-entry-source\{[^}]*overflow-wrap:anywhere", css);
+        Assert.Matches(@"\.rt-profiles-entry-actions\{[^}]*flex-wrap:wrap", css);
+        Assert.Matches(@"\.rt-profiles-actions\{[^}]*flex-wrap:wrap", css);
+        Assert.Matches(@"\.rt-profiles-export-path\{[^}]*overflow-wrap:anywhere", css);
+        Assert.Matches(@"@media\s*(?:\(max-width:\s*520px\)|\(width<=520px\))\s*\{[^{]*\.rt-profiles-(?:entry-)?actions[^{]*\{[^}]*flex:", css);
+        Assert.Matches(@"\.rt-profiles-entry\{[^}]*var\(--rt-line\)", css);
+        Assert.Matches(@"\.rt-sheet button:not\(\.rt-btn\):not\(\.rt-icon-btn\)\{", css);
+        Assert.DoesNotMatch(@"\.rt-sheet button\{[^}]*background:0 0", css);
+    }
+
+    private static ProfilesPanel CreatePresentationPanel(I18nService localization)
+    {
+        ProfilesPanel panel = new();
+        SettingsModalContract.SetInjected(panel, localization);
+        return panel;
+    }
+
+    private static string RenderedText(ProfilesPanel panel) => string.Concat(
+        SettingsModalContract.RenderFrames(panel)
+            .Where(frame => frame.FrameType == RenderTreeFrameType.Text)
+            .Select(frame => frame.TextContent?.ToString()));
+#pragma warning restore BL0006
+
     [Fact]
     public async Task ProfilesPanel_RuntimeWorkflow_UsesIsolatedStoreAndAppFileAdapter()
     {
@@ -268,6 +457,50 @@ public class UiProfileAdapterTests
         }
 
         throw new DirectoryNotFoundException("Could not find the ReTran solution above the test output.");
+    }
+
+    private sealed class UnavailableProfileStore : IProfileStore
+    {
+        public Task<IReadOnlyList<ProfileContextInfo>> GetContextsAsync(CancellationToken ct) =>
+            FailAsync<IReadOnlyList<ProfileContextInfo>>("store unavailable");
+
+        public Task<IReadOnlyList<ProfileEntryInfo>> GetEntriesAsync(
+            string context, string? search, int limit, CancellationToken ct) =>
+            FailAsync<IReadOnlyList<ProfileEntryInfo>>("store unavailable");
+
+        public Task<bool> UpdateEntryAsync(
+            string context, string text, string src, string dst, string translated, CancellationToken ct) =>
+            FailAsync<bool>("store unavailable");
+
+        public Task<bool> DeleteEntryAsync(
+            string context, string text, string src, string dst, CancellationToken ct) =>
+            FailAsync<bool>("store unavailable");
+
+        public Task<int> DeleteContextAsync(string context, CancellationToken ct) =>
+            FailAsync<int>("store unavailable");
+
+        public Task ExportAsync(Stream output, string? context, CancellationToken ct) =>
+            Task.FromException(new InvalidOperationException("store unavailable"));
+
+        public Task<ProfileImportResult> ImportAsync(Stream input, CancellationToken ct) =>
+            FailAsync<ProfileImportResult>("store unavailable");
+
+        private static Task<T> FailAsync<T>(string message) =>
+            Task.FromException<T>(new InvalidOperationException(message));
+    }
+
+    private sealed class FailingProfileFileAdapter(string message) : IProfileFileAdapter
+    {
+        public Task<Stream?> PickImportJsonAsync(string pickerTitle, CancellationToken ct) =>
+            Task.FromResult<Stream?>(null);
+
+        public Task<string> WriteExportAsync(
+            string suggestedFileName,
+            Func<Stream, CancellationToken, Task> writeAsync,
+            CancellationToken ct) =>
+            Task.FromException<string>(new IOException(message));
+
+        public void OpenExportFolder(string exportPath) { }
     }
 
 #pragma warning disable BL0006 // Test-only renderer for real component lifecycle and event dispatch.

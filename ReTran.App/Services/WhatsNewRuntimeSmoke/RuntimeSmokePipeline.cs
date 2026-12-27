@@ -8,6 +8,7 @@ internal sealed class RuntimeSmokePipeline : IPipelineUi
 {
     private readonly RuntimeSmokeControl _control;
     private SourceSelection? _activeSource;
+    private PipelineRuntimePhase _phase = PipelineRuntimePhase.Stopped;
 
     public RuntimeSmokePipeline(RuntimeSmokeControl control)
     {
@@ -15,8 +16,17 @@ internal sealed class RuntimeSmokePipeline : IPipelineUi
         _control.StateChanged += OnControlStateChanged;
     }
 
-    public bool IsRunning => _control.CaptureRunning;
-    public SourceSelection? ActiveSource => IsRunning ? _activeSource : null;
+    public bool IsRunning => _phase == PipelineRuntimePhase.Running;
+    public SourceSelection? ActiveSource => _phase is
+        PipelineRuntimePhase.Ready or PipelineRuntimePhase.Running or PipelineRuntimePhase.Paused
+        ? _activeSource
+        : null;
+    public PipelineRuntimeSnapshot Runtime => new(
+        _phase,
+        false,
+        ActiveSource,
+        _activeSource,
+        null);
     public LlmStartupInfo? LlmStartup => _control.LlmStartupVisible
         ? new LlmStartupInfo(0, "runtime-smoke-model", "loading", null, null, null, false, null)
         {
@@ -25,20 +35,56 @@ internal sealed class RuntimeSmokePipeline : IPipelineUi
         : null;
 
     public event Action? StateChanged;
+    public event Action? RuntimeChanged;
     public event Action<bool, string?>? PipelineStateChanged;
     public event Action? LlmStartupChanged;
 
-    public Task StartAsync(SourceSelection source, CancellationToken ct)
+    public Task StartAsync(SourceSelection source, CancellationToken ct) =>
+        SetPhaseAsync(PipelineRuntimePhase.Running, source);
+
+    public Task StartCoreAsync(SourceSelection source, CancellationToken ct) =>
+        SetPhaseAsync(PipelineRuntimePhase.Ready, source);
+
+    public Task RunAsync(CancellationToken ct) =>
+        SetPhaseAsync(PipelineRuntimePhase.Running, RequireSession());
+
+    public Task PauseAsync(CancellationToken ct) =>
+        SetPhaseAsync(PipelineRuntimePhase.Paused, RequireSession());
+
+    public Task RestartAsync(CancellationToken ct) =>
+        HasSession()
+            ? SetPhaseAsync(_phase, RequireSession())
+            : StartCoreAsync(new SourceSelection(false, 0, null), ct);
+
+    public Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct)
     {
-        _activeSource = source;
-        _control.SetState(captureRunning: true);
-        return Task.CompletedTask;
+        ArgumentNullException.ThrowIfNull(source);
+        return SetPhaseAsync(HasSession() ? _phase : throw new InvalidOperationException("no pipeline session to replace"), source);
     }
+
+    private bool HasSession() => _phase is
+        PipelineRuntimePhase.Ready or PipelineRuntimePhase.Running or PipelineRuntimePhase.Paused;
+
+    private SourceSelection RequireSession() =>
+        HasSession() && _activeSource is { } source
+            ? source
+            : throw new InvalidOperationException("no pipeline session to replace");
 
     public Task StopAsync(CancellationToken ct)
     {
         _activeSource = null;
+        _phase = PipelineRuntimePhase.Stopped;
         _control.SetState(captureRunning: false, llmStartupVisible: false);
+        return Task.CompletedTask;
+    }
+
+    private Task SetPhaseAsync(PipelineRuntimePhase phase, SourceSelection? source)
+    {
+        _phase = phase;
+        _activeSource = source;
+        _control.SetState(captureRunning: phase is PipelineRuntimePhase.Ready
+            or PipelineRuntimePhase.Running
+            or PipelineRuntimePhase.Paused);
         return Task.CompletedTask;
     }
 
@@ -82,7 +128,19 @@ internal sealed class RuntimeSmokePipeline : IPipelineUi
 
     private void OnControlStateChanged()
     {
+        if ((_phase is PipelineRuntimePhase.Stopped or PipelineRuntimePhase.Error)
+            && _control.CaptureRunning)
+        {
+            _phase = PipelineRuntimePhase.Running;
+        }
+        else if (HasSession() && !_control.CaptureRunning)
+        {
+            _phase = PipelineRuntimePhase.Stopped;
+            _activeSource = null;
+        }
+
         StateChanged?.Invoke();
+        RuntimeChanged?.Invoke();
         PipelineStateChanged?.Invoke(IsRunning, null);
         LlmStartupChanged?.Invoke();
     }

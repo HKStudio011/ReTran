@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using ReTran_App.Core;
 using ReTran_App.Services;
 using ReTran_App.Services.Appearance;
 using ReTran_App.Services.FloatingMenu;
@@ -11,11 +12,24 @@ using ImageFormat = System.Drawing.Imaging.ImageFormat;
 public class FloatingMenuRendererTests
 {
     private static MenuState State(bool collapsed = false, bool running = true, bool statsOpen = false,
-        string? errorLine = null) => new(
-        Collapsed: collapsed, Running: running, SourceLabel: "Màn hình 1",
-        OverlayOn: true, Dst: "vi", Src: "auto", OcrFps: 3, CaptureFps: 10,
-        MergeLines: true, StatsOpen: statsOpen, SourceListOpen: false,
-        Sources: Array.Empty<SourceItem>(), ErrorLine: errorLine);
+        string? errorLine = null, PipelineRuntimePhase phase = PipelineRuntimePhase.Stopped,
+        SourceSelection? activeSource = null, bool isBusy = false)
+    {
+        PipelineRuntimePhase actualPhase = phase;
+        SourceSelection? actualSource = activeSource;
+        if (running && actualPhase == PipelineRuntimePhase.Stopped) actualPhase = PipelineRuntimePhase.Running;
+        if (actualPhase != PipelineRuntimePhase.Stopped && actualSource is null)
+            actualSource = new SourceSelection(false, 0, null);
+        if (actualPhase == PipelineRuntimePhase.Stopped) actualSource = null;
+
+        return new MenuState(
+            Collapsed: collapsed,
+            Runtime: new PipelineRuntimeSnapshot(actualPhase, isBusy, actualSource, actualSource, null),
+            SourceLabel: "Màn hình 1",
+            OverlayOn: true, Dst: "vi", Src: "auto", OcrFps: 3, CaptureFps: 10,
+            MergeLines: true, StatsOpen: statsOpen, SourceListOpen: false,
+            Sources: Array.Empty<SourceItem>(), ErrorLine: errorLine);
+    }
 
     private static Bitmap Render(MenuState s, I18nService? l = null,
         AppSettings? appearance = null, Bitmap? wallpaper = null)
@@ -44,6 +58,11 @@ public class FloatingMenuRendererTests
         FloatingMenuRenderer.MenuStrings t = FloatingMenuRenderer.Resolve(null);
 
         Assert.Equal("Start", t.Start);
+        Assert.Equal("Run", t.Run);
+        Assert.Equal("Pause", t.Pause);
+        Assert.Equal("Restart", t.Restart);
+        Assert.Equal("Starting", t.Starting);
+        Assert.Equal("Stopping", t.Stopping);
         Assert.Equal("Stop", t.Stop);
         Assert.Equal("Nguồn", t.Source);
         Assert.Equal("Lớp phủ", t.Overlay);
@@ -68,6 +87,11 @@ public class FloatingMenuRendererTests
         FloatingMenuRenderer.MenuStrings t = FloatingMenuRenderer.Resolve(en);
 
         Assert.Equal("Start", t.Start);
+        Assert.Equal("Run", t.Run);
+        Assert.Equal("Pause", t.Pause);
+        Assert.Equal("Restart", t.Restart);
+        Assert.Equal("Starting", t.Starting);
+        Assert.Equal("Stopping", t.Stopping);
         Assert.Equal("Stop", t.Stop);
         Assert.Equal("Source", t.Source);
         Assert.Equal("Overlay", t.Overlay);
@@ -82,6 +106,63 @@ public class FloatingMenuRendererTests
         Assert.Equal("FPS", t.StatFps);
         Assert.Equal("Boxes", t.StatBoxes);
         Assert.Equal("Translated lines", t.StatLines);
+    }
+
+    [Fact]
+    public void Resolve_Vi_ReturnsExactRuntimeControlLabels()
+    {
+        var vi = new I18nService();
+        vi.Set("vi");
+        FloatingMenuRenderer.MenuStrings t = FloatingMenuRenderer.Resolve(vi);
+
+        Assert.Equal("Bắt đầu", t.Start);
+        Assert.Equal("Chạy", t.Run);
+        Assert.Equal("Tạm dừng", t.Pause);
+        Assert.Equal("Khởi động lại", t.Restart);
+        Assert.Equal("Đang khởi động", t.Starting);
+        Assert.Equal("Đang dừng", t.Stopping);
+        Assert.Equal("Dừng", t.Stop);
+    }
+
+    [Theory]
+    [InlineData(PipelineRuntimePhase.Stopped, "Bắt đầu", "Start")]
+    [InlineData(PipelineRuntimePhase.Starting, "Đang khởi động", "Starting")]
+    [InlineData(PipelineRuntimePhase.Ready, "Chạy", "Run")]
+    [InlineData(PipelineRuntimePhase.Running, "Tạm dừng", "Pause")]
+    [InlineData(PipelineRuntimePhase.Paused, "Chạy", "Run")]
+    [InlineData(PipelineRuntimePhase.Stopping, "Đang dừng", "Stopping")]
+    [InlineData(PipelineRuntimePhase.Error, "Bắt đầu", "Start")]
+    public void PrimaryLabel_EveryPhase_UsesExactViEnLabel(
+        PipelineRuntimePhase phase, string expectedVi, string expectedEn)
+    {
+        var vi = new I18nService();
+        vi.Set("vi");
+        var en = new I18nService();
+        en.Set("en");
+
+        Assert.Equal(expectedVi, FloatingMenuRenderer.PrimaryLabel(FloatingMenuRenderer.Resolve(vi), phase));
+        Assert.Equal(expectedEn, FloatingMenuRenderer.PrimaryLabel(FloatingMenuRenderer.Resolve(en), phase));
+    }
+
+    [Theory]
+    [InlineData(PipelineRuntimePhase.Stopped)]
+    [InlineData(PipelineRuntimePhase.Starting)]
+    [InlineData(PipelineRuntimePhase.Ready)]
+    [InlineData(PipelineRuntimePhase.Running)]
+    [InlineData(PipelineRuntimePhase.Paused)]
+    [InlineData(PipelineRuntimePhase.Stopping)]
+    [InlineData(PipelineRuntimePhase.Error)]
+    public void DrawMenu_EveryRuntimePhase_RendersWithoutThrowing(PipelineRuntimePhase phase)
+    {
+        bool hasSession = phase is PipelineRuntimePhase.Ready
+            or PipelineRuntimePhase.Running or PipelineRuntimePhase.Paused;
+        MenuState state = State(
+            phase: phase,
+            activeSource: hasSession ? new SourceSelection(false, 0, null) : null,
+            isBusy: phase is PipelineRuntimePhase.Starting or PipelineRuntimePhase.Stopping);
+
+        using Bitmap bitmap = Render(state);
+        Assert.Equal(FloatingMenuLayout.WindowSize(state), (bitmap.Width, bitmap.Height));
     }
 
     [Fact]
@@ -668,7 +749,7 @@ public class FloatingMenuRendererTests
 
         Assert.Equal(expectedSize, (frame.Width, frame.Height));
         Assert.Equal(expectedRect, FloatingMenuLayout.PanelRect(state));
-        Assert.Equal(new MenuHit(FloatingMenuLayout.RowStartStop, MenuZone.Whole), expectedHit);
+        Assert.Equal(new MenuHit(FloatingMenuLayout.RowRuntime, MenuZone.Primary), expectedHit);
         Assert.Equal(expectedHit, FloatingMenuLayout.HitTest(168, 66, state));
         Assert.Null(FloatingMenuLayout.HitTest(0, 0, state));
     }

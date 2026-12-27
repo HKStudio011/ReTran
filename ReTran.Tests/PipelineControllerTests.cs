@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
@@ -158,6 +159,32 @@ public class PipelineControllerTests : IDisposable
         JsonObject nextStart = peer.Calls.Last(call => call.Method == "core.start").Params!.AsObject();
         Assert.True(nextStart["overlay"]!["cornerTicks"]!.GetValue<bool>());
         Assert.False(firstOverlay["cornerTicks"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task Start_ResultGameStyleChange_AppliesOnlyToNextSession()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { ResultGameStyle = false });
+        PipelineController controller = CreateController(peer, new OverlayState());
+        var source = new SourceSelection(UseWindow: false, Monitor: 0, HwndHex: null);
+
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonObject firstStart = Assert.Single(peer.Calls).Params!.AsObject();
+        Assert.False(firstStart["result"]!["gameStyle"]!.GetValue<bool>());
+
+        settings.Save(settings.Load() with { ResultGameStyle = true });
+        Assert.Single(peer.Calls, call => call.Method == "core.start");
+        Assert.False(firstStart["result"]!["gameStyle"]!.GetValue<bool>());
+
+        await controller.StopAsync(CancellationToken.None);
+        await controller.StartAsync(source, CancellationToken.None);
+
+        JsonObject nextStart = peer.Calls.Last(call => call.Method == "core.start").Params!.AsObject();
+        Assert.True(nextStart["result"]!["gameStyle"]!.GetValue<bool>());
+        Assert.False(firstStart["result"]!["gameStyle"]!.GetValue<bool>());
     }
 
     [Fact]
@@ -923,6 +950,7 @@ public class PipelineControllerTests : IDisposable
         Assert.DoesNotContain(peer.Calls, call => call.Method == "core.start");
         Assert.Contains(peer.Calls, call => call.Method == "llm.server.stop");
         Assert.False(controller.IsRunning);
+        Assert.Equal(PipelineRuntimePhase.Stopped, controller.Runtime.Phase);
         Assert.Null(controller.ActiveSource);
         Assert.Null(controller.LlmStartup);
     }
@@ -1363,6 +1391,463 @@ public class PipelineControllerTests : IDisposable
         Assert.False(ui.IsOcrModelMissing(new InvalidOperationException("ocr-model-missing: det/rec")));
     }
 
+    [Fact]
+    public async Task StartCore_LoadsModelsAndEntersReadyWithPreview()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        UseLocalLlm();
+        PipelineController controller = CreateController(peer, new OverlayState());
+        var source = new SourceSelection(false, 1, null);
+        var phases = new List<PipelineRuntimePhase>();
+        int callsWhenReady = -1;
+        controller.RuntimeChanged += () =>
+        {
+            phases.Add(controller.Runtime.Phase);
+            if (controller.Runtime.Phase == PipelineRuntimePhase.Ready)
+                callsWhenReady = peer.Calls.Count;
+        };
+
+        await controller.StartCoreAsync(source, CancellationToken.None);
+
+        Assert.Equal(
+            [
+                "llm.models.set", "llm.server.start", "llm.server.status",
+                "core.warmup.start", "core.warmup.status", "core.start",
+            ],
+            peer.Calls.Select(call => call.Method));
+        Assert.Equal("preview", peer.Calls.Last(call => call.Method == "core.start").Params!["mode"]!.GetValue<string>());
+        Assert.Equal(source, controller.ActiveSource);
+        Assert.Equal(source, controller.Runtime.PendingSource);
+        Assert.Equal(PipelineRuntimePhase.Ready, controller.Runtime.Phase);
+        Assert.False(controller.IsRunning);
+        Assert.False(controller.Runtime.IsBusy);
+        Assert.Null(controller.Runtime.Error);
+        Assert.Null(controller.LlmStartup);
+        Assert.Equal([PipelineRuntimePhase.Starting, PipelineRuntimePhase.Ready], phases);
+        Assert.Equal(callsWhenReady, peer.Calls.Count);
+        Assert.Equal(callsWhenReady, 6);
+    }
+
+    [Fact]
+    public async Task Run_ReplacesPreviewWithFullWithoutCoreRestart()
+    {
+        var peer = new FakeCorePeer { IsStarted = false };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        var source = new SourceSelection(false, 2, null);
+        await controller.StartCoreAsync(source, CancellationToken.None);
+        peer.Calls.Clear();
+
+        await controller.RunAsync(CancellationToken.None);
+
+        (string Method, JsonNode? Params) call = Assert.Single(peer.Calls);
+        Assert.Equal("core.session.replace", call.Method);
+        Assert.Equal("full", call.Params!["mode"]!.GetValue<string>());
+        Assert.Equal(1, peer.StartCoreCalls);
+        Assert.Equal(PipelineRuntimePhase.Running, controller.Runtime.Phase);
+        Assert.True(controller.IsRunning);
+        Assert.Equal(source, controller.ActiveSource);
+    }
+
+    [Fact]
+    public async Task Pause_ReplacesFullWithPreviewAndKeepsModels()
+    {
+        var peer = new FakeCorePeer { IsStarted = false };
+        UseLocalLlm();
+        PipelineController controller = CreateController(peer, new OverlayState());
+        await controller.StartCoreAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+        await controller.RunAsync(CancellationToken.None);
+        peer.Calls.Clear();
+
+        await controller.PauseAsync(CancellationToken.None);
+
+        (string Method, JsonNode? Params) call = Assert.Single(peer.Calls);
+        Assert.Equal("core.session.replace", call.Method);
+        Assert.Equal("preview", call.Params!["mode"]!.GetValue<string>());
+        Assert.Equal(1, peer.StartCoreCalls);
+        Assert.DoesNotContain(peer.Calls, call => call.Method is "llm.server.stop" or "llm.models.set");
+        Assert.Equal(PipelineRuntimePhase.Paused, controller.Runtime.Phase);
+        Assert.False(controller.IsRunning);
+        Assert.NotNull(controller.ActiveSource);
+    }
+
+    [Fact]
+    public async Task Restart_ReplacesCurrentModeAndSource()
+    {
+        var peer = new FakeCorePeer { IsStarted = false };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        var source = new SourceSelection(true, 0, "0x1234");
+        await controller.StartCoreAsync(source, CancellationToken.None);
+        await controller.RunAsync(CancellationToken.None);
+        peer.Calls.Clear();
+
+        await controller.RestartAsync(CancellationToken.None);
+
+        (string Method, JsonNode? Params) call = Assert.Single(peer.Calls);
+        Assert.Equal("core.session.replace", call.Method);
+        Assert.Equal("full", call.Params!["mode"]!.GetValue<string>());
+        Assert.Equal("0x1234", call.Params!["source"]!["hwnd"]!.GetValue<string>());
+        Assert.Equal(1, peer.StartCoreCalls);
+        Assert.Equal(PipelineRuntimePhase.Running, controller.Runtime.Phase);
+        Assert.Equal(source, controller.ActiveSource);
+    }
+
+    [Fact]
+    public async Task Restart_WithoutSession_UsesPendingSource()
+    {
+        var peer = new FakeCorePeer { IsStarted = false };
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with { SourceMonitor = 0 });
+        PipelineController controller = CreateController(peer, new OverlayState());
+        var pendingSource = new SourceSelection(false, 2, null);
+        await controller.StartCoreAsync(pendingSource, CancellationToken.None);
+        await controller.StopAsync(CancellationToken.None);
+        peer.Calls.Clear();
+
+        await controller.RestartAsync(CancellationToken.None);
+
+        (string Method, JsonNode? Params) call = Assert.Single(
+            peer.Calls,
+            peerCall => peerCall.Method == "core.start");
+        Assert.Equal("preview", call.Params!["mode"]!.GetValue<string>());
+        Assert.Equal(2, call.Params!["source"]!["monitor"]!.GetValue<int>());
+        Assert.Equal(1, peer.StartCoreCalls);
+        Assert.Equal(PipelineRuntimePhase.Ready, controller.Runtime.Phase);
+        Assert.Equal(pendingSource, controller.ActiveSource);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReplaceSource_FromReadyOrRunning_UsesSameCoreAndUpdatesActiveSource(bool runFirst)
+    {
+        var peer = new FakeCorePeer { IsStarted = false };
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default);
+        string persistedBefore = await File.ReadAllTextAsync(_settingsPath, CancellationToken.None);
+        PipelineController controller = CreateController(peer, new OverlayState());
+        var oldSource = new SourceSelection(false, 0, null);
+        var newSource = new SourceSelection(true, 0, "0x5678");
+        await controller.StartCoreAsync(oldSource, CancellationToken.None);
+        if (runFirst) await controller.RunAsync(CancellationToken.None);
+        PipelineRuntimePhase expectedPhase = controller.Runtime.Phase;
+        peer.Calls.Clear();
+
+        await controller.ReplaceSourceAsync(newSource, CancellationToken.None);
+
+        (string Method, JsonNode? Params) call = Assert.Single(peer.Calls);
+        Assert.Equal("core.session.replace", call.Method);
+        Assert.Equal(runFirst ? "full" : "preview", call.Params!["mode"]!.GetValue<string>());
+        Assert.Equal("0x5678", call.Params!["source"]!["hwnd"]!.GetValue<string>());
+        Assert.Equal(1, peer.StartCoreCalls);
+        Assert.Equal(expectedPhase, controller.Runtime.Phase);
+        Assert.Equal(runFirst, controller.IsRunning);
+        Assert.Equal(newSource, controller.ActiveSource);
+        Assert.Equal(newSource, controller.Runtime.PendingSource);
+        Assert.Equal(persistedBefore, await File.ReadAllTextAsync(_settingsPath, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ReplaceSource_Failure_PreservesUsablePreviousState()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        var oldSource = new SourceSelection(false, 3, null);
+        await controller.StartCoreAsync(oldSource, CancellationToken.None);
+        await controller.RunAsync(CancellationToken.None);
+        peer.Reply = _ => throw new RpcException(
+            -32603, "session replace failed: capture exploded; previous session is running again");
+
+        RpcException error = await Assert.ThrowsAsync<RpcException>(() =>
+            controller.ReplaceSourceAsync(new SourceSelection(false, 4, null), CancellationToken.None));
+
+        Assert.Contains("capture exploded", error.Message, StringComparison.Ordinal);
+        Assert.Equal(PipelineRuntimePhase.Running, controller.Runtime.Phase);
+        Assert.True(controller.IsRunning);
+        Assert.Equal(oldSource, controller.ActiveSource);
+        Assert.Null(controller.Runtime.Error);
+        Assert.DoesNotContain(peer.Calls, call => call.Method == "core.stop");
+    }
+
+    [Fact]
+    public async Task ReplaceSource_RollbackRefused_PublishesError()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var overlay = new OverlayState();
+        PipelineController controller = CreateController(peer, overlay);
+        await controller.StartCoreAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+        RaiseTranslatedFrame(peer);
+        peer.Reply = _ => throw new RpcException(
+            -32603, "session replace failed: capture exploded; previous session could not be restored");
+
+        RpcException error = await Assert.ThrowsAsync<RpcException>(() =>
+            controller.ReplaceSourceAsync(new SourceSelection(false, 1, null), CancellationToken.None));
+
+        Assert.Contains("could not be restored", error.Message, StringComparison.Ordinal);
+        Assert.Equal(PipelineRuntimePhase.Error, controller.Runtime.Phase);
+        Assert.False(controller.IsRunning);
+        Assert.Null(controller.ActiveSource);
+        Assert.Contains("could not be restored", controller.Runtime.Error, StringComparison.Ordinal);
+        Assert.Null(overlay.Latest);
+    }
+
+    [Fact]
+    public async Task StartCore_WarmupNotAccepted_PublishesRetryableError()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        peer.Reply = method => method == "core.warmup.start"
+            ? new JsonObject { ["accepted"] = false, ["attempt"] = 7L }
+            : null;
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            controller.StartCoreAsync(new SourceSelection(false, 0, null), CancellationToken.None));
+
+        Assert.Contains("not accepted", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(PipelineRuntimePhase.Error, controller.Runtime.Phase);
+        Assert.Contains("not accepted", controller.Runtime.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(peer.Calls, call => call.Method is "core.warmup.status" or "core.start");
+
+        peer.Reply = null;
+        await controller.StartCoreAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+
+        Assert.Equal(PipelineRuntimePhase.Ready, controller.Runtime.Phase);
+        Assert.Single(peer.Calls, call => call.Method == "core.start");
+    }
+
+    [Fact]
+    public async Task DoubleAction_IsRejectedOrCoalescedWithoutStaleGenerationWrite()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var warmupEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWarmup = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        peer.AsyncReply = (method, _, _) => method == "core.warmup.status"
+            ? AwaitWarmup()
+            : Task.FromResult<JsonNode?>(method == "core.warmup.start"
+                ? new JsonObject { ["accepted"] = true, ["attempt"] = 1L }
+                : new JsonObject { ["running"] = true });
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        Task first = controller.StartCoreAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+        await warmupEntered.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        Assert.Equal(PipelineRuntimePhase.Starting, controller.Runtime.Phase);
+
+        InvalidOperationException rejected = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            controller.RestartAsync(CancellationToken.None));
+        Assert.Contains("already in progress", rejected.Message, StringComparison.OrdinalIgnoreCase);
+
+        peer.RaiseExited(0);
+        releaseWarmup.TrySetResult(new JsonObject
+        {
+            ["state"] = "ready", ["attempt"] = 1L, ["error"] = null,
+        });
+        await Assert.ThrowsAsync<InvalidOperationException>(() => first);
+
+        Assert.Equal(PipelineRuntimePhase.Error, controller.Runtime.Phase);
+        Assert.False(controller.IsRunning);
+        Assert.Null(controller.ActiveSource);
+        Assert.Equal(IPipelineUi.CoreExitedReason, controller.Runtime.Error);
+        Assert.DoesNotContain(peer.Calls, call => call.Method == "core.start");
+
+        async Task<JsonNode?> AwaitWarmup()
+        {
+            warmupEntered.TrySetResult();
+            return await releaseWarmup.Task;
+        }
+    }
+
+    [Fact]
+    public async Task CoreExit_PublishesErrorAndClearsRunningState()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        var overlay = new OverlayState();
+        PipelineController controller = CreateController(peer, overlay);
+        var source = new SourceSelection(false, 5, null);
+        await controller.StartCoreAsync(source, CancellationToken.None);
+        await controller.RunAsync(CancellationToken.None);
+        RaiseTranslatedFrame(peer);
+        var phases = new List<PipelineRuntimePhase>();
+        bool? reportedRunning = null;
+        string? reportedReason = null;
+        controller.RuntimeChanged += () => phases.Add(controller.Runtime.Phase);
+        controller.PipelineStateChanged += (running, reason) =>
+        {
+            reportedRunning = running;
+            reportedReason = reason;
+        };
+
+        peer.RaiseExited(0);
+
+        Assert.Equal(PipelineRuntimePhase.Error, controller.Runtime.Phase);
+        Assert.False(controller.IsRunning);
+        Assert.Null(controller.ActiveSource);
+        Assert.Equal(IPipelineUi.CoreExitedReason, controller.Runtime.Error);
+        Assert.Equal([PipelineRuntimePhase.Error], phases);
+        Assert.False(reportedRunning);
+        Assert.Equal(IPipelineUi.CoreExitedReason, reportedReason);
+        Assert.Null(overlay.Latest);
+    }
+
+    [Fact]
+    public async Task LegacyStartAsync_StillCompletesFullSession()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        var source = new SourceSelection(false, 7, null);
+        var phases = new List<PipelineRuntimePhase>();
+        controller.RuntimeChanged += () => phases.Add(controller.Runtime.Phase);
+
+        await controller.StartAsync(source, CancellationToken.None);
+
+        Assert.Equal("core.start", Assert.Single(peer.Calls).Method);
+        Assert.Equal("full", peer.Calls[0].Params!["mode"]!.GetValue<string>());
+        Assert.Equal(PipelineRuntimePhase.Running, controller.Runtime.Phase);
+        Assert.True(controller.IsRunning);
+        Assert.Equal(source, controller.ActiveSource);
+        Assert.Equal([PipelineRuntimePhase.Starting, PipelineRuntimePhase.Running], phases);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Start_AfterSuccessfulStart_RejectionDoesNotLeakSessionGate(bool useStartCore)
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        await controller.StartAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            useStartCore
+                ? controller.StartCoreAsync(new SourceSelection(false, 1, null), CancellationToken.None)
+                : controller.StartAsync(new SourceSelection(false, 1, null), CancellationToken.None));
+
+        Assert.Equal("pipeline already running", error.Message);
+        await controller.StopAsync(CancellationToken.None);
+
+        Assert.Equal(PipelineRuntimePhase.Stopped, controller.Runtime.Phase);
+        Assert.Null(controller.ActiveSource);
+    }
+
+    [Fact]
+    public async Task ReplaceSource_CoreExitDuringReplacement_PreservesCoreExitedError()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        PipelineController controller = CreateController(peer, new OverlayState());
+        await controller.StartCoreAsync(new SourceSelection(false, 0, null), CancellationToken.None);
+        var replaceEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failReplace = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        peer.AsyncReply = (method, _, _) => method switch
+        {
+            "core.session.replace" => AwaitReplace(),
+            "core.stop" => Task.FromResult<JsonNode?>(new JsonObject { ["running"] = false }),
+            _ => Task.FromResult<JsonNode?>(new JsonObject { ["running"] = false }),
+        };
+
+        Task replace = controller.ReplaceSourceAsync(new SourceSelection(false, 1, null), CancellationToken.None);
+        await replaceEntered.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        peer.RaiseExited(0);
+        failReplace.SetException(new InvalidOperationException("replacement transport failed"));
+
+        Exception? error = await Record.ExceptionAsync(() => replace);
+
+        Assert.NotNull(error);
+        Assert.Equal(PipelineRuntimePhase.Error, controller.Runtime.Phase);
+        Assert.Equal(IPipelineUi.CoreExitedReason, controller.Runtime.Error);
+        Assert.Null(controller.ActiveSource);
+        Assert.Contains(peer.Calls, call => call.Method == "core.stop");
+
+        async Task<JsonNode?> AwaitReplace()
+        {
+            replaceEntered.TrySetResult();
+            return await failReplace.Task;
+        }
+    }
+
+    [Fact]
+    public async Task ReplaceSource_HookRevokedDuringWallpaperPreparation_StopsBeforeAuthorize()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        peer.Reply = HookReply;
+        await GrantHookAsync();
+        AppWallpaperStore store = CreateWallpaperStore();
+        WallpaperAssetInfo asset = await ImportWallpaperAsync(store);
+        var settings = new AppSettingsService(_settingsPath);
+        settings.Save(AppSettings.Default with
+        {
+            WallpaperAssetId = asset.Id,
+            AppearanceRevision = 1,
+        });
+        PipelineController controller = CreateController(peer, new OverlayState(), wallpaperStore: store);
+        var oldSource = new SourceSelection(false, 0, null);
+        await controller.StartCoreAsync(oldSource, CancellationToken.None);
+        peer.Calls.Clear();
+
+        using var importCancellation = new CancellationTokenSource();
+        BlockingReadStream blockedInput = new();
+        Task<WallpaperAssetInfo> blockedImport = store.ImportAsync(
+            blockedInput, "blocked.png", importCancellation.Token);
+        await blockedInput.ReadStarted.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        Task replace = controller.ReplaceSourceAsync(HookSource(), CancellationToken.None);
+        try
+        {
+            await WaitForPendingHookAsync(controller);
+            await new HookConsentService(controller, new HookAllowlist(_controllerDb))
+                .RevokeAsync(HookPath, CancellationToken.None);
+            importCancellation.Cancel();
+            Exception? importError = await Record.ExceptionAsync(() => blockedImport);
+            Assert.IsAssignableFrom<OperationCanceledException>(importError);
+
+            Exception? replaceError = await Record.ExceptionAsync(() => replace);
+
+            Assert.NotNull(replaceError);
+            Assert.DoesNotContain(peer.Calls, call => call.Method is "hook.authorize" or "core.session.replace");
+            Assert.Equal(PipelineRuntimePhase.Ready, controller.Runtime.Phase);
+            Assert.Equal(oldSource, controller.ActiveSource);
+        }
+        finally
+        {
+            if (!importCancellation.IsCancellationRequested) importCancellation.Cancel();
+            try { _ = await blockedImport; }
+            catch (OperationCanceledException) { }
+            blockedInput.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task StartCore_CancelAfterWarmupAccepted_StopsCoreToCancelWarmup()
+    {
+        var peer = new FakeCorePeer { IsStarted = true };
+        using var cts = new CancellationTokenSource();
+        var statusEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        peer.AsyncReply = (method, _, ct) => method switch
+        {
+            "core.warmup.start" => Task.FromResult<JsonNode?>(new JsonObject
+            {
+                ["accepted"] = true,
+                ["attempt"] = 1L,
+            }),
+            "core.warmup.status" => AwaitLoading(ct),
+            _ => Task.FromResult<JsonNode?>(new JsonObject { ["running"] = true }),
+        };
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        Task start = controller.StartCoreAsync(new SourceSelection(false, 0, null), cts.Token);
+        await statusEntered.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start);
+
+        Assert.Contains(peer.Calls, call => call.Method == "core.stop");
+        Assert.DoesNotContain(peer.Calls, call => call.Method == "core.start");
+        Assert.Equal(PipelineRuntimePhase.Stopped, controller.Runtime.Phase);
+
+        async Task<JsonNode?> AwaitLoading(CancellationToken ct)
+        {
+            statusEntered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return new JsonObject { ["state"] = "loading", ["attempt"] = 1L, ["error"] = null };
+        }
+    }
+
     private const string HookHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     private const string HookHwnd = "0x0000000000010A3C";
     private const string HookPermit = "6e2f1c8d-86f4-4d5b-a0b3-28e0ebdbf8c3";
@@ -1789,6 +2274,21 @@ public class PipelineControllerTests : IDisposable
         await using var db = new RetranDbContext(_options);
         await new HookAllowlist(db).GrantAsync(path ?? HookPath, HookHash, "d3d11_fixture.exe",
             TestContext.Current.CancellationToken);
+    }
+
+    private static async Task WaitForPendingHookAsync(PipelineController controller)
+    {
+        FieldInfo pendingHook = typeof(PipelineController).GetField(
+            "_pendingHook", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("PipelineController._pendingHook was not found.");
+        DateTime deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (pendingHook.GetValue(controller) is not null) return;
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+        }
+
+        Assert.Fail("The hook replacement did not reach its pending-consent window.");
     }
 
     private void UseLocalLlm() => new AppSettingsService(_settingsPath).Save(AppSettings.Default with
@@ -2860,10 +3360,51 @@ public class PipelineControllerTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Test input stream whose first read stays pending until its caller cancels it, holding
+    /// <see cref="AppWallpaperStore"/>'s preparation gate for a deterministic revocation race.
+    /// Stream test có lần đọc đầu chờ đến khi caller hủy, giữ cửa chuẩn bị của
+    /// <see cref="AppWallpaperStore"/> cho race thu hồi consent tất định.
+    /// </summary>
+    private sealed class BlockingReadStream : Stream
+    {
+        private readonly TaskCompletionSource _readStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task ReadStarted => _readStarted.Task;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override Task<int> ReadAsync(
+            byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadCoreAsync(cancellationToken);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>
+            new(ReadCoreAsync(cancellationToken));
+
+        private async Task<int> ReadCoreAsync(CancellationToken cancellationToken)
+        {
+            _readStarted.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private sealed class FakeCorePeer : ICorePeer
     {
         public bool IsStarted { get; set; }
         public bool StartCoreCalled { get; private set; }
+        public int StartCoreCalls { get; private set; }
         public int? CallsAtStartCore { get; private set; }
         public List<(string Method, JsonNode? Params)> Calls { get; } = new();
         public Func<string, JsonNode?, Task<JsonNode?>>? RequestHandler { get; private set; }
@@ -2880,6 +3421,7 @@ public class PipelineControllerTests : IDisposable
         public Task StartCoreAsync(CancellationToken ct)
         {
             StartCoreCalled = true;
+            StartCoreCalls++;
             CallsAtStartCore = Calls.Count;
             IsStarted = true;
             return Task.CompletedTask;
@@ -2894,6 +3436,16 @@ public class PipelineControllerTests : IDisposable
             JsonNode? result = (Reply?.Invoke(method)) ?? method switch
             {
                 "core.start" => new JsonObject { ["running"] = true },
+                "core.session.replace" => new JsonObject
+                {
+                    ["running"] = true,
+                    ["mode"] = @params?["mode"]?.GetValue<string>() ?? "full",
+                },
+                "core.warmup.start" => new JsonObject { ["accepted"] = true, ["attempt"] = 1L },
+                "core.warmup.status" => new JsonObject
+                {
+                    ["state"] = "ready", ["attempt"] = 1L, ["error"] = null,
+                },
                 "llm.server.start" => new JsonObject
                 {
                     ["accepted"] = true, ["attempt"] = 1L,

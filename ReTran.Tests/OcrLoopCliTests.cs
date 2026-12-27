@@ -3,7 +3,10 @@ using ReTran.Core.Capture;
 using ReTran.Core.Cli;
 using ReTran.Core.Ocr;
 using ReTran.Core.OcrClient;
+using ReTran.Core.Serve;
+using ReTran.Core.Serve.Results;
 using Xunit;
+using Frame = ReTran.Core.Capture.Frame;
 
 namespace RetranCore.Tests;
 
@@ -231,6 +234,40 @@ public class OcrLoopCliTests
     }
 
     [Fact]
+    public async Task OcrLoop_WithComposer_PublishesStableBoxesToSink()
+    {
+        var options = new OcrLoopOptions(false, 0, 0, Fps: 20, MaxFrames: 2);
+        using var source = new FakeCaptureSource();
+        source.Raise(Frame100x50());
+        var rpc = new SequenceRpc(SpotResult(10d), SpotResult(10.1d));
+        var pipeline = new OcrPipeline(rpc, new OcrDiff());
+        var sink = new RecordingCycleSink();
+        var composer = new ResultFrameComposer();
+
+        Task<int> run = Task.Run(() => OcrLoop.RunAsync(
+            options,
+            source,
+            pipeline,
+            sink,
+            new StringWriter(),
+            CancellationToken.None,
+            shmName: OcrTestSupport.UniqueOcrShmName("loop-composer"),
+            composer: composer));
+
+        await Task.Delay(300, TestContext.Current.CancellationToken);
+        source.Raise(Frame100x50());
+        Assert.True(await sink.WaitForCount(1, TimeSpan.FromSeconds(10)), "no composed cycle 1");
+        source.Raise(Frame100x50());
+        Assert.True(await sink.WaitForCount(2, TimeSpan.FromSeconds(10)), "no composed cycle 2");
+        Assert.Equal(0, await run);
+
+        JsonObject first = NormalizeOnlyBox(sink.Results[0]);
+        JsonObject second = NormalizeOnlyBox(sink.Results[1]);
+        Assert.Equal(0.1d, first["x"]!.GetValue<double>(), 10);
+        Assert.Equal(0.1d, second["x"]!.GetValue<double>(), 10);
+    }
+
+    [Fact]
     public async Task OcrLoop_RealSidecar_FakeSource_EmitsTwoJsonLines()
     {
         // Infra gate: repo+venv (resolved from AppContext.BaseDirectory, see TryResolveRepoWithVenv) +
@@ -283,5 +320,80 @@ public class OcrLoopCliTests
             Assert.NotNull(second["at"]!.GetValue<string>());
         }
         finally { File.Delete(fixture); }
+    }
+
+    private static Frame Frame100x50() => Frame.FromBgra(100, 50, new byte[100 * 50 * 4]);
+
+    private static JsonObject SpotResult(double left)
+    {
+        JsonObject spot = new()
+        {
+            ["box"] = new JsonArray(
+                new JsonArray(left, 5d),
+                new JsonArray(left + 20d, 5d),
+                new JsonArray(left + 20d, 15d),
+                new JsonArray(left, 15d)),
+            ["text"] = "STABLE",
+            ["score"] = 0.9,
+        };
+        return new JsonObject
+        {
+            ["spots"] = new JsonArray(spot),
+            ["elapsed_ms"] = 1,
+            ["new_texts"] = new JsonArray("STABLE"),
+        };
+    }
+
+    private static JsonObject NormalizeOnlyBox(JsonObject result)
+    {
+        JsonObject spot = Assert.Single(result["spots"]!.AsArray())!.AsObject();
+        (double X, double Y, double W, double H) = SpotGeometry.NormalizeQuad(
+            spot["box"] as JsonArray, 100, 50);
+        return new JsonObject { ["x"] = X, ["y"] = Y, ["w"] = W, ["h"] = H };
+    }
+
+    private sealed class SequenceRpc(params JsonNode[] results) : ISidecarRpc
+    {
+        private int _index;
+
+        public Task<JsonNode?> CallAsync(string method, JsonNode? @params, CancellationToken ct)
+        {
+            int index = Interlocked.Increment(ref _index);
+            if (index > results.Length)
+                throw new InvalidOperationException($"No scripted result for call {index}.");
+            return Task.FromResult(results[index - 1]);
+        }
+    }
+
+    private sealed class RecordingCycleSink : ICycleSink
+    {
+        private readonly object _sync = new();
+        private readonly List<JsonObject> _results = [];
+
+        public IReadOnlyList<JsonObject> Results
+        {
+            get { lock (_sync) return [.. _results]; }
+        }
+
+        public Task OnCycleAsync(
+            long seq, int frameWidth, int frameHeight, JsonObject spotResult, CancellationToken ct)
+        {
+            lock (_sync) _results.Add(spotResult);
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> WaitForCount(int count, TimeSpan timeout) => Task.Run(() =>
+        {
+            DateTime deadline = DateTime.UtcNow + timeout;
+            while (DateTime.UtcNow < deadline)
+            {
+                lock (_sync)
+                {
+                    if (_results.Count >= count) return true;
+                }
+                Thread.Sleep(20);
+            }
+            return false;
+        });
     }
 }

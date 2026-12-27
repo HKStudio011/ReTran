@@ -147,6 +147,15 @@ public static class Program
                 llmServers.Stop();
             }
         });
+        // core.session.replace + core.warmup.* (spec 006 Release 1): in-place session
+        // replacement and explicit OCR warmup readiness. The replace path deliberately does
+        // NOT touch llmServers — a replacement must never stop a ready LLM host.
+        // core.session.replace + core.warmup.* (spec 006 Release 1): thay phiên tại chỗ và
+        // warmup OCR tường minh. Đường replace cố ý KHÔNG đụng llmServers — replacement không
+        // bao giờ được dừng LLM host đã sẵn sàng.
+        server.Register("core.session.replace", p => host.ReplaceAsync(p, CancellationToken.None));
+        server.Register("core.warmup.start", p => host.WarmupStartAsync(p, CancellationToken.None));
+        server.Register("core.warmup.status", _ => host.WarmupStatusAsync(CancellationToken.None));
         server.Register("core.list_sources", _ => host.ListSourcesAsync(CancellationToken.None));
         // ocr.models.* proxies: the App talks model management to the sidecar through the
         // core, keeping a single JSON-RPC channel.

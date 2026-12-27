@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using ReTran_App.Core;
 using ReTran_App.Services;
 
 namespace ReTran_App.Services.Tray;
@@ -18,12 +19,13 @@ public interface ITrayActions
     bool OverlayIsOn { get; }
 
     /// <summary>
-    /// Whether the capture/OCR pipeline is running; an overlay set while it is stopped only takes
-    /// effect on the next start.
-    /// Pipeline capture/OCR đang chạy hay không; overlay bật lúc pipeline dừng chỉ có hiệu lực ở
-    /// lần Start kế tiếp.
+    /// The shared pipeline runtime snapshot read when the tray needs lifecycle state; it never keeps
+    /// a second running flag. An overlay enabled outside the Running phase takes effect on the next
+    /// full run.
+    /// Ảnh chụp runtime pipeline dùng chung được đọc khi khay cần trạng thái vòng đời; khay không giữ
+    /// cờ chạy thứ hai. Overlay bật ngoài phase Running sẽ có hiệu lực ở lần chạy đầy đủ kế tiếp.
     /// </summary>
-    bool PipelineRunning { get; }
+    PipelineRuntimeSnapshot Runtime { get; }
 
     /// <summary>
     /// Whether the floating menu is currently shown; drives the checked state of the show/hide entry.
@@ -417,26 +419,27 @@ public sealed class TrayIconService : IDisposable
 
     /// <summary>
     /// Toggles the overlay and decides whether the user is owed a word about what they cannot see for
-    /// themselves: turning the overlay on while the pipeline is stopped changes nothing on screen until
-    /// the next start. The choice is still applied (spec §7.2) — saying so beats refusing the click — and
-    /// the state is read BEFORE <see cref="ITrayActions.SetOverlay"/> so an implementation that starts
-    /// something itself cannot talk us out of the notice. The notice is NOT sent here: the caller sends
-    /// it after the failure catch, where a delivery failure cannot be mistaken for a command failure.
+    /// themselves: turning it on outside the shared Runtime Running phase changes nothing on screen
+    /// until the next full run. The choice is still applied (spec §7.2) — saying so beats refusing the
+    /// click — and the snapshot is read BEFORE <see cref="ITrayActions.SetOverlay"/> so an
+    /// implementation that starts something itself cannot talk us out of the notice. The notice is NOT
+    /// sent here: the caller sends it after the failure catch, where a delivery failure cannot be
+    /// mistaken for a command failure.
     /// Bật/tắt overlay và quyết định có nợ người dùng một câu về điều họ không tự thấy được: bật overlay
-    /// khi pipeline đang dừng thì màn hình không đổi gì cho tới lần Start kế tiếp. Lựa chọn vẫn được áp
-    /// dụng (spec §7.2) — nói rõ vẫn hơn từ chối click — và trạng thái được đọc TRƯỚC
-    /// <see cref="ITrayActions.SetOverlay"/> để một cài đặt tự khởi động gì đó không khiến ta bỏ qua thông
-    /// báo. Thông báo KHÔNG được gửi ở đây: nơi gọi gửi nó sau catch lỗi, nơi một lỗi gửi thông báo không
-    /// thể bị nhầm thành lỗi lệnh.
+    /// ngoài phase Running của Runtime dùng chung thì màn hình không đổi gì cho tới lần chạy đầy đủ kế
+    /// tiếp. Lựa chọn vẫn được áp dụng (spec §7.2) — nói rõ vẫn hơn từ chối click — và ảnh chụp được đọc
+    /// TRƯỚC <see cref="ITrayActions.SetOverlay"/> để một cài đặt tự khởi động gì đó không khiến ta bỏ
+    /// qua thông báo. Thông báo KHÔNG được gửi ở đây: nơi gọi gửi nó sau catch lỗi, nơi một lỗi gửi
+    /// thông báo không thể bị nhầm thành lỗi lệnh.
     /// </summary>
     /// <returns>
-    /// True when the overlay was just turned on while the pipeline is stopped — the caller owes the user
-    /// the "next start" notice. True khi overlay vừa được bật lúc pipeline đang dừng — nơi gọi nợ người
+    /// True when the overlay was just turned on outside the Running phase — the caller owes the user
+    /// the "next start" notice. True khi overlay vừa được bật ngoài phase Running — nơi gọi nợ người
     /// dùng thông báo "lần Start kế tiếp".
     /// </returns>
     private bool ToggleOverlay()
     {
-        bool wasRunning = _actions.PipelineRunning;
+        bool wasRunning = _actions.Runtime.Phase == PipelineRuntimePhase.Running;
         bool turnOn = !_actions.OverlayIsOn;
         _actions.SetOverlay(turnOn);
 

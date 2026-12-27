@@ -307,6 +307,95 @@ test("16:9 frame in a square viewport preserves the reference box aspect ratio",
   });
 });
 
+const COLORED_FIXTURE = {
+  x: 0.1,
+  y: 0.1,
+  w: 0.3,
+  h: 0.1,
+  text: "HELLO",
+  translated: "Xin chào",
+  paragraph: false,
+  backgroundColor: "#123456",
+  textColor: "#FEDCBA",
+};
+
+test("full-cover sampled colors use the same stable box as preview and native", () => {
+  const renderer = createRenderer(640, 360);
+  renderer.source.emit(payload([COLORED_FIXTURE], {
+    frameWidth: 640,
+    frameHeight: 360,
+  }));
+
+  const box = onlyBox(renderer);
+  assertGeometry(renderer, box, { x: 64, y: 36, width: 192, height: 36 });
+  assert.equal(pill(box).style.background, "#123456");
+  assert.equal(pill(box).style.color, "#FEDCBA");
+  assert.equal(boxText(box), COLORED_FIXTURE.translated);
+});
+
+test("sampled material colors keep the glass alpha policy", () => {
+  const renderer = createRenderer(640, 360);
+  renderer.source.emit(appearancePayload([COLORED_FIXTURE], appearanceWithoutWallpaper({
+    glass: "transparent",
+    strength: 60,
+  }), {
+    frameWidth: 640,
+    frameHeight: 360,
+  }));
+
+  const box = onlyBox(renderer);
+  assert.equal(pill(box).style.background, "rgba(18, 52, 86, 0.6980392156862745)");
+  assert.equal(materialText(box).style.color, "#FEDCBA");
+});
+
+test("incomplete or malformed sampled colors keep the fixed palette", () => {
+  const renderer = createRenderer(640, 360);
+  renderer.source.emit(payload([{
+    ...COLORED_FIXTURE,
+    textColor: undefined,
+  }], {
+    frameWidth: 640,
+    frameHeight: 360,
+  }));
+
+  assert.equal(pill(onlyBox(renderer)).style.background, undefined);
+  assert.equal(pill(onlyBox(renderer)).style.color, undefined);
+});
+
+test("text that cannot fit truncates inside the exact stable box", () => {
+  const renderer = createRenderer(1000, 1000);
+  const measureElement = renderer.window.document.body.children.find(
+    (child) => child !== renderer.stage,
+  );
+  Object.defineProperty(measureElement, "offsetHeight", {
+    get() { return Number.parseFloat(this.style.fontSize) * 6; },
+  });
+  const paragraph = {
+    ...COLORED_FIXTURE,
+    x: 0,
+    y: 0,
+    w: 0.2,
+    h: 0.05,
+    translated: "A result text that cannot fit at the minimum font size",
+  };
+  renderer.source.emit(appearancePayload([paragraph], appearanceWithoutWallpaper({
+    glass: "transparent",
+    strength: 60,
+  }), {
+    frameWidth: 1000,
+    frameHeight: 1000,
+  }));
+
+  const box = onlyBox(renderer);
+  const renderedPill = pill(box);
+  assertGeometry(renderer, box, { x: 0, y: 0, width: 200, height: 50 });
+  assertStylePixels(renderedPill, "width", 200);
+  assertStylePixels(renderedPill, "height", 50);
+  assert.equal(renderedPill.style.fontSize, "9px");
+  assert.ok(boxText(box).endsWith("…"));
+  assert.ok(boxText(box).length < paragraph.translated.length);
+});
+
 const dimensionFallbackCases = [
   {
     name: "both dimensions missing",
@@ -535,7 +624,7 @@ test("a resize burst keeps one pending RAF and renders the final viewport geomet
   });
 });
 
-test("font fit measures the inner rectangle after the native 4px inset", () => {
+test("font fit measures the full stable box before font padding", () => {
   const renderer = createRenderer(1000, 1000);
   const measureElement = renderer.window.document.body.children.find(
     (child) => child !== renderer.stage,
@@ -565,10 +654,10 @@ test("font fit measures the inner rectangle after the native 4px inset", () => {
     child.className.split(/\s+/).includes("pill"),
   );
   assert.ok(pill, "rendered box must contain its pill");
-  assert.equal(pill.style.fontSize, "30px");
+  assert.equal(pill.style.fontSize, "31px");
   assert.ok(
-    Math.abs(measurements[0].width - 174.3) < 0.001,
-    `first measurement must use the 196px inner width minus horizontal padding; got ${measurements[0].width}px`,
+    Math.abs(measurements[0].width - 178.3) < 0.001,
+    `first measurement must use the 200px box width minus horizontal padding; got ${measurements[0].width}px`,
   );
 });
 
@@ -835,9 +924,9 @@ for (const fitCase of fitCases) {
     renderer.succeedImage(0, 400, 200);
 
     const layer = wallpaper(onlyBox(renderer));
-    // Content is (0,218.75,1000,562.5); the final pill starts at (504,504).
-    assertStylePixels(layer, "left", -504);
-    assertStylePixels(layer, "top", -285.25);
+    // Content is (0,218.75,1000,562.5); the final box starts at (500,500).
+    assertStylePixels(layer, "left", -500);
+    assertStylePixels(layer, "top", -281.25);
     assertStylePixels(layer, "width", 1000);
     assertStylePixels(layer, "height", 562.5);
     const [width, height] = layer.style.backgroundSize.split(" ").map(Number.parseFloat);
@@ -881,8 +970,8 @@ test("adjacent pills continue one content crop and one cached image", () => {
   const renderedBoxes = boxes(renderer);
   const first = wallpaper(renderedBoxes[0]);
   const second = wallpaper(renderedBoxes[1]);
-  assertStylePixels(first, "left", -104);
-  assertStylePixels(second, "left", -304);
+  assertStylePixels(first, "left", -100);
+  assertStylePixels(second, "left", -300);
   assert.equal(first.style.top, second.style.top);
   assert.equal(first.style.backgroundSize, second.style.backgroundSize);
   assert.equal(first.style.backgroundPosition, second.style.backgroundPosition);
@@ -903,7 +992,7 @@ test("material render order is base, wallpaper, border/ticks, then unfiltered te
   assert.equal(materialText(box).textContent, REFERENCE_BOX.translated);
 });
 
-test("paragraph pill-grow uses the final grown pill for wallpaper mapping", () => {
+test("paragraph truncation keeps the wallpaper mapped to the exact OCR box", () => {
   const renderer = createRenderer(1000, 1000);
   const measureElement = renderer.window.document.body.children.find(
     (child) => child !== renderer.stage,
@@ -918,7 +1007,7 @@ test("paragraph pill-grow uses the final grown pill for wallpaper mapping", () =
     w: 0.2,
     h: 0.05,
     paragraph: true,
-    translated: "A paragraph that grows below its OCR box",
+    translated: "A paragraph that is truncated inside its OCR box",
   };
   renderer.source.emit(appearancePayload([paragraph], appearance({ fit: "stretch" }), {
     frameWidth: 1000,
@@ -929,9 +1018,9 @@ test("paragraph pill-grow uses the final grown pill for wallpaper mapping", () =
   const box = onlyBox(renderer);
   const renderedPill = pill(box);
   assert.equal(renderedPill.style.fontSize, "9px");
-  assertStylePixels(renderedPill, "height", 58);
-  assertStylePixels(wallpaper(box), "top", -4);
-  assert.equal(materialText(box).textContent, paragraph.translated);
+  assertStylePixels(renderedPill, "height", 50);
+  assertStylePixels(wallpaper(box), "top", 0);
+  assert.ok(materialText(box).textContent.endsWith("…"));
 });
 
 const noPillCases = [
@@ -950,11 +1039,11 @@ const noPillCases = [
     legacyPadding: "3.7199999999999998px 10.85px",
   },
   {
-    name: "tiny inner rectangle",
+    name: "tiny box",
     box: { ...REFERENCE_BOX, x: 0.1, y: 0.1, w: 0.005, h: 0.009, translated: "X" },
     legacyText: "X",
-    legacyFontSize: "9px",
-    legacyPadding: "2px 4px",
+    legacyFontSize: "12px",
+    legacyPadding: "2px 4.199999999999999px",
   },
 ];
 
@@ -1004,7 +1093,7 @@ for (const edgeCase of noPillCases) {
   });
 }
 
-for (const noPillCase of noPillCases) {
+for (const noPillCase of noPillCases.filter((item) => item.name !== "tiny box")) {
   for (const glass of ["off", "transparent", "frosted"]) {
     test(`${glass} ${noPillCase.name} retains four ticks without a pill or wallpaper`, () => {
       const renderer = createRenderer(1000, 1000);
@@ -1021,6 +1110,20 @@ for (const noPillCase of noPillCases) {
   }
 }
 
+test("tiny material box now covers the full stable rectangle", () => {
+  const renderer = createRenderer(1000, 1000);
+  const tiny = { ...REFERENCE_BOX, x: 0.1, y: 0.1, w: 0.005, h: 0.009, translated: "X" };
+  renderer.source.emit(appearancePayload([tiny], appearanceWithoutWallpaper({ glass: "transparent" }), {
+    frameWidth: 1000,
+    frameHeight: 1000,
+  }));
+
+  const box = onlyBox(renderer);
+  assertGeometry(renderer, box, { x: 100, y: 100, width: 5, height: 9 });
+  assert.equal(descendantsWithClass(box, "pill").length, 1);
+  assert.equal(ticks(box).length, 4);
+});
+
 test("wallpaper resize stays coalesced, remaps content and does not reload", () => {
   const renderer = createRenderer(1000, 1000);
   renderer.source.emit(appearancePayload([REFERENCE_BOX], appearance({ fit: "stretch" })));
@@ -1034,8 +1137,8 @@ test("wallpaper resize stays coalesced, remaps content and does not reload", () 
 
   assertGeometry(renderer, onlyBox(renderer), { x: 400, y: 300, width: 400, height: 225 });
   const layer = wallpaper(onlyBox(renderer));
-  assertStylePixels(layer, "left", -404);
-  assertStylePixels(layer, "top", -229);
+  assertStylePixels(layer, "left", -400);
+  assertStylePixels(layer, "top", -225);
   assertStylePixels(layer, "width", 800);
   assertStylePixels(layer, "height", 450);
   assert.equal(renderer.images.length, 1);

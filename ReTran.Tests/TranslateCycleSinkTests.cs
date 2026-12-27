@@ -25,6 +25,15 @@ public class TranslateCycleSinkTests
         };
     }
 
+    private static JsonObject ResultWithColors(string text, string? backgroundColor, string? textColor)
+    {
+        JsonObject result = Result(text);
+        JsonObject spot = Assert.Single(result["spots"]!.AsArray())!.AsObject();
+        if (backgroundColor is not null) spot["backgroundColor"] = backgroundColor;
+        if (textColor is not null) spot["textColor"] = textColor;
+        return result;
+    }
+
     private static JsonObject MergedBlockResult() // 1 spot: box [[100,50],[400,50],[400,250],[100,250]], text "HELLO WORLD", paragraph true, new_texts ["HELLO WORLD"]
     {
         var spots = new JsonArray();
@@ -161,6 +170,40 @@ public class TranslateCycleSinkTests
     }
 
     [Fact]
+    public async Task Cycle_RoundedOutput_UsesOneThousandthForWireAndSnapshot()
+    {
+        var notifier = new StubNotifier();
+        var snapshot = new AnnotationSnapshot();
+        var sink = Create(new StubTranslator(), new StubCache(), notifier, snapshot: snapshot);
+        JsonObject result = new()
+        {
+            ["spots"] = new JsonArray(new JsonObject
+            {
+                ["box"] = JsonNode.Parse(
+                    "[[123.45,57.49],[345.67,57.49],[345.67,171.23],[123.45,171.23]]"),
+                ["text"] = "ROUND",
+                ["score"] = 0.9,
+            }),
+            ["new_texts"] = new JsonArray("ROUND"),
+            ["elapsed_ms"] = 1,
+        };
+
+        await sink.OnCycleAsync(1, 1000, 500, result, CancellationToken.None);
+
+        JsonObject box = Assert.Single(notifier.Single("frame.translated")!["boxes"]!.AsArray())!.AsObject();
+        Assert.Equal(0.123, box["x"]!.GetValue<double>(), 10);
+        Assert.Equal(0.115, box["y"]!.GetValue<double>(), 10);
+        Assert.Equal(0.222, box["w"]!.GetValue<double>(), 10);
+        Assert.Equal(0.227, box["h"]!.GetValue<double>(), 10);
+
+        AnnotBox snapshotBox = Assert.Single(snapshot.TryGet()!.Boxes);
+        Assert.Equal(0.123, snapshotBox.X, 10);
+        Assert.Equal(0.115, snapshotBox.Y, 10);
+        Assert.Equal(0.222, snapshotBox.W, 10);
+        Assert.Equal(0.227, snapshotBox.H, 10);
+    }
+
+    [Fact]
     public async Task NewTexts_Misses_TranslatedThenPut()
     {
         var cache = new StubCache { Hits = new() { ["A"] = "α" }, Misses = new List<string> { "B" } };
@@ -199,6 +242,46 @@ public class TranslateCycleSinkTests
         Assert.Equal(0.1, box.Y, 6); // 50/500
         Assert.Equal(0.2, box.W, 6); // (300-100)/1000
         Assert.Equal(0.2, box.H, 6); // (150-50)/500
+    }
+
+    [Fact]
+    public async Task Cycle_ValidGameColors_MatchSnapshotAndWire()
+    {
+        var notifier = new StubNotifier();
+        var snapshot = new AnnotationSnapshot();
+        var sink = Create(new StubTranslator(), new StubCache(), notifier, snapshot: snapshot);
+
+        await sink.OnCycleAsync(
+            1, 1000, 500,
+            ResultWithColors("HELLO", "#FFFFFF", "#000000"),
+            CancellationToken.None);
+
+        JsonObject box = Assert.Single(notifier.Single("frame.translated")!["boxes"]!.AsArray())!.AsObject();
+        Assert.Equal("#FFFFFF", box["backgroundColor"]!.GetValue<string>());
+        Assert.Equal("#000000", box["textColor"]!.GetValue<string>());
+        AnnotBox annot = Assert.Single(snapshot.TryGet()!.Boxes);
+        Assert.Equal("#FFFFFF", annot.BackgroundColor);
+        Assert.Equal("#000000", annot.TextColor);
+    }
+
+    [Fact]
+    public async Task Cycle_InvalidGameColors_AreOmittedAsPair()
+    {
+        var notifier = new StubNotifier();
+        var snapshot = new AnnotationSnapshot();
+        var sink = Create(new StubTranslator(), new StubCache(), notifier, snapshot: snapshot);
+
+        await sink.OnCycleAsync(
+            1, 1000, 500,
+            ResultWithColors("HELLO", "#12345", "#000000"),
+            CancellationToken.None);
+
+        JsonObject box = Assert.Single(notifier.Single("frame.translated")!["boxes"]!.AsArray())!.AsObject();
+        Assert.DoesNotContain("backgroundColor", box);
+        Assert.DoesNotContain("textColor", box);
+        AnnotBox annot = Assert.Single(snapshot.TryGet()!.Boxes);
+        Assert.Null(annot.BackgroundColor);
+        Assert.Null(annot.TextColor);
     }
 
     [Fact]

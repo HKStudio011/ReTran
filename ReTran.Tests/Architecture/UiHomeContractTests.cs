@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Components.RenderTree;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using ReTran_App;
 using ReTran_App.Components.Pages;
 using ReTran_App.Core;
@@ -15,6 +16,7 @@ using ReTran_App.Services.FloatingMenu;
 using ReTran_App.Services.OverlayFeed;
 using ReTran_App.Services.OverlayWindow;
 using ReTran_App.Services.Setup;
+using ReTran_App.Services.Tray;
 using Dispatcher = Microsoft.AspNetCore.Components.Dispatcher;
 using OcrModelInfo = ReTran_App.Core.OcrModelInfo;
 
@@ -117,6 +119,42 @@ public class UiHomeContractTests
     }
 
     [Fact]
+    public void PipelineControl_ContractExposesSharedRuntimeStateAndLifecycleActions()
+    {
+        Assembly uiAssembly = typeof(ReTran.UI.UiAssembly).Assembly;
+        Assert.Equal(uiAssembly, typeof(PipelineRuntimePhase).Assembly);
+        Assert.Equal(uiAssembly, typeof(PipelineRuntimeSnapshot).Assembly);
+        Assert.Equal(
+            ["Stopped", "Starting", "Ready", "Running", "Paused", "Stopping", "Error"],
+            Enum.GetNames<PipelineRuntimePhase>());
+        Assert.Equal(
+            ["ActiveSource", "Error", "IsBusy", "PendingSource", "Phase"],
+            typeof(PipelineRuntimeSnapshot).GetProperties()
+                .Where(property => property.Name is not "EqualityContract")
+                .Select(property => property.Name)
+                .Order()
+                .ToArray());
+        Assert.Equal(
+            ["Phase", "IsBusy", "ActiveSource", "PendingSource", "Error"],
+            typeof(PipelineRuntimeSnapshot).GetConstructors().Single().GetParameters()
+                .Select(parameter => parameter.Name).ToArray());
+
+        Assert.Equal(
+            ["ActiveSource", "IsRunning", "Runtime"],
+            typeof(IPipelineControl).GetProperties().Select(property => property.Name).Order().ToArray());
+        Assert.Equal(
+            ["PipelineStateChanged", "RuntimeChanged", "StateChanged"],
+            typeof(IPipelineControl).GetEvents().Select(@event => @event.Name).Order().ToArray());
+        Assert.Equal(
+            [
+                "ListSourcesAsync", "PauseAsync", "ReplaceSourceAsync", "RestartAsync", "RunAsync",
+                "StartAsync", "StartCoreAsync", "StopAsync",
+            ],
+            typeof(IPipelineControl).GetMethods().Where(method => !method.IsSpecialName)
+                .Select(method => method.Name).Order().ToArray());
+    }
+
+    [Fact]
     public void Home_InjectsOnlyUiOwnedServicesAndContracts()
     {
         PropertyInfo[] injected = typeof(Home).GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
@@ -133,6 +171,7 @@ public class UiHomeContractTests
                 typeof(IHookConsentService).FullName,
                 typeof(IPreviewState).FullName, typeof(IRunStats).FullName,
                 typeof(ISetupUi).FullName, typeof(JsInteropService).FullName, typeof(ToastService).FullName,
+                typeof(SourceSelectionCoordinator).FullName,
             }.Order().ToArray(),
             injectedTypes);
         Assert.All(injected, property =>
@@ -161,6 +200,9 @@ public class UiHomeContractTests
         Assert.Same(settings, provider.GetRequiredService<IAppSettingsStore>());
         Assert.Same(setup, provider.GetRequiredService<ISetupUi>());
         Assert.Same(overlay, provider.GetRequiredService<IOverlayToggle>());
+        Assert.Same(
+            provider.GetRequiredService<SourceSelectionCoordinator>(),
+            provider.GetRequiredService<SourceSelectionCoordinator>());
 
         Type[] contracts =
         [
@@ -217,7 +259,7 @@ public class UiHomeContractTests
         Assert.Equal(fx.Localization["deck.error.pickWindow"],
             SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError"));
         Assert.Equal(0, fx.HookConsent.InspectCalls);
-        Assert.Equal(0, fx.Pipeline.StartCalls);
+        Assert.Equal(0, fx.Pipeline.StartCoreCalls);
     }
 
     [Fact]
@@ -237,7 +279,7 @@ public class UiHomeContractTests
         Assert.True(source.UseHook);
         Assert.Equal("0x10", source.HwndHex);
         Assert.Equal(42, source.ProcessId);
-        Assert.Equal(1, fx.Pipeline.StartCalls);
+        Assert.Equal(1, fx.Pipeline.StartCoreCalls);
     }
 
     [Fact]
@@ -259,7 +301,7 @@ public class UiHomeContractTests
 
         Assert.Null(SettingsModalContract.GetPrivateField<HookConsentInfo?>(home, "_pendingHookConsent"));
         Assert.Empty(fx.HookConsent.Granted);
-        Assert.Equal(0, fx.Pipeline.StartCalls);
+        Assert.Equal(0, fx.Pipeline.StartCoreCalls);
     }
 
     [Fact]
@@ -307,7 +349,425 @@ public class UiHomeContractTests
         Assert.NotNull(pending);
         Assert.Equal(changed.Sha256, pending.Identity.Sha256);
         Assert.Single(fx.HookConsent.Granted);
-        Assert.Equal(1, fx.Pipeline.StartCalls);
+        Assert.Equal(1, fx.Pipeline.StartCoreCalls);
+    }
+
+    [Fact]
+    public void HomeRuntimeLocalization_HasExactBilingualControlLabels()
+    {
+        (string Key, string Vi, string En)[] expected =
+        [
+            ("home.control.start", "Khởi động", "Start"),
+            ("home.control.run", "Chạy", "Run"),
+            ("home.control.pause", "Tạm dừng", "Pause"),
+            ("home.control.restart", "Khởi động lại", "Restart"),
+            ("home.control.stop", "Dừng", "Stop"),
+            ("home.control.starting", "Đang khởi động", "Starting"),
+            ("home.control.replacingSource", "Đang thay nguồn", "Replacing source"),
+        ];
+
+        foreach ((string key, string vi, string en) in expected)
+        {
+            Assert.True(I18nStrings.Vi.TryGetValue(key, out string? actualVi), $"Missing vi key {key}");
+            Assert.True(I18nStrings.En.TryGetValue(key, out string? actualEn), $"Missing en key {key}");
+            Assert.Equal(vi, actualVi);
+            Assert.Equal(en, actualEn);
+        }
+    }
+
+    [Fact]
+    public void Home_DoesNotKeepDuplicateRunningState()
+    {
+        FieldInfo[] fields = typeof(Home).GetFields(BindingFlags.Instance | BindingFlags.NonPublic);
+        PropertyInfo[] properties = typeof(Home).GetProperties(BindingFlags.Instance | BindingFlags.NonPublic);
+
+        Assert.DoesNotContain(fields, field => field.Name is "_pipelineState" or "_isRunning" or "_running");
+        Assert.DoesNotContain(properties, property => property.Name == "IsRunning");
+    }
+
+    [Fact]
+    public async Task Home_NoPreview_RendersExactlyOnePrimaryAction()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Stopped, null);
+        Home home = await fx.RenderHomeAsync();
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(home);
+        IReadOnlyList<SettingsElementFrame> primaryActions = SettingsModalContract.FindElements(
+            frames,
+            attributes => Equals(attributes.GetValueOrDefault("aria-label")?.ToString(),
+                            fx.Localization["home.control.start"]) &&
+                        attributes.ContainsKey("onclick"));
+
+        SettingsElementFrame primary = Assert.Single(primaryActions);
+        Assert.Equal("primary", primary.Attributes["data-home-control"]?.ToString());
+    }
+
+    [Fact]
+    public async Task Home_PrimaryControl_FollowsSharedRuntimePhase()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Stopped, null);
+        Home home = await fx.RenderHomeAsync();
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(home);
+        SettingsElementFrame primary = SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
+        Assert.True(SettingsModalContract.HasClass(primary.Attributes, "rt-btn-primary"));
+        Assert.Equal(fx.Localization["home.control.start"], primary.Attributes["aria-label"]?.ToString());
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokeHandlerAsync(primary.Attributes["onclick"], null));
+
+        Assert.Equal(1, fx.Pipeline.StartCoreCalls);
+        Assert.Equal(0, fx.Pipeline.StartCalls);
+        Assert.Equal(PipelineRuntimePhase.Ready, fx.Pipeline.Phase);
+
+        primary = SettingsModalContract.FindElement(SettingsModalContract.RenderFrames(home),
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
+        Assert.Equal(fx.Localization["home.control.run"], primary.Attributes["aria-label"]?.ToString());
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokeHandlerAsync(primary.Attributes["onclick"], null));
+        Assert.Equal(1, fx.Pipeline.RunCalls);
+        Assert.Equal(PipelineRuntimePhase.Running, fx.Pipeline.Phase);
+
+        primary = SettingsModalContract.FindElement(SettingsModalContract.RenderFrames(home),
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
+        Assert.Equal(fx.Localization["home.control.pause"], primary.Attributes["aria-label"]?.ToString());
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokeHandlerAsync(primary.Attributes["onclick"], null));
+        Assert.Equal(1, fx.Pipeline.PauseCalls);
+        Assert.Equal(PipelineRuntimePhase.Paused, fx.Pipeline.Phase);
+    }
+
+    [Fact]
+    public async Task Home_SessionControls_ShowRestartAndStopAndUseControllerActions()
+    {
+        await using var fx = new HomeTestHarness();
+        var source = new SourceSelection(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Running, source);
+        Home home = await fx.RenderHomeAsync();
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(home);
+        SettingsElementFrame restart = SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "restart"));
+        SettingsElementFrame stop = SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "stop"));
+        Assert.Equal(fx.Localization["home.control.restart"], restart.Attributes["aria-label"]?.ToString());
+        Assert.Equal(fx.Localization["home.control.stop"], stop.Attributes["aria-label"]?.ToString());
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokeHandlerAsync(restart.Attributes["onclick"], null));
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+            SettingsModalContract.InvokeHandlerAsync(stop.Attributes["onclick"], null));
+
+        Assert.Equal(1, fx.Pipeline.RestartCalls);
+        Assert.Equal(1, fx.Pipeline.StopCalls);
+        Assert.Equal(PipelineRuntimePhase.Stopped, fx.Pipeline.Phase);
+    }
+
+    [Fact]
+    public async Task Home_TransitioningControls_AreDisabledAndLabeled()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Starting, null);
+        Home home = await fx.RenderHomeAsync();
+
+        RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(home);
+        SettingsElementFrame primary = SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
+        Assert.Equal(fx.Localization["home.control.starting"], primary.Attributes["aria-label"]?.ToString());
+        Assert.True(primary.Attributes.ContainsKey("disabled"));
+        SettingsModalContract.FindElement(frames,
+            attributes => Equals(attributes.GetValueOrDefault("data-source-kind"), "game") &&
+                        attributes.ContainsKey("disabled"));
+    }
+
+    [Fact]
+    public async Task Home_SourceSelection_WhileReady_PersistsThenReplaces()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, new SourceSelection(false, 0, null));
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "window");
+
+        AppSettings settings = fx.Settings.Load();
+        Assert.True(settings.SourceUseWindow);
+        Assert.Equal("0x10", settings.SourceHwnd);
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(new SourceSelection(true, 0, "0x10"), fx.Pipeline.LastSource);
+    }
+
+    [Fact]
+    public async Task HomeAndFloatingMenu_SourceReplacement_AreSerialized()
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.SecondReplaceStarted = new TaskCompletionSource<SourceSelection>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task homeTask = fx.InvokeHomeAsync(home, "SetSourceKind", "window");
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(
+            TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        FakeMenuHost menuHost = new();
+        PreviewState preview = new();
+        OverlayState overlay = new();
+        using RunStats stats = new(preview, overlay, fx.Pipeline, now: () => 0);
+        using FloatingMenuService menu = new(
+            fx.Settings,
+            fx.SourceSelections,
+            fx.Overlay,
+            fx.Pipeline,
+            menuHost,
+            new AppNotifier(
+                new ToastService(),
+                new FakeTray(),
+                windowVisible: () => false,
+                windowIsForeground: () => false,
+                NullLogger<AppNotifier>.Instance),
+            stats,
+            fx.Localization,
+            NullLogger<FloatingMenuService>.Instance);
+        Task menuTask = menu.SelectSourceAsync(new SourceItem(true, 1, "Màn hình 2", null));
+        bool secondReplacementEnteredBeforeFirstCompleted =
+            fx.Pipeline.SecondReplaceStarted.Task.IsCompleted;
+
+        fx.Pipeline.ReplaceRelease.TrySetResult();
+        await homeTask;
+        await menuTask;
+
+        Assert.False(secondReplacementEnteredBeforeFirstCompleted);
+        Assert.Equal(1, fx.Pipeline.MaxConcurrentReplaces);
+        Assert.Equal(
+            [new SourceSelection(true, 0, "0x10"), new SourceSelection(false, 1, null)],
+            fx.Pipeline.ReplacementCalls);
+        SourceSelection requested = new(false, 1, null);
+        Assert.Equal(requested, fx.Pipeline.ActiveSource);
+        AppSettings persisted = fx.Settings.Load();
+        Assert.False(persisted.SourceUseWindow);
+        Assert.Equal(1, persisted.SourceMonitor);
+        Assert.Null(persisted.SourceHwnd);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HomeAndFloatingMenu_StaleSnapshotReplacementFailure_KeepsNewerSource(bool hookConsent)
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        Home home = await fx.RenderHomeAsync();
+        AppSettings stale = fx.Settings.Load();
+        if (hookConsent)
+            await SelectGameAsync(fx, home);
+        else
+        {
+            await fx.SetFieldAsync(home, "_sourceKind", "window");
+            await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+        }
+
+        SourceSelection newer = new(false, 1, null);
+        SourceSelection homeSelection = hookConsent
+            ? new SourceSelection(true, 0, "0x10", UseHook: true, ProcessId: 42)
+            : new SourceSelection(true, 0, "0x10");
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.FailReplacement = homeSelection;
+
+        FakeMenuHost menuHost = new();
+        PreviewState preview = new();
+        OverlayState overlay = new();
+        using RunStats stats = new(preview, overlay, fx.Pipeline, now: () => 0);
+        using FloatingMenuService menu = new(
+            fx.Settings,
+            fx.SourceSelections,
+            fx.Overlay,
+            fx.Pipeline,
+            menuHost,
+            new AppNotifier(
+                new ToastService(),
+                new FakeTray(),
+                windowVisible: () => false,
+                windowIsForeground: () => false,
+                NullLogger<AppNotifier>.Instance),
+            stats,
+            fx.Localization,
+            NullLogger<FloatingMenuService>.Instance);
+        Task menuTask = menu.SelectSourceAsync(new SourceItem(true, 1, "Màn hình 2", null));
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(newer, fx.Pipeline.LastAttemptedSource);
+
+        StaleReadSettingsStore staleStore = new(fx.Settings, stale) { StaleReads = true };
+        SettingsModalContract.SetInjected<IAppSettingsStore>(home, staleStore);
+        Task homeTask = await fx.InvokeHomeDetachedAsync(
+            home,
+            hookConsent ? "AllowHookConsentAsync" : "ApplySourceSelectionAsync");
+        Assert.False(homeTask.IsCompleted);
+
+        staleStore.StaleReads = false;
+        fx.Pipeline.ReplaceRelease.TrySetResult();
+        await menuTask;
+        await homeTask;
+
+        Assert.Equal([newer, homeSelection], fx.Pipeline.ReplacementCalls);
+        Assert.Equal(newer, fx.Pipeline.ActiveSource);
+        Assert.Equal(newer, fx.Pipeline.LastSource);
+        AppSettings persisted = fx.Settings.Load();
+        Assert.False(persisted.SourceUseWindow);
+        Assert.Equal(1, persisted.SourceMonitor);
+        Assert.Null(persisted.SourceHwnd);
+        Assert.Equal("screen", await fx.GetFieldAsync<string>(home, "_sourceKind"));
+        Assert.Equal("1", await fx.GetFieldAsync<string>(home, "_monitorId"));
+        Assert.Equal(string.Empty, await fx.GetFieldAsync<string>(home, "_windowHwnd"));
+        string? error = await fx.GetFieldAsync<string?>(home, "_pipelineError");
+        Assert.Contains("home replacement failed", error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Home_GameSourceReplacement_InspectsBeforePersistAndReplace()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, new SourceSelection(false, 0, null));
+        fx.HookConsent.NextConsent = new HookConsentInfo(OriginalIdentity, IsAllowed: true);
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "game");
+
+        Assert.Equal(1, fx.HookConsent.InspectCalls);
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        SourceSelection source = Assert.IsType<SourceSelection>(fx.Pipeline.LastSource);
+        Assert.True(source.UseHook);
+        Assert.Equal(42, source.ProcessId);
+        Assert.Equal("0x10", fx.Settings.Load().SourceHwnd);
+    }
+
+    [Fact]
+    public async Task Home_ErrorRecovery_RespectsSetupGateAndUsesIntendedSource()
+    {
+        await using var fx = new HomeTestHarness();
+        fx.Settings.Save(AppSettings.Default with
+        {
+            SourceUseWindow = true,
+            SourceMonitor = 0,
+            SourceHwnd = "0x10",
+        });
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Error, null);
+        fx.Setup.IsComplete = false;
+        Home home = await fx.RenderHomeAsync();
+
+        await fx.InvokeHomeAsync(home, "PrimaryActionAsync");
+        Assert.Equal(0, fx.Pipeline.StartCoreCalls);
+        Assert.Equal(0, fx.Pipeline.RestartCalls);
+
+        fx.Setup.IsComplete = true;
+        fx.Setup.IsRunning = true;
+        await fx.InvokeHomeAsync(home, "PrimaryActionAsync");
+        Assert.Equal(0, fx.Pipeline.StartCoreCalls);
+        Assert.Equal(0, fx.Pipeline.RestartCalls);
+
+        fx.Setup.IsRunning = false;
+        await fx.InvokeHomeAsync(home, "PrimaryActionAsync");
+        Assert.Equal(1, fx.Pipeline.StartCoreCalls);
+        Assert.Equal(0, fx.Pipeline.RestartCalls);
+        Assert.Equal(new SourceSelection(true, 0, "0x10"), fx.Pipeline.LastSource);
+    }
+
+    [Fact]
+    public async Task Home_SourceReplacementFailure_RestoresCommittedSelection()
+    {
+        await using var fx = new HomeTestHarness();
+        var committed = new SourceSelection(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        fx.Pipeline.FailNextReplace = true;
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "window");
+
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(new SourceSelection(true, 0, "0x10"), fx.Pipeline.LastAttemptedSource);
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        Assert.Equal(PipelineRuntimePhase.Ready, fx.Pipeline.Phase);
+        Assert.False(fx.Settings.Load().SourceUseWindow);
+        Assert.Null(fx.Settings.Load().SourceHwnd);
+        Assert.Equal("screen", await fx.GetFieldAsync<string>(home, "_sourceKind"));
+        Assert.Equal("0", await fx.GetFieldAsync<string>(home, "_monitorId"));
+        Assert.Contains("replacement failed",
+            SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError"),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Home_GameReplacementConsentCancel_RestoresCommittedSelection()
+    {
+        await using var fx = new HomeTestHarness();
+        var committed = new SourceSelection(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "game");
+        Assert.NotNull(SettingsModalContract.GetPrivateField<HookConsentInfo?>(home, "_pendingHookConsent"));
+        Assert.Equal(new SourceSelection(true, 0, "0x10", UseHook: true),
+            SettingsModalContract.GetPrivateField<SourceSelection?>(home, "_pendingHookReplacement"));
+        Assert.Equal("screen", await fx.GetFieldAsync<string>(home, "_sourceKind"));
+
+        await fx.InvokeHomeAsync(home, "CancelHookConsent");
+
+        Assert.Null(SettingsModalContract.GetPrivateField<HookConsentInfo?>(home, "_pendingHookConsent"));
+        Assert.Null(SettingsModalContract.GetPrivateField<SourceSelection?>(home, "_pendingHookReplacement"));
+        Assert.Equal(0, fx.Pipeline.ReplaceCalls);
+        Assert.False(fx.Settings.Load().SourceUseWindow);
+        Assert.Equal("screen", await fx.GetFieldAsync<string>(home, "_sourceKind"));
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+    }
+
+    [Fact]
+    public async Task Home_RuntimeSmoke_StartPreviewRunPauseSourceRestartStop_ScreenAndWindow()
+    {
+        await using var fx = new HomeTestHarness();
+        Home home = await fx.RenderHomeAsync();
+        Assert.True(fx.Pipeline.RuntimeSubscriberCount > 0);
+
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+        Assert.Equal(PipelineRuntimePhase.Ready, fx.Pipeline.Phase);
+        await fx.PublishPreviewAsync(new PreviewFrame(1, 640, 360, "AQ=="));
+        await fx.WaitUntilAsync(async () =>
+            await fx.GetFieldAsync<string?>(home, "_previewSrc") == "data:image/jpeg;base64,AQ==");
+        await fx.InvokeHomeAsync(home, "RunPipelineAsync");
+        Assert.Equal(PipelineRuntimePhase.Running, fx.Pipeline.Phase);
+        await fx.InvokeHomeAsync(home, "PausePipelineAsync");
+        Assert.Equal(PipelineRuntimePhase.Paused, fx.Pipeline.Phase);
+
+        await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "window");
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(new SourceSelection(true, 0, "0x10"), fx.Pipeline.LastSource);
+        await fx.InvokeHomeAsync(home, "RestartPipelineAsync");
+        await fx.InvokeHomeAsync(home, "StopPipelineAsync");
+        Assert.Equal(PipelineRuntimePhase.Stopped, fx.Pipeline.Phase);
+
+        await fx.InvokeHomeAsync(home, "StartPipelineAsync");
+        Assert.Equal(new SourceSelection(true, 0, "0x10"), fx.Pipeline.LastSource);
+        await fx.InvokeHomeAsync(home, "RunPipelineAsync");
+        await fx.InvokeHomeAsync(home, "PausePipelineAsync");
+        await fx.InvokeHomeAsync(home, "SetSourceKind", "screen");
+        Assert.Equal(2, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(new SourceSelection(false, 0, null), fx.Pipeline.LastSource);
+        await fx.InvokeHomeAsync(home, "RestartPipelineAsync");
+        await fx.InvokeHomeAsync(home, "StopPipelineAsync");
+
+        Assert.Equal(2, fx.Pipeline.RestartCalls);
+        Assert.Equal(2, fx.Pipeline.StopCalls);
+        Assert.Equal(PipelineRuntimePhase.Stopped, fx.Pipeline.Phase);
     }
 
     [Fact]
@@ -389,12 +849,14 @@ public class UiHomeContractTests
         Home home = await fx.RenderHomeAsync();
 
         await fx.InvokeHomeAsync(home, "StartPipelineAsync");
-        Assert.Equal(0, fx.Pipeline.StartCalls);
+        Assert.Equal(0, fx.Pipeline.StartCoreCalls);
 
         fx.Setup.IsComplete = true;
         await fx.InvokeHomeAsync(home, "StartPipelineAsync");
-        Assert.Equal(1, fx.Pipeline.StartCalls);
+        Assert.Equal(1, fx.Pipeline.StartCoreCalls);
         Assert.Equal(new SourceSelection(false, 0, null), fx.Pipeline.LastSource);
+        Assert.Equal(PipelineRuntimePhase.Ready, fx.Pipeline.Phase);
+        await fx.InvokeHomeAsync(home, "RunPipelineAsync");
         Assert.True(fx.Pipeline.IsRunning);
 
         await fx.InvokeHomeAsync(home, "ToggleOverlay");
@@ -408,6 +870,133 @@ public class UiHomeContractTests
         await fx.InvokeHomeAsync(home, "StopPipelineAsync");
         Assert.Equal(1, fx.Pipeline.StopCalls);
         Assert.False(fx.Pipeline.IsRunning);
+    }
+
+    [Fact]
+    public async Task Home_QuickDst_SessionPersistsThenReplacesSameActiveSource()
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 1, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Running, committed);
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        await fx.InvokeHomeAsync(home, "SaveQuickDst");
+
+        Assert.Equal("ja", fx.Settings.Load().Dst);
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(committed, fx.Pipeline.LastSource);
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        Assert.Equal(PipelineRuntimePhase.Running, fx.Pipeline.Phase);
+    }
+
+    [Fact]
+    public async Task Home_QuickDst_ReplaceFailureRestoresPersistedAndBoundValue()
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        fx.Pipeline.FailNextReplace = true;
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        await fx.InvokeHomeAsync(home, "SaveQuickDst");
+
+        Assert.Equal("vi", fx.Settings.Load().Dst);
+        Assert.Equal("vi", await fx.GetFieldAsync<string>(home, "_quickDst"));
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        Assert.Contains("replacement failed",
+            SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError"),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Home_QuickDst_WithoutSessionPersistsWithoutReplacing()
+    {
+        await using var fx = new HomeTestHarness();
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        await fx.InvokeHomeAsync(home, "SaveQuickDst");
+
+        Assert.Equal("ja", fx.Settings.Load().Dst);
+        Assert.Equal(0, fx.Pipeline.ReplaceCalls);
+    }
+
+    [Fact]
+    public async Task Home_QuickDst_PersistFailureRestoresBoundValueAndReportsError()
+    {
+        await using var fx = new HomeTestHarness();
+        Home home = await fx.RenderHomeAsync();
+        Directory.CreateDirectory(fx.SettingsPath); // make the destination path unwritable without touching user settings
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        await fx.InvokeHomeAsync(home, "SaveQuickDst");
+
+        Assert.Equal("vi", await fx.GetFieldAsync<string>(home, "_quickDst"));
+        Assert.Equal("vi", fx.Settings.Load().Dst);
+        Assert.Equal(0, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(fx.Localization["settings.status.saveFailed"],
+            SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError"));
+    }
+
+    [Fact]
+    public async Task Home_QuickDst_NewerChangeDuringReplacement_IsNotOverwritten()
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Running, committed);
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.FailNextReplace = true;
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        Task save = fx.InvokeHomeAsync(home, "SaveQuickDst");
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        fx.Settings.Save(fx.Settings.Load() with { Dst = "ko" });
+        fx.Pipeline.ReplaceRelease.TrySetResult();
+        await save;
+
+        Assert.Equal("ko", fx.Settings.Load().Dst);
+        Assert.Equal("ko", await fx.GetFieldAsync<string>(home, "_quickDst"));
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        Assert.Contains("replacement failed",
+            SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError"),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Home_QuickDst_RollbackPersistenceFailureKeepsPersistedValueVisibleAndReportsError()
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        fx.Pipeline.ReplaceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.FailNextReplace = true;
+        Home home = await fx.RenderHomeAsync();
+        await fx.SetFieldAsync(home, "_quickDst", "ja");
+
+        Task save = fx.InvokeHomeAsync(home, "SaveQuickDst");
+        await fx.Pipeline.ReplaceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        File.SetAttributes(fx.SettingsPath, FileAttributes.ReadOnly);
+        try
+        {
+            fx.Pipeline.ReplaceRelease.TrySetResult();
+            await save;
+        }
+        finally
+        {
+            File.SetAttributes(fx.SettingsPath, FileAttributes.Normal);
+        }
+
+        Assert.Equal("ja", fx.Settings.Load().Dst);
+        Assert.Equal("ja", await fx.GetFieldAsync<string>(home, "_quickDst"));
+        Assert.Equal(committed, fx.Pipeline.ActiveSource);
+        string error = SettingsModalContract.GetPrivateField<string?>(home, "_pipelineError")!;
+        Assert.Contains("replacement failed", error, StringComparison.Ordinal);
+        Assert.Contains(fx.Localization["settings.status.saveFailed"], error, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -482,7 +1071,9 @@ public class UiHomeContractTests
         {
             _root = Path.Combine(Path.GetTempPath(), $"retran-home-ui-{Guid.NewGuid():N}");
             Directory.CreateDirectory(_root);
-            Settings = new AppSettingsService(Path.Combine(_root, "settings.json"));
+            SettingsPath = Path.Combine(_root, "settings.json");
+            Settings = new AppSettingsService(SettingsPath);
+            SourceSelections = new SourceSelectionCoordinator(Settings);
             Localization = new I18nService();
             HookConsent = new FakeHookConsent(Pipeline);
             var services = new ServiceCollection();
@@ -491,6 +1082,7 @@ public class UiHomeContractTests
             services.AddSingleton<ToastService>();
             services.AddSingleton<JsInteropService>();
             services.AddSingleton<IAppSettingsStore>(Settings);
+            services.AddSingleton(SourceSelections);
             services.AddSingleton<IPipelineUi>(Pipeline);
             services.AddSingleton<IHookConsentService>(HookConsent);
             services.AddSingleton<IPreviewState>(Preview);
@@ -506,6 +1098,8 @@ public class UiHomeContractTests
         public ServiceProvider Provider { get; }
         public HomeTestRenderer Renderer { get; private set; }
         public AppSettingsService Settings { get; }
+        public SourceSelectionCoordinator SourceSelections { get; }
+        public string SettingsPath { get; }
         public I18nService Localization { get; }
         public FakePipeline Pipeline { get; } = new();
         public FakeHookConsent HookConsent { get; }
@@ -532,6 +1126,17 @@ public class UiHomeContractTests
                     ?? throw new MissingMethodException(typeof(Home).Name, name);
                 if (method.Invoke(home, args) is Task task) await task;
             });
+
+        public async Task<Task> InvokeHomeDetachedAsync(Home home, string name)
+        {
+            object? result = await Renderer.Dispatcher.InvokeAsync(() =>
+            {
+                MethodInfo method = typeof(Home).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?? throw new MissingMethodException(typeof(Home).Name, name);
+                return method.Invoke(home, Array.Empty<object?>());
+            });
+            return (Task)result!;
+        }
 
         public Task SetFieldAsync<T>(Home home, string name, T value) =>
             Renderer.Dispatcher.InvokeAsync(() => typeof(Home)
@@ -573,35 +1178,138 @@ public class UiHomeContractTests
 
     private sealed class FakePipeline : IPipelineUi
     {
-        public bool IsRunning { get; private set; }
-        public SourceSelection? ActiveSource { get; private set; }
+        private Action? _runtimeChanged;
+        private SourceSelection? _activeSource;
+
+        public PipelineRuntimePhase Phase { get; private set; } = PipelineRuntimePhase.Stopped;
+        public bool IsRunning => Phase == PipelineRuntimePhase.Running;
+        public SourceSelection? ActiveSource => Phase is
+            PipelineRuntimePhase.Ready or PipelineRuntimePhase.Running or PipelineRuntimePhase.Paused
+                ? _activeSource
+                : null;
+        public PipelineRuntimeSnapshot Runtime => new(Phase, false, ActiveSource, _activeSource, null);
         public SourceSelection? LastSource { get; private set; }
+        public SourceSelection? LastAttemptedSource { get; private set; }
+        public bool FailNextReplace { get; set; }
+        public SourceSelection? FailReplacement { get; set; }
+        public TaskCompletionSource? ReplaceStarted { get; set; }
+        public TaskCompletionSource? ReplaceRelease { get; set; }
         public int StartCalls { get; private set; }
+        public int StartCoreCalls { get; private set; }
+        public int RunCalls { get; private set; }
+        public int PauseCalls { get; private set; }
+        public int RestartCalls { get; private set; }
+        private int _replaceCalls;
+        public int ReplaceCalls => _replaceCalls;
+        public List<SourceSelection> ReplacementCalls { get; } = [];
+        public TaskCompletionSource<SourceSelection>? SecondReplaceStarted { get; set; }
+        private int _activeReplaces;
+        public int MaxConcurrentReplaces { get; private set; }
         public int StopCalls { get; private set; }
+        public int RuntimeSubscriberCount => _runtimeChanged?.GetInvocationList().Length ?? 0;
         public List<string> HookEvents { get; } = [];
         public LlmStartupInfo? LlmStartup => null;
         public event Action? StateChanged;
+        public event Action? RuntimeChanged
+        {
+            add => _runtimeChanged += value;
+            remove => _runtimeChanged -= value;
+        }
         public event Action<bool, string?>? PipelineStateChanged { add { } remove { } }
         public event Action? LlmStartupChanged { add { } remove { } }
+
+        public void SetPhase(PipelineRuntimePhase phase, SourceSelection? source)
+        {
+            Phase = phase;
+            _activeSource = phase is
+                PipelineRuntimePhase.Ready or PipelineRuntimePhase.Running or PipelineRuntimePhase.Paused
+                    ? source
+                    : null;
+            PublishRuntimeChanged();
+        }
 
         public Task StartAsync(SourceSelection source, CancellationToken ct)
         {
             StartCalls++;
             HookEvents.Add("start");
             LastSource = source;
-            ActiveSource = source;
-            IsRunning = true;
-            StateChanged?.Invoke();
+            SetPhase(PipelineRuntimePhase.Running, source);
             return Task.CompletedTask;
+        }
+
+        public Task StartCoreAsync(SourceSelection source, CancellationToken ct)
+        {
+            StartCoreCalls++;
+            HookEvents.Add("start");
+            LastSource = source;
+            SetPhase(PipelineRuntimePhase.Ready, source);
+            return Task.CompletedTask;
+        }
+
+        public Task RunAsync(CancellationToken ct)
+        {
+            RunCalls++;
+            SetPhase(PipelineRuntimePhase.Running, RequireSession());
+            return Task.CompletedTask;
+        }
+
+        public Task PauseAsync(CancellationToken ct)
+        {
+            PauseCalls++;
+            SetPhase(PipelineRuntimePhase.Paused, RequireSession());
+            return Task.CompletedTask;
+        }
+
+        public Task RestartAsync(CancellationToken ct)
+        {
+            RestartCalls++;
+            SetPhase(Phase, RequireSession());
+            return Task.CompletedTask;
+        }
+
+        public async Task ReplaceSourceAsync(SourceSelection source, CancellationToken ct)
+        {
+            int call = System.Threading.Interlocked.Increment(ref _replaceCalls);
+            ReplacementCalls.Add(source);
+            RequireSession();
+            LastAttemptedSource = source;
+            int active = System.Threading.Interlocked.Increment(ref _activeReplaces);
+            MaxConcurrentReplaces = Math.Max(MaxConcurrentReplaces, active);
+            try
+            {
+                ReplaceStarted?.TrySetResult();
+                if (call == 2) SecondReplaceStarted?.TrySetResult(source);
+                if (ReplaceRelease is { } release) await release.Task;
+                if (FailReplacement is { } failure && source == failure)
+                    throw new InvalidOperationException("home replacement failed");
+                if (FailNextReplace)
+                {
+                    FailNextReplace = false;
+                    throw new InvalidOperationException("replacement failed");
+                }
+                LastSource = source;
+                SetPhase(Phase, source);
+            }
+            finally
+            {
+                System.Threading.Interlocked.Decrement(ref _activeReplaces);
+            }
         }
 
         public Task StopAsync(CancellationToken ct)
         {
             StopCalls++;
-            ActiveSource = null;
-            IsRunning = false;
-            StateChanged?.Invoke();
+            SetPhase(PipelineRuntimePhase.Stopped, null);
             return Task.CompletedTask;
+        }
+
+        private SourceSelection RequireSession() =>
+            ActiveSource ?? throw new InvalidOperationException("no pipeline session");
+
+        private void PublishRuntimeChanged()
+        {
+            _runtimeChanged?.Invoke();
+            StateChanged?.Invoke();
         }
 
         public Task<(IReadOnlyList<MonitorInfo> Monitors, IReadOnlyList<WindowInfo> Windows)> ListSourcesAsync(CancellationToken ct) =>
@@ -718,6 +1426,44 @@ public class UiHomeContractTests
         public bool SkippedForSession { get; set; }
         public event Action? Changed;
         public void Publish() => Changed?.Invoke();
+    }
+
+    private sealed class StaleReadSettingsStore(IAppSettingsStore inner, AppSettings stale) : IAppSettingsStore
+    {
+        public bool StaleReads { get; set; }
+
+        public event Action? Changed
+        {
+            add => inner.Changed += value;
+            remove => inner.Changed -= value;
+        }
+
+        public AppSettings Load() => StaleReads ? stale : inner.Load();
+
+        public AppSettings Update(Func<AppSettings, AppSettings> update) => inner.Update(update);
+    }
+
+    private sealed class FakeMenuHost : IMenuWindowHost
+    {
+        public bool MenuCreated => true;
+        public nint MenuHwnd => 0;
+        public void CreateMenu() { }
+        public void ShowMenu(int x, int y, int width, int height) { }
+        public void HideMenu() { }
+        public void DrawMenu(System.Drawing.Bitmap bitmap) { }
+
+        public event Action<int, int>? PanelClicked { add { } remove { } }
+        public event Action<int, int>? DragFinished { add { } remove { } }
+    }
+
+    private sealed class FakeTray : ITrayHost
+    {
+        public bool IsCreated => true;
+        public void Create(nint iconHandle, string tooltip, Func<IReadOnlyList<TrayCommand>> menuProvider) { }
+        public void Remove() { }
+        public void ShowBalloon(string title, string text, BalloonIcon icon) { }
+        public event Action<TrayCommandId>? CommandSelected { add { } remove { } }
+        public void Dispose() { }
     }
 
     private sealed class HomeTestRenderer(IServiceProvider services, ILoggerFactory loggerFactory)

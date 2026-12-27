@@ -74,6 +74,19 @@ public class OverlayLayoutTests
     }
 
     [Fact]
+    public void Subtitle_PreservesSampledColorPair()
+    {
+        OverlayFrame frame = new(1920, 1080, DateTime.UtcNow,
+            [new OverlayBox(0.1, 0.2, 0.3, 0.05, "HELLO", "Xin chào",
+                BackgroundColor: "#123456", TextColor: "#FEDCBA")]);
+
+        DrawBox box = Assert.Single(OverlayLayout.Render(frame, 1920, 1080));
+
+        Assert.Equal("#123456", box.BackgroundColor);
+        Assert.Equal("#FEDCBA", box.TextColor);
+    }
+
+    [Fact]
     public void Subtitle_SkipsEmptyTranslation()
     {
         OverlayFrame frame = Frame(

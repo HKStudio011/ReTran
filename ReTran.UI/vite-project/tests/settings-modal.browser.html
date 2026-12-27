@@ -29,6 +29,9 @@
       </div>
     </div>
   </section>
+  <div class="rt-toasts" aria-live="polite">
+    <div class="rt-toast err" id="toast-error">Error toast</div>
+  </div>
   <pre id="results">RUNNING</pre>
   <script type="module">
     const results = document.getElementById('results');
@@ -139,6 +142,26 @@
       assert(settingsZ === 45, `Settings must use the generated z-index 45, got ${settingsZ}`);
     }
 
+    function toastTypography() {
+      const stack = document.querySelector('.rt-toasts');
+      const toast = document.getElementById('toast-error');
+      assert(stack && toast, 'the root toast stack and item must render');
+      assert(stack.getAttribute('aria-live') === 'polite', 'the toast stack must remain polite');
+
+      const stackStyle = getComputedStyle(stack);
+      const toastStyle = getComputedStyle(toast);
+      assert(stackStyle.fontFamily.includes('Be Vietnam Pro'),
+        `the toast stack must keep the app font, got ${stackStyle.fontFamily}`);
+      assert(toastStyle.fontFamily.includes('Be Vietnam Pro'),
+        `the toast item must keep the app font, got ${toastStyle.fontFamily}`);
+      assert(stackStyle.getPropertyValue('-webkit-font-smoothing') === 'antialiased',
+        `the toast stack must keep antialiased rendering, got ${stackStyle.getPropertyValue('-webkit-font-smoothing')}`);
+      assert(toastStyle.getPropertyValue('-webkit-font-smoothing') === 'antialiased',
+        `the toast item must keep antialiased rendering, got ${toastStyle.getPropertyValue('-webkit-font-smoothing')}`);
+      assert(stackStyle.pointerEvents === 'none', 'the toast stack must not capture pointer events');
+      assert(toastStyle.pointerEvents === 'auto', 'each toast must remain interactive');
+    }
+
     function milliseconds(value) {
       const duration = Number.parseFloat(value);
       return value.trim().endsWith('ms') ? duration : duration * 1000;
@@ -163,6 +186,7 @@
       else if (testCase === 'wide') wideLayout();
       else if (testCase === 'narrow') narrowLayout();
       else if (testCase === 'settings-priority') settingsPriorityLayer();
+      else if (testCase === 'toast-typography') toastTypography();
       else if (testCase === 'reduced-motion') reducedMotion();
       else throw new Error(`Unknown browser contract: ${testCase}`);
       report('pass', `${testCase}: PASS`);

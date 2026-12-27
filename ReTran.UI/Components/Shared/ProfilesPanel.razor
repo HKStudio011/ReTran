@@ -5,74 +5,89 @@
 @inject ToastService Toast
 @implements IDisposable
 
-@if (_contexts is null)
-{
-    <p class="rt-hint">@(_loadFailed ? L["profiles.loadFailed"] : L["profiles.loading"])</p>
-    @if (_loadFailed)
+<div class="rt-profiles">
+    @if (_contexts is null)
     {
-        <button type="button" class="rt-btn rt-mini" @onclick="ReloadAsync">@(L["profiles.reload"])</button>
-    }
-}
-else if (_contexts.Count == 0)
-{
-    <p class="rt-hint">@(L["profiles.empty"])</p>
-}
-else
-{
-    <div class="rt-srow">
-        <span>@(L["profiles.col.context"])</span>
-        <div class="rt-select">
-            <select @bind="_selected" @bind:after="OnContextChangedAsync" aria-label="@(L["profiles.col.context"])">
-                @foreach (ProfileContextInfo c in _contexts)
-                {
-                    <option value="@c.Context">@c.Context (@c.Count)</option>
-                }
-            </select>
-            <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        <div class="rt-profiles-status @(_loadFailed ? "rt-alert" : "")"
+             role="@(_loadFailed ? "alert" : "status")"
+             aria-live="@(_loadFailed ? "assertive" : "polite")"
+             aria-atomic="true">
+            <p class="rt-hint">@(_loadFailed ? L["profiles.loadFailed"] : L["profiles.loading"])</p>
+            @if (_loadFailed)
+            {
+                <button type="button" class="rt-btn rt-mini" @onclick="ReloadAsync">@(L["profiles.reload"])</button>
+            }
         </div>
-    </div>
-    <div class="rt-srow">
-        <input type="text" class="rt-input" placeholder="@(L["profiles.search"])"
-               @bind="_search" @bind:event="oninput" @bind:after="OnSearchChangedAsync"
-               aria-label="@(L["profiles.search"])" />
-    </div>
-    <p class="rt-hint">@L.Fmt("profiles.entriesShown", _entries?.Count ?? 0)</p>
-
-    @if (_entries is not null)
+    }
+    else if (_contexts.Count == 0)
     {
-        @foreach (ProfileEntryInfo e in _entries)
-        {
-            string key = RowKey(e);
-            <div style="border-top: 1px solid var(--rt-line); padding: 8px 0;" @key="key">
-                <div class="rt-mono rt-hint" style="overflow-wrap: anywhere;">@e.Text</div>
-                <input type="text" class="rt-input" @bind="_edit[key]"
-                       aria-label="@(L["profiles.col.translated"])" />
-                <div style="display: flex; gap: 6px; margin-top: 6px;">
-                    <button type="button" class="rt-btn rt-btn-primary rt-mini" @onclick="() => SaveEntryAsync(e)">@(L["profiles.save"])</button>
-                    <button type="button" class="rt-btn rt-mini" @onclick="() => RequestDeleteEntryAsync(e)">
-                        @(IsPendingDelete(key) ? L["profiles.confirmDelete"] : L["profiles.delete"])
-                    </button>
+        <div class="rt-profiles-status" role="status" aria-live="polite" aria-atomic="true">
+            <p class="rt-hint">@(L["profiles.empty"])</p>
+        </div>
+    }
+    else
+    {
+        <div class="rt-settings-group rt-profiles-controls">
+            <div class="rt-srow">
+                <span>@(L["profiles.col.context"])</span>
+                <div class="rt-select">
+                    <select @bind="_selected" @bind:after="OnContextChangedAsync" aria-label="@(L["profiles.col.context"])">
+                        @foreach (ProfileContextInfo c in _contexts)
+                        {
+                            <option value="@c.Context">@c.Context (@c.Count)</option>
+                        }
+                    </select>
+                    <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
                 </div>
             </div>
-        }
-    }
+            <div class="rt-srow">
+                <input type="text" class="rt-input" placeholder="@(L["profiles.search"])"
+                       @bind="_search" @bind:event="oninput" @bind:after="OnSearchChangedAsync"
+                       aria-label="@(L["profiles.search"])" />
+            </div>
+        </div>
+        <p class="rt-hint rt-profiles-count">@L.Fmt("profiles.entriesShown", _entries?.Count ?? 0)</p>
 
-    <div class="rt-field-row" style="flex-wrap: wrap; gap: 8px; margin-top: 10px;">
-        <button type="button" class="rt-btn rt-mini" @onclick="RequestDeleteContextAsync">
-            @(_pendingContextDelete ? L["profiles.confirmDeleteContext"] : L["profiles.deleteContext"])
-        </button>
-        <button type="button" class="rt-btn rt-mini" @onclick="ExportAsync">@(L["profiles.export"])</button>
-        <button type="button" class="rt-btn rt-mini" @onclick="ExportAllAsync">@(L["profiles.exportAll"])</button>
-        <button type="button" class="rt-btn rt-mini" @onclick="ImportAsync">@(L["profiles.import"])</button>
-        <button type="button" class="rt-btn rt-mini" @onclick="ReloadAsync">@(L["profiles.reload"])</button>
-    </div>
-    @if (_lastExportPath is not null)
-    {
-        <p class="rt-hint" style="overflow-wrap: anywhere;">@L.Fmt("profiles.exportedTo", _lastExportPath)</p>
-        <button type="button" class="rt-btn rt-mini" @onclick="OpenExportFolder">@(L["profiles.openFolder"])</button>
+        @if (_entries is not null)
+        {
+            <div class="rt-profiles-list">
+                @foreach (ProfileEntryInfo e in _entries)
+                {
+                    string key = RowKey(e);
+                    <article class="rt-subcard rt-profiles-entry" @key="key">
+                        <div class="rt-mono rt-hint rt-profiles-entry-source">@e.Text</div>
+                        <input type="text" class="rt-input" @bind="_edit[key]"
+                               aria-label="@(L["profiles.col.translated"])" />
+                        <div class="rt-field-row rt-profiles-entry-actions">
+                            <button type="button" class="rt-btn rt-btn-primary rt-mini" @onclick="() => SaveEntryAsync(e)">@(L["profiles.save"])</button>
+                            <button type="button" class="rt-btn rt-mini rt-profiles-entry-action" @onclick="() => RequestDeleteEntryAsync(e)">
+                                @(IsPendingDelete(key) ? L["profiles.confirmDelete"] : L["profiles.delete"])
+                            </button>
+                        </div>
+                    </article>
+                }
+            </div>
+        }
+
+        <div class="rt-field-row rt-profiles-actions">
+            <button type="button" class="rt-btn rt-mini" @onclick="RequestDeleteContextAsync">
+                @(_pendingContextDelete ? L["profiles.confirmDeleteContext"] : L["profiles.deleteContext"])
+            </button>
+            <button type="button" class="rt-btn rt-mini" @onclick="ExportAsync">@(L["profiles.export"])</button>
+            <button type="button" class="rt-btn rt-mini" @onclick="ExportAllAsync">@(L["profiles.exportAll"])</button>
+            <button type="button" class="rt-btn rt-mini" @onclick="ImportAsync">@(L["profiles.import"])</button>
+            <button type="button" class="rt-btn rt-mini" @onclick="ReloadAsync">@(L["profiles.reload"])</button>
+        </div>
+        @if (_lastExportPath is not null)
+        {
+            <div class="rt-profiles-export">
+                <p class="rt-hint rt-profiles-export-path">@L.Fmt("profiles.exportedTo", _lastExportPath)</p>
+                <button type="button" class="rt-btn rt-mini" @onclick="OpenExportFolder">@(L["profiles.openFolder"])</button>
+            </div>
+        }
+        <p class="rt-hint rt-profiles-hint">@(L["profiles.hintSession"])</p>
     }
-    <p class="rt-hint" style="margin-top: 10px;">@(L["profiles.hintSession"])</p>
-}
+</div>
 
 @code {
     /// <summary>Confirm window for two-step deletes. Cửa sổ xác nhận cho xoá 2 bước.</summary>
