@@ -316,6 +316,66 @@ public class UiSettingsContractTests
         Assert.Contains("pointer-events:auto", toastRule);
     }
 
+    [Fact]
+    public async Task SettingsShell_RuntimeStatus_UsesSharedRuntimeSnapshotAndRuntimeChanged()
+    {
+        await using var fx = new SettingsTestHarness();
+        MainLayout layout = await fx.RenderLayoutAsync();
+        Assert.Equal(1, fx.Pipeline.RuntimeChangedAdds);
+
+        SourceSelection source = new(false, 0, null);
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+        {
+            fx.Pipeline.SetRuntime(new PipelineRuntimeSnapshot(
+                PipelineRuntimePhase.Ready, false, source, source, null));
+            fx.Pipeline.RaiseRuntimeChanged();
+        });
+        await fx.WaitUntilAsync(() => ContainsText(
+            SettingsModalContract.RenderFrames(layout), fx.Localization["deck.status.ready"]));
+        Assert.Empty(SettingsModalContract.FindElements(
+            SettingsModalContract.RenderFrames(layout),
+            attributes => SettingsModalContract.HasClass(attributes, "rt-chip") &&
+                        SettingsModalContract.HasClass(attributes, "error")));
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+        {
+            fx.Pipeline.SetRuntime(new PipelineRuntimeSnapshot(
+                PipelineRuntimePhase.Paused, false, source, source, null));
+            fx.Pipeline.RaiseRuntimeChanged();
+        });
+        await fx.WaitUntilAsync(() => ContainsText(
+            SettingsModalContract.RenderFrames(layout), fx.Localization["deck.status.ready"]));
+
+        const string failure = "replacement failed";
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+        {
+            fx.Pipeline.SetRuntime(new PipelineRuntimeSnapshot(
+                PipelineRuntimePhase.Error, false, null, source, failure));
+            fx.Pipeline.RaiseRuntimeChanged();
+        });
+        string errorText = fx.Localization.Fmt("deck.status.error", failure);
+        await fx.WaitUntilAsync(() => ContainsText(
+            SettingsModalContract.RenderFrames(layout), errorText));
+        SettingsModalContract.FindElement(
+            SettingsModalContract.RenderFrames(layout),
+            attributes => SettingsModalContract.HasClass(attributes, "rt-chip") &&
+                        SettingsModalContract.HasClass(attributes, "error"));
+        Assert.True(ContainsText(SettingsModalContract.RenderFrames(layout), fx.Localization["deck.chip.error"]));
+
+        await fx.Renderer.Dispatcher.InvokeAsync(() =>
+        {
+            fx.Pipeline.SetRuntime(new PipelineRuntimeSnapshot(
+                PipelineRuntimePhase.Ready, false, source, source, null));
+            fx.Pipeline.RaiseRuntimeChanged();
+        });
+        await fx.WaitUntilAsync(() => !ContainsText(
+            SettingsModalContract.RenderFrames(layout), errorText));
+        Assert.Empty(SettingsModalContract.FindElements(
+            SettingsModalContract.RenderFrames(layout),
+            attributes => SettingsModalContract.HasClass(attributes, "rt-chip") &&
+                        SettingsModalContract.HasClass(attributes, "error")));
+    }
+
     [Theory]
     [InlineData("update")]
     [InlineData("setup")]
@@ -2021,6 +2081,10 @@ public class UiSettingsContractTests
         return JsonSerializer.SerializeToElement(call.Args[0]);
     }
 
+    private static bool ContainsText(RenderTreeFrame[] frames, string expected) =>
+        frames.Any(frame => frame.FrameType == RenderTreeFrameType.Text &&
+                           string.Equals(frame.TextContent?.ToString(), expected, StringComparison.Ordinal));
+
     private static int RequireSingleMarkup(string html, string markup, string componentName)
     {
         int index = html.IndexOf(markup, StringComparison.Ordinal);
@@ -2595,11 +2659,12 @@ public class UiSettingsContractTests
 
     private sealed class FakePipeline : IPipelineUi
     {
-        public bool IsRunning { get; private set; }
-        public SourceSelection? ActiveSource { get; private set; }
-        public PipelineRuntimeSnapshot Runtime => new(
-            IsRunning ? PipelineRuntimePhase.Running : PipelineRuntimePhase.Stopped,
-            false, ActiveSource, ActiveSource, null);
+        private PipelineRuntimeSnapshot _runtime = new(
+            PipelineRuntimePhase.Stopped, false, null, null, null);
+
+        public bool IsRunning => _runtime.Phase == PipelineRuntimePhase.Running;
+        public SourceSelection? ActiveSource => _runtime.ActiveSource;
+        public PipelineRuntimeSnapshot Runtime => _runtime;
         public LlmStartupInfo? LlmStartup { get; set; }
         public bool ApplyOcrPairResult { get; set; } = true;
         public int OcrCatalogCalls { get; private set; }
@@ -2628,18 +2693,29 @@ public class UiSettingsContractTests
             new("llm-delete", "Q4", "1.8B", 1_200_000_000, true, false, false),
         ];
 
+        public int RuntimeChangedAdds { get; private set; }
+        public int RuntimeChangedRemoves { get; private set; }
+
+        private Action? _runtimeChanged;
         public event Action? StateChanged;
-        public event Action? RuntimeChanged { add { } remove { } }
+        public event Action? RuntimeChanged
+        {
+            add { _runtimeChanged += value; RuntimeChangedAdds++; }
+            remove { _runtimeChanged -= value; RuntimeChangedRemoves++; }
+        }
         public event Action<bool, string?>? PipelineStateChanged { add { } remove { } }
         public event Action? LlmStartupChanged;
 
+        public void SetRuntime(PipelineRuntimeSnapshot runtime) => _runtime = runtime;
         public void RaiseStateChanged() => StateChanged?.Invoke();
+        public void RaiseRuntimeChanged() => _runtimeChanged?.Invoke();
         public void RaiseLlmStartupChanged() => LlmStartupChanged?.Invoke();
 
         public Task StartAsync(SourceSelection source, CancellationToken ct)
         {
-            IsRunning = true;
-            ActiveSource = source;
+            SetRuntime(new PipelineRuntimeSnapshot(
+                PipelineRuntimePhase.Running, false, source, source, null));
+            RaiseRuntimeChanged();
             StateChanged?.Invoke();
             return Task.CompletedTask;
         }
@@ -2652,8 +2728,9 @@ public class UiSettingsContractTests
 
         public Task StopAsync(CancellationToken ct)
         {
-            IsRunning = false;
-            ActiveSource = null;
+            SetRuntime(new PipelineRuntimeSnapshot(
+                PipelineRuntimePhase.Stopped, false, null, null, null));
+            RaiseRuntimeChanged();
             StateChanged?.Invoke();
             return Task.CompletedTask;
         }
