@@ -414,7 +414,7 @@ public class UiHomeContractTests
         SettingsElementFrame primary = SettingsModalContract.FindElement(frames,
             attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
         Assert.True(SettingsModalContract.HasClass(primary.Attributes, "rt-btn-primary"));
-        Assert.Equal("Khởi động", primary.Attributes["aria-label"]?.ToString());
+        Assert.Equal(fx.Localization["home.control.start"], primary.Attributes["aria-label"]?.ToString());
         await fx.Renderer.Dispatcher.InvokeAsync(() =>
             SettingsModalContract.InvokeHandlerAsync(primary.Attributes["onclick"], null));
 
@@ -424,7 +424,7 @@ public class UiHomeContractTests
 
         primary = SettingsModalContract.FindElement(SettingsModalContract.RenderFrames(home),
             attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
-        Assert.Equal("Chạy", primary.Attributes["aria-label"]?.ToString());
+        Assert.Equal(fx.Localization["home.control.run"], primary.Attributes["aria-label"]?.ToString());
         await fx.Renderer.Dispatcher.InvokeAsync(() =>
             SettingsModalContract.InvokeHandlerAsync(primary.Attributes["onclick"], null));
         Assert.Equal(1, fx.Pipeline.RunCalls);
@@ -432,7 +432,7 @@ public class UiHomeContractTests
 
         primary = SettingsModalContract.FindElement(SettingsModalContract.RenderFrames(home),
             attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
-        Assert.Equal("Tạm dừng", primary.Attributes["aria-label"]?.ToString());
+        Assert.Equal(fx.Localization["home.control.pause"], primary.Attributes["aria-label"]?.ToString());
         await fx.Renderer.Dispatcher.InvokeAsync(() =>
             SettingsModalContract.InvokeHandlerAsync(primary.Attributes["onclick"], null));
         Assert.Equal(1, fx.Pipeline.PauseCalls);
@@ -452,8 +452,8 @@ public class UiHomeContractTests
             attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "restart"));
         SettingsElementFrame stop = SettingsModalContract.FindElement(frames,
             attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "stop"));
-        Assert.Equal("Khởi động lại", restart.Attributes["aria-label"]?.ToString());
-        Assert.Equal("Dừng", stop.Attributes["aria-label"]?.ToString());
+        Assert.Equal(fx.Localization["home.control.restart"], restart.Attributes["aria-label"]?.ToString());
+        Assert.Equal(fx.Localization["home.control.stop"], stop.Attributes["aria-label"]?.ToString());
 
         await fx.Renderer.Dispatcher.InvokeAsync(() =>
             SettingsModalContract.InvokeHandlerAsync(restart.Attributes["onclick"], null));
@@ -475,7 +475,7 @@ public class UiHomeContractTests
         RenderTreeFrame[] frames = SettingsModalContract.RenderFrames(home);
         SettingsElementFrame primary = SettingsModalContract.FindElement(frames,
             attributes => Equals(attributes.GetValueOrDefault("data-home-control"), "primary"));
-        Assert.Equal("Đang khởi động", primary.Attributes["aria-label"]?.ToString());
+        Assert.Equal(fx.Localization["home.control.starting"], primary.Attributes["aria-label"]?.ToString());
         Assert.True(primary.Attributes.ContainsKey("disabled"));
         SettingsModalContract.FindElement(frames,
             attributes => Equals(attributes.GetValueOrDefault("data-source-kind"), "game") &&
