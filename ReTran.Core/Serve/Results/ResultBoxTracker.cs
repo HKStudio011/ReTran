@@ -109,13 +109,12 @@ internal sealed class ResultBoxTracker
                 {
                     if (used[trackIndex]) continue;
                     Track candidate = _tracks[trackIndex];
-                    if (TextSimilarityScore(candidate.Text, observation.Text) < TextSimilarity) continue;
+                    // Text is allowed to change completely; geometry still decides which live track is reused.
                     if (SizeRatio(candidate.SmoothedW, observation.W) > SnapSizeRatio
                         || SizeRatio(candidate.SmoothedH, observation.H) > SnapSizeRatio) continue;
 
                     double centerDistance = CenterDistance(candidate, observation);
-                    if (centerDistance <= SnapCenterDistanceRatio * Diagonal(observation.W, observation.H)
-                        || centerDistance >= nearestCenterDistance) continue;
+                    if (centerDistance >= nearestCenterDistance) continue;
                     snapIndex = trackIndex;
                     nearestCenterDistance = centerDistance;
                 }

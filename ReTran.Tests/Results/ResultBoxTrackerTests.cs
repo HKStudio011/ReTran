@@ -88,20 +88,23 @@ public class ResultBoxTrackerTests
     }
 
     [Fact]
-    public void LargeJumpOrTextChanged_SnapsInsteadOfSmoothing()
+    public void LargeJumpOrTextChanged_ReusesExistingTrack()
     {
         ResultBoxTracker jumpTracker = new();
-        jumpTracker.Update([Observation("SAME", 0.10d, 0.10d, 0.20d, 0.10d)]);
+        TrackedResultBox jumpBefore = Assert.Single(
+            jumpTracker.Update([Observation("SAME", 0.10d, 0.10d, 0.20d, 0.10d)]));
         TrackedResultBox jumped = Assert.Single(
-            jumpTracker.Update([Observation("SAME", 0.60d, 0.10d, 0.20d, 0.10d)]),
-            result => result.X > 0.5d);
+            jumpTracker.Update([Observation("SAME", 0.60d, 0.10d, 0.20d, 0.10d)]));
+        Assert.Equal(jumpBefore.Id, jumped.Id);
         Assert.Equal(0.60d, jumped.X, 10);
 
         ResultBoxTracker textTracker = new();
-        textTracker.Update([Observation("BEFORE", 0.10d, 0.10d, 0.20d, 0.10d)]);
+        TrackedResultBox textBefore = Assert.Single(
+            textTracker.Update([Observation("BEFORE", 0.10d, 0.10d, 0.20d, 0.10d)]));
         TrackedResultBox changed = Assert.Single(
-            textTracker.Update([Observation("AFTER", 0.10d, 0.10d, 0.20d, 0.10d)]),
-            result => result.Text == "AFTER");
+            textTracker.Update([Observation("AFTER", 0.10d, 0.10d, 0.20d, 0.10d)]));
+        Assert.Equal(textBefore.Id, changed.Id);
+        Assert.Equal("AFTER", changed.Text);
         Assert.Equal(0.10d, changed.X, 10);
     }
 
