@@ -47,9 +47,9 @@ Plan: [release-3-shell-sync.md](release-3-shell-sync.md)
 
 ## Cross-release constraints
 
-- [ ] No T032 execution or completion claim.
-- [ ] No worktree, push, tag or release publication without explicit user approval.
-- [ ] TDD RED evidence before each production change; skipped environment tests are never counted as passes.
-- [ ] Public API/docs and VI/EN strings updated with behavior.
-- [ ] Generated frontend assets rebuilt when source CSS/TS/JS changes.
-- [ ] Unrelated untracked documents remain untouched.
+- [x] No T032 execution or completion claim.
+- [x] No worktree, push, tag or release publication without explicit user approval.
+- [x] TDD RED evidence before each production change; skipped environment tests are never counted as passes.
+- [x] Public API/docs and VI/EN strings updated with behavior.
+- [x] Generated frontend assets rebuilt when source CSS/TS/JS changes.
+- [x] Unrelated untracked documents remain untouched.
