@@ -556,6 +556,80 @@ public class UiHomeContractTests
         Assert.Null(persisted.SourceHwnd);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HomeAndFloatingMenu_StaleSnapshotReplacementFailure_KeepsNewerSource(bool hookConsent)
+    {
+        await using var fx = new HomeTestHarness();
+        SourceSelection committed = new(false, 0, null);
+        fx.Pipeline.SetPhase(PipelineRuntimePhase.Ready, committed);
+        Home home = await fx.RenderHomeAsync();
+        AppSettings stale = fx.Settings.Load();
+        if (hookConsent)
+            await SelectGameAsync(fx, home);
+        else
+        {
+            await fx.SetFieldAsync(home, "_sourceKind", "window");
+            await fx.SetFieldAsync(home, "_windowHwnd", "0x10");
+        }
+
+        SourceSelection newer = new(false, 1, null);
+        SourceSelection homeSelection = hookConsent
+            ? new SourceSelection(true, 0, "0x10", UseHook: true, ProcessId: 42)
+            : new SourceSelection(true, 0, "0x10");
+        fx.Pipeline.ReplaceRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Pipeline.FailReplacement = homeSelection;
+
+        FakeMenuHost menuHost = new();
+        PreviewState preview = new();
+        OverlayState overlay = new();
+        using RunStats stats = new(preview, overlay, fx.Pipeline, now: () => 0);
+        using FloatingMenuService menu = new(
+            fx.Settings,
+            fx.SourceSelections,
+            fx.Overlay,
+            fx.Pipeline,
+            menuHost,
+            new AppNotifier(
+                new ToastService(),
+                new FakeTray(),
+                windowVisible: () => false,
+                windowIsForeground: () => false,
+                NullLogger<AppNotifier>.Instance),
+            stats,
+            fx.Localization,
+            NullLogger<FloatingMenuService>.Instance);
+        Task menuTask = menu.SelectSourceAsync(new SourceItem(true, 1, "Màn hình 2", null));
+        Assert.Equal(1, fx.Pipeline.ReplaceCalls);
+        Assert.Equal(newer, fx.Pipeline.LastAttemptedSource);
+
+        StaleReadSettingsStore staleStore = new(fx.Settings, stale) { StaleReads = true };
+        SettingsModalContract.SetInjected<IAppSettingsStore>(home, staleStore);
+        Task homeTask = await fx.InvokeHomeDetachedAsync(
+            home,
+            hookConsent ? "AllowHookConsentAsync" : "ApplySourceSelectionAsync");
+        Assert.False(homeTask.IsCompleted);
+
+        staleStore.StaleReads = false;
+        fx.Pipeline.ReplaceRelease.TrySetResult();
+        await menuTask;
+        await homeTask;
+
+        Assert.Equal([newer, homeSelection], fx.Pipeline.ReplacementCalls);
+        Assert.Equal(newer, fx.Pipeline.ActiveSource);
+        Assert.Equal(newer, fx.Pipeline.LastSource);
+        AppSettings persisted = fx.Settings.Load();
+        Assert.False(persisted.SourceUseWindow);
+        Assert.Equal(1, persisted.SourceMonitor);
+        Assert.Null(persisted.SourceHwnd);
+        Assert.Equal("screen", await fx.GetFieldAsync<string>(home, "_sourceKind"));
+        Assert.Equal("1", await fx.GetFieldAsync<string>(home, "_monitorId"));
+        Assert.Equal(string.Empty, await fx.GetFieldAsync<string>(home, "_windowHwnd"));
+        string? error = await fx.GetFieldAsync<string?>(home, "_pipelineError");
+        Assert.Contains("home replacement failed", error, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Home_GameSourceReplacement_InspectsBeforePersistAndReplace()
     {
@@ -1053,6 +1127,17 @@ public class UiHomeContractTests
                 if (method.Invoke(home, args) is Task task) await task;
             });
 
+        public async Task<Task> InvokeHomeDetachedAsync(Home home, string name)
+        {
+            object? result = await Renderer.Dispatcher.InvokeAsync(() =>
+            {
+                MethodInfo method = typeof(Home).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?? throw new MissingMethodException(typeof(Home).Name, name);
+                return method.Invoke(home, Array.Empty<object?>());
+            });
+            return (Task)result!;
+        }
+
         public Task SetFieldAsync<T>(Home home, string name, T value) =>
             Renderer.Dispatcher.InvokeAsync(() => typeof(Home)
                 .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -1106,6 +1191,7 @@ public class UiHomeContractTests
         public SourceSelection? LastSource { get; private set; }
         public SourceSelection? LastAttemptedSource { get; private set; }
         public bool FailNextReplace { get; set; }
+        public SourceSelection? FailReplacement { get; set; }
         public TaskCompletionSource? ReplaceStarted { get; set; }
         public TaskCompletionSource? ReplaceRelease { get; set; }
         public int StartCalls { get; private set; }
@@ -1194,6 +1280,8 @@ public class UiHomeContractTests
                 ReplaceStarted?.TrySetResult();
                 if (call == 2) SecondReplaceStarted?.TrySetResult(source);
                 if (ReplaceRelease is { } release) await release.Task;
+                if (FailReplacement is { } failure && source == failure)
+                    throw new InvalidOperationException("home replacement failed");
                 if (FailNextReplace)
                 {
                     FailNextReplace = false;
@@ -1338,6 +1426,21 @@ public class UiHomeContractTests
         public bool SkippedForSession { get; set; }
         public event Action? Changed;
         public void Publish() => Changed?.Invoke();
+    }
+
+    private sealed class StaleReadSettingsStore(IAppSettingsStore inner, AppSettings stale) : IAppSettingsStore
+    {
+        public bool StaleReads { get; set; }
+
+        public event Action? Changed
+        {
+            add => inner.Changed += value;
+            remove => inner.Changed -= value;
+        }
+
+        public AppSettings Load() => StaleReads ? stale : inner.Load();
+
+        public AppSettings Update(Func<AppSettings, AppSettings> update) => inner.Update(update);
     }
 
     private sealed class FakeMenuHost : IMenuWindowHost

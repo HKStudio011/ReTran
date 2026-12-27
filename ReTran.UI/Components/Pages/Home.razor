@@ -578,11 +578,11 @@
         }
 
         SourceSelection requested = BuildSelection();
-        AppSettings snapshot = SettingsStore.Load();
         if (!HasCoreSession)
         {
             await SourceSelections.RunExclusiveAsync(async () =>
             {
+                AppSettings snapshot = SettingsStore.Load();
                 if (!PersistSelection(requested))
                 {
                     ApplyPersistedSource(snapshot);
@@ -594,6 +594,7 @@
 
         bool persisted = false;
         bool rollbackFailed = false;
+        AppSettings? snapshot = null;
         await RunActionAsync(async () =>
         {
             _replacingSource = true;
@@ -614,6 +615,8 @@
                         }
                         written = HookSelection(consent.Identity);
                     }
+                    // Capture only after this operation owns the coordinator, immediately before its write.
+                    snapshot = SettingsStore.Load();
                     if (!PersistSelection(written))
                     {
                         RestoreCommittedSource(snapshot);
@@ -639,7 +642,7 @@
         }
     }
 
-    private void RestoreCommittedSource(AppSettings snapshot)
+    private void RestoreCommittedSource(AppSettings? snapshot)
     {
         if (Pipeline.Runtime.ActiveSource is { } active)
         {
@@ -647,11 +650,11 @@
             return;
         }
 
-        ApplyPersistedSource(snapshot);
+        ApplyPersistedSource(snapshot ?? SettingsStore.Load());
     }
 
     private bool ReconcileFailedSourceReplacement(
-        AppSettings snapshot,
+        AppSettings? snapshot,
         SourceSelection written,
         bool persisted,
         Exception exception)
@@ -669,7 +672,8 @@
         {
             try
             {
-                rollbackFailed = RestoreSourceSettings(snapshot, written)
+                // persisted is only set after the exclusive-section baseline was captured.
+                rollbackFailed = RestoreSourceSettings(snapshot!, written)
                     == SourceSelectionRestoreResult.Failed;
             }
             catch (Exception)
@@ -753,9 +757,9 @@
     {
         if (_pendingHookConsent is not { } consent) return;
         SourceSelection? replacement = _pendingHookReplacement;
-        AppSettings snapshot = SettingsStore.Load();
         bool persisted = false;
         bool rollbackFailed = false;
+        AppSettings? snapshot = null;
         await RunActionAsync(async () =>
         {
             // Chỉ callback khẳng định của dialog mới được ghi consent; inspected identity là nguồn đã kiểm tra duy nhất.
@@ -771,6 +775,8 @@
                     await SourceSelections.RunExclusiveAsync(async () =>
                     {
                         ApplySourceSelection(selection);
+                        // Capture only after this operation owns the coordinator, immediately before its write.
+                        snapshot = SettingsStore.Load();
                         if (!PersistSelection(selection))
                         {
                             RestoreCommittedSource(snapshot);
