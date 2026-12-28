@@ -3,9 +3,11 @@ using System.Text.Json.Nodes;
 using ReTran.Core.Capture;
 using ReTran.Core.Capture.Hook;
 using ReTran.Core.Cli;
+using ReTran.Core.Config;
 using ReTran.Core.JsonRpc;
 using ReTran.Core.Llm;
 using ReTran.Core.Ocr;
+using ReTran.Core.Ocr.Onnx;
 using ReTran.Core.OcrClient;
 using ReTran.Core.Serve;
 using ReTran.Core.Translate;
@@ -59,6 +61,78 @@ public static class Program
         });
     }
 
+    /// <summary>
+    /// Builds the OCR RPC peer for the configured engine: the in-process ONNX adapter when
+    /// <c>ocrEngine</c> is "onnx" (case-insensitive), otherwise the Python sidecar using the
+    /// pre-existing spawn logic unchanged.
+    /// Tạo peer RPC OCR cho engine đã cấu hình: adapter ONNX trong tiến trình khi <c>ocrEngine</c>
+    /// là "onnx" (không phân biệt hoa thường), ngược lại sidecar Python giữ nguyên logic spawn cũ.
+    /// </summary>
+    /// <param name="config">Core configuration carrying the engine choice and model settings.
+    /// Cấu hình lõi mang lựa chọn engine và cấu hình model.</param>
+    /// <param name="ocrShmName">OCR shared-memory section name for the in-process engine;
+    /// <see langword="null"/> uses <see cref="OcrShm.Name"/>, the same section the sidecar path
+    /// uses. Tên vùng shared memory OCR cho engine trong tiến trình; <see langword="null"/> dùng
+    /// <see cref="OcrShm.Name"/>, cùng vùng mà đường sidecar sử dụng.</param>
+    /// <param name="repoRoot">Repo root override for the sidecar path (tests);
+    /// <see langword="null"/> resolves it via <see cref="OcrBootstrap.FindRepoRoot"/>. Gốc repo
+    /// ghi đè cho đường sidecar (test); <see langword="null"/> tự phân giải qua
+    /// <see cref="OcrBootstrap.FindRepoRoot"/>.</param>
+    /// <returns>The peer, or <see langword="null"/> when the sidecar engine is selected but no
+    /// usable Python interpreter exists or the spawn fails. Peer, hoặc <see langword="null"/> khi
+    /// chọn sidecar nhưng không có Python dùng được hoặc spawn thất bại.</returns>
+    public static ISidecarRpc? BuildOcrRpc(CoreConfig config, string? ocrShmName = null, string? repoRoot = null)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        if (string.Equals(config.OcrEngine, "onnx", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.Error.WriteLine("ocr engine: onnx");
+            return new InProcessOcrRpc(new OnnxModelManager(DefaultOnnxModelsDir(config)), ocrShmName: ocrShmName);
+        }
+
+        Console.Error.WriteLine("ocr engine: sidecar");
+        string? root = repoRoot ?? OcrBootstrap.FindRepoRoot();
+        if (root is null) return null;
+        string? python = OcrBootstrap.ResolvePythonExe(config, root);
+        if (python is null) return null;
+        try
+        {
+            // StartAsync is internally synchronous (Process.Start + Task.FromResult), so blocking
+            // here preserves the serve-startup behavior with a synchronous factory signature.
+            // StartAsync bản thân đồng bộ (Process.Start + Task.FromResult) nên chặn ở đây giữ
+            // nguyên hành vi khởi động serve với chữ ký factory đồng bộ.
+            return SidecarProcess.StartAsync(python, root, CancellationToken.None).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"sidecar spawn failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// ONNX model directory for the config: the configured value when set, else the default cache
+    /// location. Thư mục model ONNX cho cấu hình: giá trị đã cấu hình khi có, không thì vị trí
+    /// cache mặc định.
+    /// </summary>
+    /// <remarks>
+    /// The default mirrors <c>model_cache_dir()</c> in ReTran.OCR/src/retran_core/ocr/models.py:
+    /// <c>PADDLE_PDX_CACHE_HOME</c> when set (non-empty), else <c>%LOCALAPPDATA%\ReTran\models</c>;
+    /// ONNX models live in the <c>official_onnx</c> subdirectory.
+    /// Mặc định mô phỏng <c>model_cache_dir()</c> trong ReTran.OCR/src/retran_core/ocr/models.py:
+    /// <c>PADDLE_PDX_CACHE_HOME</c> khi được đặt (khác rỗng), không thì
+    /// <c>%LOCALAPPDATA%\ReTran\models</c>; model ONNX nằm trong thư mục con <c>official_onnx</c>.
+    /// </remarks>
+    private static string DefaultOnnxModelsDir(CoreConfig config)
+    {
+        if (config.OnnxModelsDir is { Length: > 0 } configured) return configured;
+        string env = Environment.GetEnvironmentVariable("PADDLE_PDX_CACHE_HOME") ?? string.Empty;
+        string root = env.Length > 0
+            ? env
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ReTran", "models");
+        return Path.Combine(root, "official_onnx");
+    }
+
     /// <summary>Runs the long-running JSON-RPC peer on stdio (spawns the OCR sidecar when possible).</summary>
     private static async Task<int> RunServeAsync()
     {
@@ -71,17 +145,8 @@ public static class Program
         server.Register("hook.authorize", p => hookSessions.AuthorizeAsync(p, CancellationToken.None));
         server.Register("hook.revoke", p => hookSessions.RevokeAsync(p, CancellationToken.None));
 
-        SidecarProcess? rpc = null;
-        string? repoRoot = OcrBootstrap.FindRepoRoot();
-        if (repoRoot is not null)
-        {
-            string? python = OcrBootstrap.ResolvePythonExe(Config.CoreConfig.LoadFrom(Config.CoreConfig.DefaultPath), repoRoot);
-            if (python is not null)
-            {
-                try { rpc = await SidecarProcess.StartAsync(python, repoRoot, CancellationToken.None); }
-                catch (Exception ex) { Console.Error.WriteLine($"sidecar spawn failed: {ex.Message}"); }
-            }
-        }
+        Config.CoreConfig config = Config.CoreConfig.LoadFrom(Config.CoreConfig.DefaultPath);
+        ISidecarRpc? rpc = BuildOcrRpc(config);
         // No eager warmup here: warming with a dummy spot before any pair is chosen would
         // make the engine auto-download models (spec C10). PipelineHost.StartAsync fires
         // the warmup after a successful core.start (and its ocr.models.set) instead.
@@ -92,7 +157,6 @@ public static class Program
 
         var registry = new TranslatorRegistry();
         registry.Register(new GoogleWebTranslator());
-        Config.CoreConfig config = Config.CoreConfig.LoadFrom(Config.CoreConfig.DefaultPath);
 
         // LLM provider (spec 2026-11-14): the managers live in Core — the setup wizard and the
         // Settings UI drive them through the llm.* RPCs; one lazy llama-server serves the active
@@ -191,7 +255,10 @@ public static class Program
         await server.RunAsync(transport, CancellationToken.None);
         await host.DisposeAsync(); // stop the pipeline while the sidecar is still alive
         llmServers.Stop();
-        if (rpc is not null) await rpc.DisposeAsync();
+        // SidecarProcess is IAsyncDisposable; the in-process ONNX adapter is IDisposable.
+        // SidecarProcess là IAsyncDisposable; adapter ONNX trong tiến trình là IDisposable.
+        if (rpc is SidecarProcess sidecar) await sidecar.DisposeAsync();
+        else (rpc as IDisposable)?.Dispose();
         return 0;
     }
 }
