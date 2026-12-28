@@ -1,0 +1,11 @@
+kind,stage,ep,frame,avg_ms,p50_ms,min_ms,max_ms,boxes_avg,boxes_drawn,lines_matched,lines_nonempty,lines_exact,alloc_mb_per_frame,ram_private_mb,ram_ws_mb,ram_peak_mb,note
+ram,baseline,,,,,,,,,,,,,61.8,89.8,89.8,"after frame render, no sessions"
+latency,,cpu,main1080,3589.2,3569.2,3250.9,4201.9,12.0,12,12,12,11,39.90,,,,
+latency,,cpu,main1440,3434.7,3373.7,3103.5,4011.7,12.0,12,12,12,11,39.69,,,,
+latency,,cpu,smalltext,2327.1,2266.9,2068.6,2676.0,6.0,6,6,6,3,21.05,,,,
+ram,cpu_pair,,,,,,,,,,,,,622.7,441.7,585.5,one det+rec session pair on CPU EP
+latency,,dml,main1080,253.0,254.4,242.6,267.5,12.0,12,12,12,11,39.90,,,,
+latency,,dml,main1440,240.7,241.0,238.2,244.9,12.0,12,12,12,11,39.69,,,,
+latency,,dml,smalltext,154.7,155.0,150.7,156.9,6.0,6,6,6,3,21.05,,,,
+ram,dml_both,,,,,,,,,,,,,1251.3,835.4,888.0,CPU pair + DML pair held (upper bound; spike reference: 4 sessions = 265 MB)
+parity,,cpu_vs_dml,smalltext,,,,,,,,,,,,,,exact=6/6 lines

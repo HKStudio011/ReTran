@@ -127,3 +127,15 @@ Throwaway console (ONNX Runtime 1.24.4, DirectML package, net11.0) chạy thật
 - **RAM process (Release, private bytes):** sau khi load 4 session (det DML + rec DML + det CPU + rec CPU) = **265 MB**; sau khi dispose = 290 MB (baseline). Production chỉ giữ 1 cặp session trên 1 EP → dự kiến dưới 265 MB, đạt mục tiêu < 500 MB. VRAM chưa đo trực tiếp (weights det 9,9 MB + rec 21,2 MB + activation — rất xa mức 1 GB).
 - **DirectML:** load + chạy OK không cần driver đặc biệt; warning "some nodes assigned to CPU" (shape ops) — vô hại. CPU EP hoạt động nhưng quá chậm cho det full-frame ở mức 3 fps.
 - **Go/No-go: GO.** det+rec = ~29 ms/khung trên DirectML (~34 fps tiềm năng, budget 3 fps), RAM private 265 MB ngay cả khi giữ 4 session, không cần sidecar Python. Điều kiện: dùng DirectML EP (Windows in-box), parse yml bằng YAML parser thật để lấy dict + thresh.
+
+## Benchmark kết quả — Task 11 (2026-12-29)
+
+Model ONNX chính thức v6 small (det `inference.onnx` 9.880.512 B + rec 21.159.378 B — **cùng byte với spike**, size xác minh khi staged cho bench) được bench in-process qua `Tools/Perf/onnxocrbench` (Release; CPU EP vs DirectML EP; frame synthetic 12 dòng width 52–712 px @ 1080p/1440p + frame chữ nhỏ 16–20 px):
+
+- **Latency (warm 3 + đo 10):** DML p50 **241–275 ms/khung** (frame 12 box; ~3,6–4,1 fps khi máy tương đối rảnh; 377,6 ms dưới tải nền cao — đạt biên budget ~3 fps); CPU EP **2,3–3,6 s/khung** (chỉ fallback). Số ~29 ms của spike là 1 box hẹp; với 12 box (2 batch rec, crop tới ~690 px) số thực là 240–380 ms.
+- **RAM (psapi live, sau full GC, steady-state sau 39 inference):** 1 cặp CPU private **622,7** / WS **441,7 MB**; 1 cặp DML private **1034,2** / WS **564,4 MB**. Dự kiến "dưới 265 MB với 4 session" của spike là **optimistic** (đo ngay sau load, trước khi arena inference phình; hơn nữa `Process.PrivateMemorySize64` bị cache — phải đọc psapi). **Chưa đạt mục tiêu <500 MB** — open item tối ưu arena/allocator ORT/DML.
+- **Batch padding (carry Task 6 review #1):** 12/12 box tìm được, 12/12 non-empty, 11/12 exact trên cả hai EP; box ngắn nhất 52 px zero-pad lên 712 px vẫn decode exact → **zero-padding đúng**.
+- **Small text (carry #5):** parity CPU ≡ DML **6/6** nhưng chỉ **3/6 exact** so với reference Paddle (bilinear) **5/6** trên cùng frame — nearest-neighbor resize det làm giảm chất lượng rec chữ 16–20 px. Hạn chế thật, ghi nhận cho việc bilinear resize tương lai (không phải lỗi EP).
+- **GC pressure (carry #2):** **39,9 MB/frame** managed @1080p/12 box — giống hệt trên cả hai EP (allocation nằm ở pre/post-process managed: `PrepareDetInput`, `detOut.ToArray`, batch fill, `recOut.ToArray`) — baseline đối chiếu sau tối ưu.
+
+Bảng đầy đủ + điều kiện đo + lệnh reproduce: `Docs/performance.md` §ONNX-OCR. CSV chính thức: `Tools/Perf/data/onnxocrbench_t11_20261229_050822.csv` (cả 2 EP) + `onnxocrbench_t11dml_20261229_051057.csv` (RAM cặp DML sạch). Cross-check Paddle chạy đường CPU (`device=cpu`, Paddle#77340) vì đường GPU sidecar bị chặn `cudnn64_9.dll` error 126 từ 2026-11-23.
