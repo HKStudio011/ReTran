@@ -56,6 +56,13 @@ public sealed class OnnxModelManager
     }
 
     /// <summary>
+    /// Root directory this manager reads and writes model files under — the directory an engine
+    /// is pointed at as its <c>modelsDir</c>. Thư mục gốc nơi manager này đọc/ghi file model —
+    /// thư mục engine nhận làm <c>modelsDir</c>.
+    /// </summary>
+    public string ModelsDir => _modelsDir;
+
+    /// <summary>
     /// Returns every catalog entry with filesystem-derived state, in catalog order, plus the active
     /// pair. Trả về mọi mục catalog kèm trạng thái suy từ filesystem, theo thứ tự catalog, cùng cặp
     /// đang hoạt động.
