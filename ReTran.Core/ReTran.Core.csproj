@@ -14,6 +14,11 @@
          offset polygon mà pipeline DBPostProcess tham chiếu dùng (qua pyclipper). -->
     <PackageReference Include="Clipper2" Version="2.0.0" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.0" />
+    <!-- In-process ONNX OCR engine (Task 6): 1.24.4 is the latest stable and the version the
+         Task 0 spike verified on .NET; the DirectML EP ships inside this package. -->
+    <!-- Engine ONNX in-process (Task 6): 1.24.4 là bản stable mới nhất và là version spike
+         Task 0 đã xác minh trên .NET; gói này kèm theo DirectML EP. -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
     <PackageReference Include="System.Drawing.Common" Version="10.0.0" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
     <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
