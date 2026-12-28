@@ -43,8 +43,14 @@ public sealed record WindowInfo(string Hwnd, string Title, string Process);
 /// <param name="SizeMb">Published model size in megabytes. Dung lượng model công bố (MB).</param>
 /// <param name="Installed">Whether the model files are present in the cache. File model có sẵn trong cache hay không.</param>
 /// <param name="InUse">Whether the model is part of the sidecar's active pair. Model có nằm trong cặp đang dùng của sidecar hay không.</param>
+/// <param name="SourceUrl">Canonical model page URL, or <see langword="null"/> when the catalog entry
+/// does not carry one (sidecar entries lack this key). URL trang model chính thống, hoặc
+/// <see langword="null"/> khi mục catalog không có (entry sidecar không có key này).</param>
+/// <param name="License">Model license identifier, or <see langword="null"/> when the catalog entry
+/// does not carry one. Mã giấy phép model, hoặc <see langword="null"/> khi mục catalog không có.</param>
 public sealed record OcrModelInfo(
-    string Name, string Kind, IReadOnlyList<string> Langs, double SizeMb, bool Installed, bool InUse)
+    string Name, string Kind, IReadOnlyList<string> Langs, double SizeMb, bool Installed, bool InUse,
+    string? SourceUrl = null, string? License = null)
 {
     /// <summary>
     /// In-flight download progress; <see langword="null"/> unless a download is running and

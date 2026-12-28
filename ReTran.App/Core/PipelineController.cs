@@ -1532,7 +1532,9 @@ public sealed class PipelineController : IPipelineControl, IPipelineUi
                     langs,
                     ReadDouble(model, "sizeMb"),
                     ReadBool(model, "installed"),
-                    ReadBool(model, "inUse"))
+                    ReadBool(model, "inUse"),
+                    ReadNullableString(model, "sourceUrl"),
+                    ReadNullableString(model, "license"))
                 {
                     Progress = ReadProgress(model),
                     Downloading = ReadBool(model, "downloading"),

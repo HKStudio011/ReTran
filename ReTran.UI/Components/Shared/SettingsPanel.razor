@@ -292,6 +292,20 @@
                             <td style="padding: 6px 8px 6px 0; vertical-align: top;">
                                 <div class="rt-mono">@m.Name</div>
                                 <div class="rt-hint">@OcrMetaText(m)</div>
+                                @* Nguồn + license (chỉ entry ONNX có; sidecar thiếu 2 key → null → ẩn dòng này). *@
+                                @if (!string.IsNullOrWhiteSpace(m.License) || !string.IsNullOrWhiteSpace(m.SourceUrl))
+                                {
+                                    <div class="rt-hint">
+                                        @if (!string.IsNullOrWhiteSpace(m.SourceUrl))
+                                        {
+                                            <a href="@m.SourceUrl" target="_blank" rel="noopener noreferrer" title="@m.SourceUrl" style="color: var(--rt-data);">@(string.IsNullOrWhiteSpace(m.License) ? m.SourceUrl : m.License)</a>
+                                        }
+                                        else
+                                        {
+                                            <span>@m.License</span>
+                                        }
+                                    </div>
+                                }
                             </td>
                             <td style="padding: 6px 8px; vertical-align: top;">
                                 @if (m.Downloading)

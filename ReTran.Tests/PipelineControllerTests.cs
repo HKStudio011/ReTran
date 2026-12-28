@@ -872,6 +872,47 @@ public class PipelineControllerTests : IDisposable
     }
 
     [Fact]
+    public async Task ListOcrModels_ParsesSourceUrlAndLicense_OrNullWhenAbsent()
+    {
+        // Entry ONNX có sourceUrl+license; entry sidecar không có 2 key; entry có key null —
+        // thiếu key hoặc giá trị null đều cho null, không throw.
+        var peer = new FakeCorePeer { IsStarted = true };
+        peer.Reply = method => method == "ocr.models.list"
+            ? JsonNode.Parse("""
+                {
+                  "catalog": [
+                    {
+                      "name": "onnx_det", "kind": "det", "langs": ["en"], "sizeMb": 1.9,
+                      "installed": true, "inUse": true,
+                      "sourceUrl": "https://huggingface.co/example/onnx-det", "license": "Apache-2.0"
+                    },
+                    {
+                      "name": "sidecar_rec", "kind": "rec", "langs": ["vi"], "sizeMb": 4.4,
+                      "installed": false, "inUse": false
+                    },
+                    {
+                      "name": "null_rec", "kind": "rec", "langs": [], "sizeMb": 1.0,
+                      "installed": false, "inUse": false,
+                      "sourceUrl": null, "license": null
+                    }
+                  ]
+                }
+                """)
+            : null;
+        PipelineController controller = CreateController(peer, new OverlayState());
+
+        IReadOnlyList<OcrModelInfo> models = await controller.ListOcrModelsAsync(CancellationToken.None);
+
+        Assert.Equal(3, models.Count);
+        Assert.Equal("https://huggingface.co/example/onnx-det", models[0].SourceUrl);
+        Assert.Equal("Apache-2.0", models[0].License);
+        Assert.Null(models[1].SourceUrl);
+        Assert.Null(models[1].License);
+        Assert.Null(models[2].SourceUrl);
+        Assert.Null(models[2].License);
+    }
+
+    [Fact]
     public async Task ListOcrModels_EmptyOrMalformedReply_YieldsEmptyList()
     {
         var peer = new FakeCorePeer { IsStarted = true };
