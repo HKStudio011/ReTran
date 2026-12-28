@@ -12,6 +12,9 @@
     <PackageReference Include="System.Drawing.Common" Version="10.0.0" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
     <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+    <!-- inference.yml carries an 18.7k-entry character_dict with YAML quotes/escapes — a real parser, not hand-rolled (Task 0 spike conclusion). -->
+    <!-- inference.yml chứa character_dict ~18,7k entry có quote/escape YAML — cần parser thật, không parse tay (kết luận spike Task 0). -->
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
   <ItemGroup>
     <!-- BoxAnnotationStyle is internal (rendering detail); tests exercise the fitter directly. -->
