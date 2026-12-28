@@ -57,7 +57,7 @@
 - Produces:
   - `CoreConfig.OcrEngine : string` (default `"sidecar"`; giá trị hợp lệ `"sidecar"|"onnx"`), `CoreConfig.OnnxModelsDir : string?` (null = default `<modelsRoot>/official_onnx`).
   - `OnnxModelSpec(string Name, string Kind, IReadOnlyList<string> Langs, float SizeMb, string HfRepo, string License, string SourceUrl)` (record).
-  - `static class OnnxModelCatalog { IReadOnlyList<OnnxModelSpec> Models; OnnxModelSpec? Spec(string name); (string det, string rec) Recommended(string src); }` — 16 model (bỏ `chinese_cht_PP-OCRv3_mobile_rec`), routing port từ `ReTran.OCR/src/retran_core/ocr/catalog.py` (v6 default; legacy fallback theo `Langs`; det luôn `PP-OCRv6_small_det`).
+  - `static class OnnxModelCatalog { IReadOnlyList<OnnxModelSpec> Models; OnnxModelSpec? Spec(string name); (string det, string rec) Recommended(string src); }` — 15 model (bỏ `chinese_cht_PP-OCRv3_mobile_rec`; tổng catalog.py là 16, trừ v3 = 15), routing port từ `ReTran.OCR/src/retran_core/ocr/catalog.py` (v6 default; legacy fallback theo `Langs`; det luôn `PP-OCRv6_small_det`).
 
 - [ ] **Step 1:** Test fail: `OcrEngine` default `"sidecar"`; `Spec("PP-OCRv6_small_rec")` trả kind `rec` + license `Apache-2.0` + `SourceUrl` chứa `huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx`; `Recommended("ru")` → rec `cyrillic_PP-OCRv5_mobile_rec`; `Recommended("auto")` → v6 small pair; catalog không chứa `chinese_cht_PP-OCRv3_mobile_rec`.
 - [ ] **Step 2:** Chạy test, xác nhận FAIL (chưa có class).
@@ -105,12 +105,13 @@
 ### Task 4: OcrDetPostprocess (pure functions)
 
 **Files:**
+- Modify: `ReTran.Core/ReTran.Core.csproj` (NuGet `Clipper2`)
 - Create: `ReTran.Core/Ocr/Onnx/OcrDetPostprocess.cs`
 - Test: `ReTran.Tests/OcrDetPostprocessTests.cs`
 
 **Interfaces:**
 - Consumes: `InferenceConfig` (Task 3).
-- Produces: `static class OcrDetPostprocess { public static List<float[]> FindBoxes(float[] prob, int probW, int probH, int srcW, int srcH, InferenceConfig cfg); }` — prob map float [H*W], đầu ra 4 điểm `[x,y]` **pixel frame gốc** (scale ngược từ prob map), CC labeling 8-neighbors + min-area-rect (rotating calipers trên convex hull) + unclip Clipper2 + clip biên.
+- Produces: `static class OcrDetPostprocess { public static List<float[][]> FindBoxes(float[] prob, int probW, int probH, int srcW, int srcH, InferenceConfig cfg); }` — prob map float [H*W], đầu ra mỗi box là `float[4][2]` (4 điểm `[x,y]` theo thứ tự clockwise, **pixel frame gốc** — scale ngược từ prob map), CC labeling 8-neighbors + min-area-rect (rotating calipers trên convex hull) + unclip Clipper2 + clip biên. (Ruling controller: float[][] khớp `OcrSpot.Box` và handlers.py 4x2; bản plan gốc ghi `List<float[]>` là thiếu nhất quán.)
 
 - [ ] **Step 1:** Test fail với ma trận synthetic: (a) 1 vùng trắng chữ nhật → 1 box đúng góc (sai số 1px); (b) 2 vùng tách biệt → 2 box; (c) prob map toàn 0 → list rỗng; (d) prob map kích thước 1/2 frame → box scale x2 đúng; (e) box sát biên frame bị clip không âm.
 - [ ] **Step 2:** FAIL. **Step 3:** Implement (tham chiếu thuật toán `rapidocr_onnxruntime` `DBPostProcess` — port, không copy code có license không tương thích; Clipper2 cho offset polygon). Preprocess det (resize 32-multiple + normalize) là hàm private trong engine Task 6 — phần thuần ở đây chỉ postprocess.
@@ -140,7 +141,7 @@
 ### Task 6: OnnxOcrEngine facade
 
 **Files:**
-- Modify: `ReTran.Core/ReTran.Core.csproj` (NuGet `Microsoft.ML.OnnxRuntime.DirectML`, `Clipper2`)
+- Modify: `ReTran.Core/ReTran.Core.csproj` (NuGet `Microsoft.ML.OnnxRuntime.DirectML` — Clipper2 đã thêm ở Task 4)
 - Create: `ReTran.Core/Ocr/Onnx/OnnxOcrEngine.cs`
 - Test: `ReTran.Tests/OnnxOcrEngineTests.cs`
 
