@@ -36,5 +36,24 @@
     <!-- Optional staged native hook: .NET-only builds do not require Cargo. -->
     <Content Include="native\retran_hook.dll" Condition="Exists('native\retran_hook.dll')"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- VC++ 2015-2022 runtime app-local (sandbox runtime verification 2026-12-29): onnxruntime.dll
+         is built /MD, so a clean Windows without the redistributable fails NativeMethods type-init
+         ("model init failed") — including the CPU fallback. Redistributing these DLLs app-local is
+         explicitly permitted by Microsoft; keep them unmodified and add them to third-party notices.
+         Runtime VC++ 2015-2022 kèm app-local: onnxruntime.dll build /MD nên Windows sạch không có
+         redistributable sẽ fail NativeMethods type-init (kể cả CPU fallback). Microsoft cho phép
+         redistribute các DLL này app-local; giữ nguyên bản và thêm vào third-party notices. -->
+    <Content Include="native\vcrt\vcruntime140.dll" Condition="Exists('native\vcrt\vcruntime140.dll')"
+             Link="vcruntime140.dll"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="native\vcrt\vcruntime140_1.dll" Condition="Exists('native\vcrt\vcruntime140_1.dll')"
+             Link="vcruntime140_1.dll"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="native\vcrt\msvcp140.dll" Condition="Exists('native\vcrt\msvcp140.dll')"
+             Link="msvcp140.dll"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="native\vcrt\msvcp140_1.dll" Condition="Exists('native\vcrt\msvcp140_1.dll')"
+             Link="msvcp140_1.dll"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
