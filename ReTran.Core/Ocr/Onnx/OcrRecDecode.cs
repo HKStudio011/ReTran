@@ -10,28 +10,38 @@ namespace ReTran.Core.Ocr.Onnx;
 /// </summary>
 public static class OcrRecDecode
 {
-    // Hard cap on the rec input width: the nominal image_shape[2] of PP-OCRv6 rec.
+    // Nominal rec input width (image_shape[2] of PP-OCRv6 rec): the default per-crop cap and
+    // the floor of the engine's dynamic batch width (Paddle's reference starts max_wh_ratio
+    // at this nominal ratio).
     // shortcut: InferenceConfig does not parse image_shape[2] (no width field) —
     // revisit if a catalog model ships a different rec width.
-    // Cap cứng chiều rộng ảnh rec: image_shape[2] danh nghĩa của rec PP-OCRv6.
+    // Chiều rộng rec danh nghĩa (image_shape[2] của rec PP-OCRv6): cap mặc định cho từng
+    // crop và sàn của chiều rộng batch động của engine (reference Paddle bắt đầu
+    // max_wh_ratio từ ratio danh nghĩa này).
     // shortcut: InferenceConfig không parse image_shape[2] (không có field width) —
     // xem lại nếu model trong catalog dùng chiều rộng rec khác.
-    private const int MaxRecWidth = 320;
+    public const int MaxRecWidth = 320;
 
     /// <summary>
     /// Warps the source quad out of a BGRA frame into a BGR image of <paramref name="outH"/>
     /// rows via inverse-mapping + bilinear sampling (hand-rolled, no dependencies). The
     /// quad is four [x, y] pairs — topLeft, topRight, bottomRight, bottomLeft — in original
     /// frame pixels, flattened to eight floats. Output width keeps the quad's aspect:
-    /// <c>outW = round(outH * widthExtent / heightExtent)</c>, clamped to ≥ 1 and hard-capped
-    /// at 320. Source pixels are read as B, G, R (alpha dropped) and written as B, G, R —
+    /// <c>outW = round(outH * widthExtent / heightExtent)</c>, clamped to [1, <paramref name="maxOutW"/>].
+    /// The default cap 320 is the rec model's nominal width; the engine passes a larger cap
+    /// because the Paddle reference (resize_norm_img) widens the rec batch tensor to the
+    /// batch's widest crop instead of squeezing wide lines — squeezing destroys small text.
+    /// Source pixels are read as B, G, R (alpha dropped) and written as B, G, R —
     /// the BGRA→BGR channel mapping happens exactly once, here. Samples landing outside the
     /// frame are edge-clamped.
     /// Warp quad nguồn từ frame BGRA sang ảnh BGR cao <paramref name="outH"/> pixel bằng
     /// inverse-mapping + lấy mẫu bilinear (tự viết, không dependency). Quad là bốn cặp
     /// [x, y] — topLeft, topRight, bottomRight, bottomLeft — theo pixel frame gốc, dẹt thành
     /// tám float. Chiều rộng output giữ aspect của quad:
-    /// <c>outW = round(outH * widthExtent / heightExtent)</c>, clamp ≥ 1 và cap cứng 320.
+    /// <c>outW = round(outH * widthExtent / heightExtent)</c>, clamp trong
+    /// [1, <paramref name="maxOutW"/>]. Cap mặc định 320 là chiều rộng danh nghĩa của model
+    /// rec; engine truyền cap lớn hơn vì reference Paddle (resize_norm_img) mở rộng tensor
+    /// batch rec theo crop rộng nhất của batch thay vì nén dòng rộng — nén làm hỏng chữ nhỏ.
     /// Pixel nguồn đọc theo B, G, R (bỏ alpha) và ghi theo B, G, R — ánh xạ kênh BGRA→BGR
     /// diễn ra đúng một lần, tại đây. Mẫu rơi ngoài frame sẽ được clamp theo mép.
     /// </summary>
@@ -49,8 +59,12 @@ public static class OcrRecDecode
     /// </param>
     /// <param name="outH">Output height in pixels (≥ 1). Chiều cao output theo pixel (≥ 1).</param>
     /// <param name="outW">
-    /// Computed output width (aspect-preserving, clamped to [1, 320]). Chiều rộng output
-    /// tính được (giữ aspect, clamp trong [1, 320]).
+    /// Computed output width (aspect-preserving, clamped to [1, <paramref name="maxOutW"/>]).
+    /// Chiều rộng output tính được (giữ aspect, clamp trong [1, <paramref name="maxOutW"/>]).
+    /// </param>
+    /// <param name="maxOutW">
+    /// Upper bound for the output width (≥ 1); defaults to the nominal rec width 320.
+    /// Chặn trên cho chiều rộng output (≥ 1); mặc định là chiều rộng rec danh nghĩa 320.
     /// </param>
     /// <returns>A BGR image of <c>outH * outW * 3</c> bytes, row-major.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="quad"/> is null.</exception>
@@ -65,12 +79,14 @@ public static class OcrRecDecode
     /// than 1. <paramref name="srcW"/>, <paramref name="srcH"/> hoặc <paramref name="outH"/>
     /// nhỏ hơn 1.
     /// </exception>
-    public static byte[] CropWarp(ReadOnlySpan<byte> bgra, int srcW, int srcH, float[] quad, int outH, out int outW)
+    public static byte[] CropWarp(
+        ReadOnlySpan<byte> bgra, int srcW, int srcH, float[] quad, int outH, out int outW, int maxOutW = MaxRecWidth)
     {
         ArgumentNullException.ThrowIfNull(quad);
         ArgumentOutOfRangeException.ThrowIfLessThan(srcW, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(srcH, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(outH, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxOutW, 1);
         if (quad.Length != 8)
         {
             throw new ArgumentException(
@@ -90,12 +106,14 @@ public static class OcrRecDecode
         double widthExtent = maxX - minX;
         double heightExtent = maxY - minY;
 
-        // Aspect-preserving width, hard-capped at the rec model's nominal width.
-        // Chiều rộng giữ aspect, cap cứng theo chiều rộng danh nghĩa của model rec.
+        // Aspect-preserving width, capped by maxOutW (nominal rec width by default; the
+        // engine passes a generous cap — see the summary for the Paddle-parity reason).
+        // Chiều rộng giữ aspect, cap bởi maxOutW (mặc định là chiều rộng rec danh nghĩa;
+        // engine truyền cap rộng — lý do parity Paddle xem phần summary).
         outW = widthExtent > 0 && heightExtent > 0
             ? (int)Math.Round(outH * widthExtent / heightExtent, MidpointRounding.AwayFromZero)
             : 1;
-        outW = Math.Clamp(outW, 1, MaxRecWidth);
+        outW = Math.Clamp(outW, 1, maxOutW);
 
         // Homography H mapping the unit square (0,0), (1,0), (1,1), (0,1) onto the quad
         // TL, TR, BR, BL. Solving the four correspondence constraints reduces to the 2x2

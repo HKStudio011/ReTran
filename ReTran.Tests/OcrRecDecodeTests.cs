@@ -142,6 +142,29 @@ public class OcrRecDecodeTests
     }
 
     [Fact]
+    public void CropWarp_WideQuad_RaisedCapKeepsAspect()
+    {
+        // (g) Wide rect quad 640x20 in a 640x40 frame, outH=48: uncapped outW =
+        // round(48 * 640/20) = 1536 — above the nominal 320. Default cap squeezes to 320;
+        // the raised cap the engine passes (4096) must keep the aspect (rec-cap parity
+        // with Paddle's resize_norm_img, which widens the batch instead of squeezing).
+        // (g) Rect quad rộng 640x20 trong frame 640x40, outH=48: outW không cap =
+        // round(48 * 640/20) = 1536 — vượt 320 danh nghĩa. Cap mặc định nén về 320;
+        // cap rộng engine truyền (4096) phải giữ nguyên aspect (parity rec-cap với
+        // resize_norm_img của Paddle — mở rộng batch thay vì nén).
+        const int w = 640, h = 40;
+        byte[] bgra = Frame(w, h, Pattern);
+        float[] quad = [0, 10, 640, 10, 640, 30, 0, 30];
+
+        OcrRecDecode.CropWarp(bgra, w, h, quad, outH: 48, out int squeezedW);
+        byte[] raised = OcrRecDecode.CropWarp(bgra, w, h, quad, outH: 48, out int keptW, maxOutW: 4096);
+
+        Assert.Equal(320, squeezedW);
+        Assert.Equal(1536, keptW);
+        Assert.Equal(1536 * 48 * 3, raised.Length);
+    }
+
+    [Fact]
     public void CtcDecode_FiveStepSequence_CollapsesAndScoresRetainedSteps()
     {
         // (d) 5 steps, numClasses=6, charset ["A","B"] → map: 0=blank, 1='A', 2='B',

@@ -2255,3 +2255,37 @@ uv run --frozen --project ReTran.OCR python "C:\Users\trucn\AppData\Local\Temp\o
 ```
 
 CSV chính thức: `Tools/Perf/data/onnxocrbench_t11_20261229_050822.csv` (cả 2 EP, run chính thức) và `Tools/Perf/data/onnxocrbench_t11dml_20261229_051057.csv` (RAM cặp DML). Run lỗi RAM (04:59) không commit.
+
+---
+
+## ONNX-OCR update — rec dynamic width + det bilinear (2026-12-30)
+
+### Điều gì thay đổi
+
+Hai fix parity với reference Paddle, sau khi probe từng-crop xác nhận bằng chứng (`RETRAN_REC_PROBE`, code tạm đã xoá):
+
+1. **Rec dynamic width (fix chính).** `OcrRecDecode.CropWarp` cũ nén cứng mọi crop về ≤ 320 px (`MaxRecWidth`); probe xác nhận 8/12 dòng main1080 bị nén (nặng nhất 708×37 → 320, squeeze 2,87×). Reference Paddle (`resize_norm_img` trong predict) **không bao giờ nén**: batch tensor được **mở rộng** theo `max_wh_ratio` lớn nhất của batch (`imgW = int(imgH * max_wh_ratio)`, khởi đầu từ ratio danh nghĩa 320/48), crop giữ aspect rồi pad phải. Fix: `CropWarp` nhận `maxOutW` (mặc định 320 giữ hành vi cũ cho caller khác), engine truyền cap 4096 (chỉ chống quad suy biến) + giữ sàn batch width ở 320 như reference.
+2. **Det bilinear resize.** `PrepareDetInput` đổi nearest-neighbor → bilinear pixel-center (đúng đường `INTER_LINEAR` của Paddle; frame 1:1 giữ nguyênExact nhờ mapping pixel-center). Riêng nó không cải thiện smalltext (3/6 → 3/6) nhưng sửa đúng lệch với reference, chi phí 0 — giữ lại.
+
+### Số đo sau fix (label `recdyn`, cùng máy/protocol §ONNX-OCR 2026-12-29, models tự re-download cùng byte)
+
+| EP | Frame | avg | p50 | min | max | exact |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| DML | main1080 | 342,4 | **343,8** | 315,9 | 376,8 | 11/12 |
+| DML | main1440 | 381,1 | 379,8 | 352,0 | 426,4 | 11/12 |
+| DML | smalltext | 205,7 | 201,6 | 194,3 | 231,9 | **5/6** |
+| CPU | main1080 | 1073,7 | 1068,7 | 986,1 | 1163,9 | 11/12 |
+| CPU | smalltext | 596,4 | 616,7 | 480,1 | 738,2 | 5/6 |
+
+- **Smalltext 3/6 → 5/6 exact — hết mất ký tự giữa từ** (`Pack my bx wit five ozen…` và `sphinx of black quarz,jge my vow` cũ giờ exact); đạt **parity với Paddle sidecar reference (5/6)**. Mismatch còn lại duy nhất: `HP 100 / 100` → `HP 100 /100` (thiếu 1 space — Paddle reference cũng mất space tương tự) — lỗi chính tả mức dấu câu của rec, không phải preprocessing.
+- main1080/main1440 giữ 11/12; mismatch duy nhất `HP 85 / 100` → `HP 85／ 100` (fullwidth slash) — không đổi so với t11.
+- Parity CPU vs DML: **6/6 dòng smalltext giống hệt nhau** (như t11).
+- **Latency tăng ~90–130 ms so với t11/bilinear** (DML main1080 p50 254→344 ms): rec batch tensor giờ rộng thật (dòng 712 px → crop ~920 px thay vì nén 320) + CTC seq dài hơn. Đây là giá của correctness; vẫn quanh budget ~3 fps (333 ms) — p50 344 ms hơi vượt (~3%), trong dải biến động đã ghi của t11 (254–378). Không tối ưu thêm trong đợt này.
+- RAM trong run này (`cpu_pair` private 1041,8 MB) **không so sánh được** với bảng t11 — models re-download trong run làm phình stage; số RAM chính thức vẫn là bảng §ONNX-OCR 2026-12-29, mục tiêu <500 MB vẫn FAIL (open item).
+- Alloc: main1080 95,0 MB/frame (t11: 39,9) — tăng theo batch tensor/`recOut.ToArray` rộng hơn; vẫn là ứng viên tối ưu số một khi cần.
+
+### Kết luận
+
+Nguyên nhân gốc chữ nhỏ mất ký tự đã chốt: **nén width crop rec về 320** (không phải det resize, không phải EP). Chữ cỡ 16–20 px giờ ngang parity sidecar; det bilinear là fix parity phụ. Hai mục mở từ t11 giữ nguyên: RAM <500 MB, wizard probe onnx.
+
+CSV: `Tools/Perf/data/onnxocrbench_recdyn_20261230_123446.csv`.

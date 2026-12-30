@@ -106,6 +106,14 @@ public sealed class OnnxOcrEngine : IOnnxOcrEngine
     // Các crop rec stack vào một lần session.Run — trục batch của model rec là dynamic.
     private const int RecBatchSize = 8;
 
+    // Sanity ceiling for a rec crop's aspect-preserving width: far above any real text line
+    // (a full-width 1080p subtitle at rec height 48 is ~2600). shortcut: degenerate-quad
+    // guard only — a line wider than ~85:1 aspect is still squeezed into this bound.
+    // Trần an toàn cho chiều rộng crop rec giữ aspect: vượt xa mọi dòng chữ thật (subtitle
+    // chiếm trọn 1080p ở rec cao 48 là ~2600). shortcut: chỉ chống quad suy biến — dòng
+    // rộng hơn aspect ~85:1 vẫn bị nén về trần này.
+    private const int RecMaxCropWidth = 4096;
+
     // Det input tensor name pinned by the model export contract (spike-verified).
     // Tên tensor input det theo contract export model (spike đã xác minh).
     private const string DetInputName = "x";
@@ -232,11 +240,27 @@ public sealed class OnnxOcrEngine : IOnnxOcrEngine
                     box[0][0], box[0][1], box[1][0], box[1][1],
                     box[2][0], box[2][1], box[3][0], box[3][1],
                 ];
-                byte[] crop = OcrRecDecode.CropWarp(bgra, width, height, quadFlat, recH, out int cropW);
+                // Cap far above any real line so the crop keeps its aspect: the Paddle
+                // reference (resize_norm_img) widens the rec batch tensor to the batch's
+                // widest crop instead of squeezing wide lines — squeezing destroyed small
+                // text (bench verify 2026-12-29). RecMaxCropWidth only guards degenerate
+                // quads; it is not a Paddle-parity limit.
+                // Cap vượt xa mọi dòng thật để crop giữ aspect: reference Paddle
+                // (resize_norm_img) mở rộng tensor batch rec theo crop rộng nhất của batch
+                // thay vì nén dòng rộng — nén làm hỏng chữ nhỏ (bench verify 2026-12-29).
+                // RecMaxCropWidth chỉ chống quad suy biến, không phải giới hạn parity Paddle.
+                byte[] crop = OcrRecDecode.CropWarp(
+                    bgra, width, height, quadFlat, recH, out int cropW, maxOutW: RecMaxCropWidth);
                 crops.Add((crop, cropW));
             }
 
-            int maxW = 0;
+            // Batch width = the widest crop, floored at the nominal rec width — Paddle's
+            // reference starts its dynamic max_wh_ratio at the nominal 320/48 ratio, so
+            // narrow-only batches must still pad to 320 to match it numerically.
+            // Chiều rộng batch = crop rộng nhất, giữ sàn ở chiều rộng rec danh nghĩa —
+            // reference Paddle khởi động max_wh_ratio động từ ratio danh nghĩa 320/48 nên
+            // batch toàn dòng ngắn vẫn phải pad tới 320 để khớp về mặt số học.
+            int maxW = OcrRecDecode.MaxRecWidth;
             foreach ((byte[] _, int w) in crops)
             {
                 maxW = Math.Max(maxW, w);
@@ -373,12 +397,14 @@ public sealed class OnnxOcrEngine : IOnnxOcrEngine
         return new InferenceSession(modelPath);
     }
 
-    // Nearest-neighbor resize to the largest 32-multiple box with longest side ≤ DetMaxSide
-    // (scale capped at 1 — small frames are never upscaled), then BGRA→BGR planar normalize
-    // (px/255 − mean)/std into a reused buffer.
-    // Resize nearest-neighbor về hộp bội số 32 lớn nhất với cạnh dài ≤ DetMaxSide (scale chặn
-    // ở 1 — frame nhỏ không bao giờ được up), rồi normalize BGRA→BGR planar (px/255 − mean)/std
-    // vào buffer tái sử dụng.
+    // Bilinear resize to the largest 32-multiple box with longest side ≤ DetMaxSide
+    // (scale capped at 1 — small frames are never upscaled; 1:1 frames stay identity),
+    // then BGRA→BGR planar normalize (px/255 − mean)/std into a reused buffer.
+    // Bilinear thay nearest-neighbor (runtime verify 2026-12-29): nearest làm chữ nhỏ
+    // 16–20px mất nét so với tham chiếu Paddle (INTER_LINEAR) — 3/6 exact vs 5/6.
+    // Resize bilinear về hộp bội số 32 lớn nhất với cạnh dài ≤ DetMaxSide (scale chặn
+    // ở 1 — frame nhỏ không bao giờ được up; frame 1:1 giữ nguyên), rồi normalize
+    // BGRA→BGR planar (px/255 − mean)/std vào buffer tái sử dụng.
     private (float[] Pixels, int W, int H) PrepareDetInput(
         ReadOnlySpan<byte> bgra, int width, int height, InferenceConfig cfg)
     {
@@ -394,20 +420,47 @@ public sealed class OnnxOcrEngine : IOnnxOcrEngine
         float[] mean = cfg.Mean;
         float[] std = cfg.Std;
         int plane = detW * detH;
+        float sx = (float)width / detW;
+        float sy = (float)height / detH;
         for (int y = 0; y < detH; y++)
         {
-            int srcRow = (y * height / detH) * width * 4;
+            // Pixel-center mapping ((o+0.5)*scale − 0.5) keeps 1:1 frames exact (frac 0).
+            float fy = (y + 0.5f) * sy - 0.5f;
+            int y0 = (int)MathF.Floor(fy);
+            float wy = fy - y0;
+            int y0c = Math.Clamp(y0, 0, height - 1);
+            int y1c = Math.Min(y0c + 1, height - 1);
+            int row0 = y0c * width * 4;
+            int row1 = y1c * width * 4;
             int dstRow = y * detW;
             for (int x = 0; x < detW; x++)
             {
-                int si = srcRow + (x * width / detW) * 4;
+                float fx = (x + 0.5f) * sx - 0.5f;
+                int x0 = (int)MathF.Floor(fx);
+                float wx = fx - x0;
+                int x0c = Math.Clamp(x0, 0, width - 1);
+                int x1c = Math.Min(x0c + 1, width - 1);
+                int i00 = row0 + x0c * 4;
+                int i01 = row0 + x1c * 4;
+                int i10 = row1 + x0c * 4;
+                int i11 = row1 + x1c * 4;
                 int di = dstRow + x;
-                _detPixels[di] = (bgra[si] / 255f - mean[0]) / std[0];
-                _detPixels[plane + di] = (bgra[si + 1] / 255f - mean[1]) / std[1];
-                _detPixels[2 * plane + di] = (bgra[si + 2] / 255f - mean[2]) / std[2];
+                _detPixels[di] = BilinearChannel(bgra, i00, i01, i10, i11, wx, wy, 0, mean[0], std[0]);
+                _detPixels[plane + di] = BilinearChannel(bgra, i00, i01, i10, i11, wx, wy, 1, mean[1], std[1]);
+                _detPixels[2 * plane + di] = BilinearChannel(bgra, i00, i01, i10, i11, wx, wy, 2, mean[2], std[2]);
             }
         }
 
         return (_detPixels, detW, detH);
+    }
+
+    // Bilinear sample of one BGRA channel from 4 neighbors, normalized (px/255 − mean)/std.
+    // Lấy mẫu bilinear một kênh BGRA từ 4 điểm lân cận, chuẩn hoá (px/255 − mean)/std.
+    private static float BilinearChannel(
+        ReadOnlySpan<byte> bgra, int i00, int i01, int i10, int i11, float wx, float wy, int c, float mean, float std)
+    {
+        float top = bgra[i00 + c] + (bgra[i01 + c] - bgra[i00 + c]) * wx;
+        float bottom = bgra[i10 + c] + (bgra[i11 + c] - bgra[i10 + c]) * wx;
+        return ((top + (bottom - top) * wy) / 255f - mean) / std;
     }
 }
