@@ -97,8 +97,20 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     private bool _sourceListOpen;
     private string? _errorLine;
     private IReadOnlyList<SourceItem> _sources = Array.Empty<SourceItem>();
-    private readonly Dictionary<(int W, int H), SD.Bitmap> _surfaces = new();
+    // Two alternating render surfaces per window size — the worker reads the previous one
+    // asynchronously (GetHbitmap), so a single shared surface could be drawn while read.
+    // Hai bề mặt render luân phiên cho mỗi cỡ window — worker đọc bề mặt trước đó bất đồng bộ
+    // (GetHbitmap), nên một bề mặt dùng chung có thể bị vẽ trong lúc đang đọc.
+    private readonly Dictionary<(int W, int H), SD.Bitmap[]> _surfaces = new();
+    private int _surfaceFlip;
     private AppSettings? _lastDrawnAppearance;
+    // Appearance only changes through in-app settings updates (AppSettingsService has no file
+    // watcher), so RequestRedraw reloads the file only after a Changed event or on the first
+    // draw; idle stats ticks reuse the last sanitized snapshot instead of reading settings.json.
+    // Appearance chỉ đổi qua update settings trong app (AppSettingsService không có file
+    // watcher), nên RequestRedraw chỉ đọc lại file sau event Changed hoặc lần vẽ đầu; tick
+    // thống kê nhàn rỗi tái dùng snapshot đã sanitize thay vì đọc settings.json.
+    private bool _appearanceStale = true;
     private (int W, int H) _lastDrawnContentSize;
     private bool _wallpaperDrawn;
     private (int Revision, int Width, int Height, string Glass, int Blur)? _wallpaperLoadKey;
@@ -667,7 +679,14 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     {
         try
         {
-            SetError(_L.Fmt("menu.error.quickSettingFailed", exception.Message));
+            // SetError's contract is "caller holds _gate" — every other caller does; the
+            // outer-catch path arrives from a background task without it.
+            // Contract của SetError là "caller giữ _gate" — mọi caller khác đều giữ; đường
+            // outer-catch này đến từ background task nên không giữ.
+            lock (_gate)
+            {
+                if (!_disposed) SetError(_L.Fmt("menu.error.quickSettingFailed", exception.Message));
+            }
         }
         catch (Exception reportException)
         {
@@ -952,7 +971,14 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
         lock (_gate)
         {
             if (_disposed || !_visible) return;
-            (int cx, int cy) = FloatingMenuLayout.ClampPosition(x, y, _windowW, _windowH, _workAreas);
+            // Re-query instead of trusting the Start() snapshot: a monitor plugged in after
+            // start would clamp the drag back to the old monitor forever. WorkAreasOverride
+            // (test seam) still wins. EnumDisplayMonitors is microseconds, not a hot path.
+            // Truy vấn lại thay vì tin snapshot lúc Start(): cắm monitor sau khi khởi động sẽ
+            // khiến drag bị kẹp ngược về monitor cũ mãi. WorkAreasOverride (đường test) vẫn
+            // ưu tiên. EnumDisplayMonitors tốn microgiây, không phải hot path.
+            (int cx, int cy) = FloatingMenuLayout.ClampPosition(
+                x, y, _windowW, _windowH, WorkAreasOverride ?? QueryMonitorWorkAreas());
             _posX = cx;
             _posY = cy;
             Persist(s => s with { FloatingMenuX = cx, FloatingMenuY = cy });
@@ -977,7 +1003,10 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
             _stats.Changed -= OnStatsChanged;
             _host.PanelClicked -= OnPanelClicked;
             _host.DragFinished -= OnDragFinished;
-            foreach (SD.Bitmap surface in _surfaces.Values) surface.Dispose();
+            foreach (SD.Bitmap[] pair in _surfaces.Values)
+            {
+                foreach (SD.Bitmap surface in pair) surface.Dispose();
+            }
             _surfaces.Clear();
             _wallpaperCache?.Dispose();
         }
@@ -993,7 +1022,11 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
     // và một subscriber ném lỗi trên bất kỳ nguồn nào cũng không được kéo sập vòng chạy của nguồn đó.
     private void OnRuntimeChanged() => SafeRequestRedraw("pipeline runtime change");
     private void OnPipelineLoopChanged(bool running, string? reason) => SafeRequestRedraw("pipeline loop change");
-    private void OnSettingsChanged() => SafeRequestRedraw("settings change");
+    private void OnSettingsChanged()
+    {
+        _appearanceStale = true;
+        SafeRequestRedraw("settings change");
+    }
     private void OnStatsChanged() => SafeRequestRedraw("stats change");
 
     /// <summary>
@@ -1077,7 +1110,20 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
             if (_disposed || !_visible) return;
             DateTime now = DrawClock();
             if (!force && now - _lastDrawUtc < _redrawInterval) return;
-            AppSettings appearance = AppearanceRules.SanitizeAppearance(_settings.Load());
+            AppSettings appearance;
+            if (_appearanceStale || _lastDrawnAppearance is null)
+            {
+                appearance = AppearanceRules.SanitizeAppearance(_settings.Load());
+                _appearanceStale = false;
+            }
+            else
+            {
+                // shortcut: external hand-edits of settings.json surface on the next settings
+                // event or any state change, not on unchanged idle ticks — no file watcher.
+                // shortcut: sửa settings.json từ ngoài chỉ được nhận ở event settings kế hoặc
+                // lần đổi state kế, không nhận trên tick nhàn rỗi — không có file watcher.
+                appearance = _lastDrawnAppearance;
+            }
             MenuState state = BuildState(appearance);
             var (_, _, contentW, contentH) = FloatingMenuLayout.PanelRect(state);
             bool materialChanged = _lastDrawnAppearance is null
@@ -1189,21 +1235,34 @@ public sealed class FloatingMenuService : IDisposable, IFloatingMenuControl
 
     /// <summary>
     /// The host consumes bitmaps asynchronously on its worker thread, so a per-draw bitmap would be
-    /// disposed before it was pushed (or leak if never disposed). One surface per window size is
-    /// reused for the service's lifetime; at most a few sizes exist at once, so this costs a couple
-    /// of hundred KB.
+    /// disposed before it was pushed (or leak if never disposed). Two alternating surfaces per
+    /// window size are reused for the service's lifetime — the worker may still read the previous
+    /// draw while the next one renders; at most a few sizes exist at once, so this costs a few
+    /// hundred KB.
     /// Host tiêu thụ bitmap bất đồng bộ trên worker thread, nên bitmap vẽ-mỗi-lần sẽ bị dispose trước
-    /// khi kịp đẩy (hoặc rò rỉ nếu không dispose). Một bề mặt cho mỗi cỡ window được tái sử dụng suốt
-    /// tuổi thọ service; số cỡ tồn tại cùng lúc chỉ vài cái nên chi phí chừng vài trăm KB.
+    /// khi kịp đẩy (hoặc rò rỉ nếu không dispose). Hai bề mặt luân phiên cho mỗi cỡ window được tái
+    /// sử dụng suốt tuổi thọ service — worker có thể vẫn đang đọc lần vẽ trước trong khi lần kế vẽ;
+    /// số cỡ tồn tại cùng lúc chỉ vài cái nên chi phí chừng vài trăm KB.
     /// </summary>
     private SD.Bitmap GetSurface(int w, int h) // caller holds _gate
     {
-        if (!_surfaces.TryGetValue((w, h), out var surface))
+        if (!_surfaces.TryGetValue((w, h), out var pair))
         {
-            surface = new SD.Bitmap(w, h, SDI.PixelFormat.Format32bppPArgb);
-            _surfaces[(w, h)] = surface;
+            pair =
+            [
+                new SD.Bitmap(w, h, SDI.PixelFormat.Format32bppPArgb),
+                new SD.Bitmap(w, h, SDI.PixelFormat.Format32bppPArgb),
+            ];
+            _surfaces[(w, h)] = pair;
         }
-        return surface;
+
+        // Alternate buffers so two draws in a row never touch the surface the worker may
+        // still be reading (SetError's force path / drag backlog); a third draw inside one
+        // worker lag can still collide — accepted, self-recovers as one skipped frame.
+        // Luân phiên hai buffer để hai lần vẽ liền kề không chạm bề mặt worker có thể đang
+        // đọc (đường force của SetError / backlog khi kéo); lần vẽ thứ ba trong một lag của
+        // worker vẫn có thể va nhau — chấp nhận, tự phục hồi như bỏ một frame.
+        return pair[_surfaceFlip ^= 1];
     }
 
     /// <summary>

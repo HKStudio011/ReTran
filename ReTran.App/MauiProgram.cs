@@ -269,6 +269,34 @@ namespace ReTran_App
                         .CreateLogger("ReTran.App.FloatingMenu")
                         .LogError(ex, "The floating menu failed to start on window creation; the app continues without it.");
                 }
+
+                try
+                {
+                    // Restore the persisted overlay switch: the desktop overlay is enabled only
+                    // through SetEnabled (Home switch, floating menu, tray), so without this a
+                    // restart leaves the menu switch ON and the OBS feed gated ON while the
+                    // desktop window does not exist and Home shows OFF — spec K8's one switch
+                    // answering three ways. Idempotent: SetEnabled persists back, and with the
+                    // pipeline not yet running TickAnchor keeps the window hidden until an
+                    // anchor appears.
+                    // Khôi phục công tắc lớp phủ đã lưu: overlay desktop chỉ được bật qua
+                    // SetEnabled (switch Home, menu nổi, tray), nên thiếu dòng này, sau restart
+                    // menu nổi hiện ON và feed OBS đang phát trong khi cửa sổ desktop không tồn
+                    // tại và Home hiện OFF — một công tắc spec K8 trả lời ba kiểu. Idempotent:
+                    // SetEnabled persist lại, và pipeline chưa chạy nên TickAnchor giữ cửa sổ
+                    // ẩn tới khi có anchor.
+                    if (services.GetRequiredService<AppSettingsService>().Load().OverlayOnGame)
+                    {
+                        services.GetRequiredService<OverlayWindowService>().SetEnabled(true);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    IPlatformApplication.Current?.Services?
+                        .GetService<ILoggerFactory>()?
+                        .CreateLogger("ReTran.App.Overlay")
+                        .LogError(ex, "The desktop overlay failed to restore its persisted switch; the app continues without it.");
+                }
             })));
 
             MauiApp app = builder.Build();

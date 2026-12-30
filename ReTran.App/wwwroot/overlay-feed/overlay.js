@@ -310,7 +310,11 @@
     el.style.width = (width / viewWidth * 100) + "%";
     el.style.height = (height / viewHeight * 100) + "%";
 
-    var text = box.translated ? box.translated : box.text;
+    // Match native: a blank translated ("" — empty translation cached) renders as empty, never
+    // falling back to the source text, so both surfaces skip the box the same way.
+    // Khớp native: translated rỗng ("" — bản dịch rỗng được cache) hiển thị rỗng, không fallback
+    // về text gốc, để hai bề mặt cùng bỏ box như nhau.
+    var text = box.translated == null ? "" : box.translated;
     text = text === null || typeof text === "undefined" ? "" : String(text);
     var innerWidth = Math.max(1, width);
     var innerHeight = Math.max(1, height);
