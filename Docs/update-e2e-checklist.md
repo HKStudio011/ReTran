@@ -35,6 +35,7 @@ Nguồn: spec `Docs/superpowers/specs/2026-10-14-version-update-design.md` (§ l
 |---|---|---|---|---|---|---|
 | 2026-11-26 | 0.1.0 / local `b72ec20` | chưa chạy — USER | chưa chạy live release; local clean-package PASS | chưa chạy A→B | chưa chạy trên live release | Không dùng secret/tag/push; chi tiết local ở §2.1, automated fail-closed tests PASS nhưng không thay negative E2E. |
 | 2026-12-14 | 0.4.0 / local prep | `release` + `UPDATE_SIGNING_KEY` confirmed | local clean-package + signed workflow PASS | **PASS v0.3.0 → v0.4.0** | missing-signature + tampered zip + installer recovery PASS | Release `v0.4.0` published; chi tiết local ở §2.2 và live E2E ở §2.3. |
+| 2026-12-31 | 0.7.0 | `release` + `UPDATE_SIGNING_KEY` confirmed (từ trước) | workflow `Build Release` PASS (run 52970081323, build từ `93619db`); assets verify: zip 734 entries đủ 3 exe + runtimeconfig/deps + onnxruntime/DirectML/vcruntime + hook + uv.exe + OCR payload; SHA256SUMS khớp | chưa chạy | chưa chạy | Release `v0.7.0` published; bản build đầu (run 52940017641) fail `NETSDK1152` trùng DirectML.dll → fix PR #21 (skip copy khi publish RID), xoá release+tag cũ rồi re-tag/re-publish. Live A→B (v0.6.0 → v0.7.0) + negative cases vẫn là manual của USER. |
 
 ### 2.1 Verification local Task 5 — 2026-11-26
 
