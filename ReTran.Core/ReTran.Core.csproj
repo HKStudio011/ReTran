@@ -6,6 +6,14 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+
+    <!-- The AI.DirectML package (via Microsoft.ML.OnnxRuntime.DirectML) both copies DirectML.dll
+         via its targets (Content → output root) and ships it as a RID publish native asset; with
+         -r win-x64 both land at the same relative path and NETSDK1152 fails the publish. Skip the
+         package's copies only when publishing with a RID — the native asset provides the DLL;
+         plain builds keep them so the DirectML EP still loads from bin locally. -->
+    <Microsoft_AI_DirectML_SkipLibraryCopy Condition="'$(RuntimeIdentifier)' != ''">true</Microsoft_AI_DirectML_SkipLibraryCopy>
+    <Microsoft_AI_DirectML_SkipDebugLayerCopy Condition="'$(RuntimeIdentifier)' != ''">true</Microsoft_AI_DirectML_SkipDebugLayerCopy>
   </PropertyGroup>
   <ItemGroup>
     <!-- DB unclip offsets the det quad outward (L = ratio * area / perimeter); Clipper2 is the

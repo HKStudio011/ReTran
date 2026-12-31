@@ -11,6 +11,15 @@
         <EnableDefaultCssItems>false</EnableDefaultCssItems>
         <Nullable>enable</Nullable>
 
+        <!-- The AI.DirectML package (transitive via ReTran.Core → OnnxRuntime.DirectML) both copies
+             DirectML.dll via its targets (Content → MsixContent in this MAUI project) and ships it
+             as a RID publish native asset; with -r win-x64 both land at the same relative path and
+             NETSDK1152 fails the release publish. Skip the package's copies only when publishing
+             with a RID — the native asset provides the DLL; plain builds keep them so the DirectML
+             EP still loads from bin locally. -->
+        <Microsoft_AI_DirectML_SkipLibraryCopy Condition="'$(RuntimeIdentifier)' != ''">true</Microsoft_AI_DirectML_SkipLibraryCopy>
+        <Microsoft_AI_DirectML_SkipDebugLayerCopy Condition="'$(RuntimeIdentifier)' != ''">true</Microsoft_AI_DirectML_SkipDebugLayerCopy>
+
         <!-- Enable XAML source generation for faster build times and improved performance.
              This generates C# code from XAML at compile time instead of runtime inflation.
              To disable, remove this line.
