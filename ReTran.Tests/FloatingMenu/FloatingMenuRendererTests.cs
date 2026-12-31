@@ -49,6 +49,52 @@ public class FloatingMenuRendererTests
     }
 
     [Fact]
+    public void OverlaySwitch_DisabledWhenPipelineNotRunning()
+    {
+        // Spec §7.1: the overlay control is disabled — the switch draws at 40% alpha — while the
+        // pipeline is not running (same rule as Home.razor's disabled switch). Pins the DrawSwitch
+        // enabled parameter: an always-enabled regression would leave clicks silently ignored on a
+        // live-looking switch (the review's false positive — make it impossible).
+        // Spec §7.1: control Lớp phủ bị tắt — switch vẽ alpha 40% — khi pipeline chưa chạy (cùng
+        // quy tắc switch disabled của Home.razor). Ghim tham số enabled của DrawSwitch: nếu hồi quy
+        // thành always-enabled, click sẽ bị bỏ qua im lặng trên switch nhìn sống động.
+        MenuState running = State(running: true);
+        MenuState stopped = State(running: false, phase: PipelineRuntimePhase.Stopped);
+        using Bitmap bright = Render(running);
+        using Bitmap dim = Render(stopped);
+
+        (int px, int py, _, _) = FloatingMenuLayout.PanelRect(running);
+        // Overlay row is the third row (runtime, source, overlay); the switch is 40x22 centred on
+        // the row, its right edge RowPadX=16 from the panel's right edge (renderer-private
+        // constants, duplicated here — the layout class does not expose them).
+        // Row Lớp phủ là row thứ ba (runtime, source, overlay); switch 40x22 giữa row, mép phải
+        // cách mép panel RowPadX=16 (constants renderer-private, lặp lại ở đây — layout không expose).
+        int cy = py + FloatingMenuLayout.HeaderHeight + 2 * FloatingMenuLayout.RowHeight
+            + FloatingMenuLayout.RowHeight / 2;
+        int x0 = px + FloatingMenuLayout.PanelWidth - 16 - 40 + 2;
+        int x1 = px + FloatingMenuLayout.PanelWidth - 16 - 2;
+        // The panel background is opaque, so the disabled switch stays alpha-255 — compare the
+        // pixels' colours instead: the 40%-alpha track must differ visibly from the enabled one.
+        // Nền panel opaque nên switch disabled vẫn alpha 255 — so sánh MÀU các pixel: track 40%
+        // phải khác rõ bản enabled.
+        int diffPixels = 0;
+        long maxDiff = 0;
+        for (int x = x0; x <= x1; x++)
+        {
+            for (int y = cy - 10; y <= cy + 10; y++)
+            {
+                Color a = bright.GetPixel(x, y);
+                Color b = dim.GetPixel(x, y);
+                int d = Math.Max(Math.Abs(a.R - b.R), Math.Max(Math.Abs(a.G - b.G), Math.Abs(a.B - b.B)));
+                maxDiff = Math.Max(maxDiff, d);
+                if (d > 25) diffPixels++;
+            }
+        }
+        Assert.True(diffPixels > 50 && maxDiff > 40,
+            $"disabled switch should differ from enabled in the box: maxDiff={maxDiff} diffPixels={diffPixels}");
+    }
+
+    [Fact]
     public void Resolve_Null_ReturnsPreI18nValuesVerbatim()
     {
         // The null seam must reproduce exactly what the renderer hardcoded before the i18n wiring —

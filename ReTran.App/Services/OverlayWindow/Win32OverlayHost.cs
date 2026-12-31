@@ -380,8 +380,21 @@ public sealed class Win32OverlayHost : IOverlayHost, IMenuWindowHost
             }
             if (_stopRequested) break;
 
-            _wake.WaitOne(100);
-            _wake.Reset();
+            // Dispose may time out on Join (a GDI action stuck > 5 s) and dispose the wake
+            // handle while this worker is still draining; exiting beats crashing the process
+            // at shutdown with an unhandled ObjectDisposedException.
+            // Dispose có thể timeout ở Join (một action GDI kẹt > 5 s) và dispose wake handle
+            // trong khi worker này còn đang dọn; thoát tốt hơn crash process lúc tắt app với
+            // ObjectDisposedException không ai bắt.
+            try
+            {
+                _wake.WaitOne(100);
+                _wake.Reset();
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
         }
     }
 

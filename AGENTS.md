@@ -24,10 +24,12 @@ ReTran Project/
 ├── ReTran Project.slnx        # solution: ReTran.App + ReTran.Core + ReTran.OCR pyproj (no build) + ReTran.Tests
 ├── ReTran.App/                # .NET 10 MAUI Blazor Hybrid — controller surface / UI shell
 │   ├── Components/            # Razor components (page: control /)
-│   ├── Services/              # JsInteropService, TranslationCache, OverlayWindow/
+│   ├── Services/              # JsInteropService, TranslationCache, OverlayWindow/, FloatingMenu/
 │   ├── Core/                  # CoreProcessClient, PipelineController, PreviewState, OverlayState
+│   └── wwwroot/               # static assets (overlay-feed page for OBS Browser Source)
+├── ReTran.UI/                 # Razor component library: SettingsPanel, Home, shared UI
 │   ├── vite-project/          # Vite + TypeScript + Tailwind v4 frontend → builds to ../wwwroot/build
-│   └── wwwroot/               # static assets + vite build output
+│   └── wwwroot/build/         # vite build output (served by the App WebView)
 ├── ReTran.Core/               # headless C# engine (NO UI): ReTran.Core.csproj, net10.0-windows console
 │   ├── Cli/ Config/ JsonRpc/ OcrClient/ Serve/ Capture/ Ocr/  # (flattened, no src/ split)
 │   └── Program.cs
@@ -46,7 +48,7 @@ Current state: M0 IPC backbone done (App launches Core, Core spawns sidecar, all
 | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | **C#** (.NET 10)            | App shell (MAUI Blazor Hybrid controller surface) + headless core process (`ReTran.Core`, net10.0-windows console): Windows capture interop, JSON-RPC peer, OCR sidecar client, translation orchestration, annotated-frame rendering (GDI+ JPEG); EF Core + SQLite persistence in the App (planned) | done (M0 backbone, M1 capture, App UI) |
 | **C++** (MSVC x64)          | None — the native DirectShow virtual-camera filter `ReTran.Camera.dll` was removed (2026-10-25) | removed |
-| **TypeScript / JavaScript** | UI logic in the WebView (overlay drawing, result display); built by Vite from`ReTran.App/vite-project`                                                                                                                                                       | scaffolded                                           |
+| **TypeScript / JavaScript** | UI logic in the WebView (overlay drawing, result display); built by Vite from `ReTran.UI/vite-project`                                                                                                                                                       | scaffolded                                           |
 | **HTML / CSS**              | WebView markup and styling (Tailwind v4)                                                                                                                                                                                                                       | scaffolded                                           |
 | **Python**                  | OCR sidecar (`retran-core`): long-lived PaddleOCR process spawned by the C# core, JSON-RPC over stdio (OCR frames over shared memory `Local\ReTran.Ocr.V1`); local translation models later                                                                                                                        | working (paddleocr 3.7 / PP-OCRv6, paddlepaddle-gpu cu129, warmup on serve) — in-process C# ONNX engine (`ReTran.Core/Ocr/Onnx`) also exists behind the `ocrEngine: "onnx"` flag, not the default yet |
 | **Rust**                    | Native hook DLL for exclusive fullscreen game capture (OBS-style D3D11 Present hook, injected into the game process)                                                                                                                                           | real code — cdylib + C# integration (`ReTran.Core/Capture/Hook/`), staged DLL; windowed fixture measured (T029); exclusive-fullscreen acceptance OPEN; `cargo` 1.100.1 installed |
@@ -175,7 +177,7 @@ dotnet build "ReTran Project.slnx"
 # C# — run tests (xUnit v3 / MTP runner per global.json; filter: dotnet test --project "ReTran.Tests/ReTran.Tests.csproj" -- --filter-class "TranslationCacheTests")
 dotnet test --project "ReTran.Tests/ReTran.Tests.csproj"
 
-# Frontend — from ReTran.App/vite-project (output → ../wwwroot/build)
+# Frontend — from ReTran.UI/vite-project (output → ../wwwroot/build)
 npm run dev      # watch mode
 npm run build    # tsc && vite build
 
