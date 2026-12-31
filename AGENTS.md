@@ -32,13 +32,13 @@ ReTran Project/
 │   ├── Cli/ Config/ JsonRpc/ OcrClient/ Serve/ Capture/ Ocr/  # (flattened, no src/ split)
 │   └── Program.cs
 ├── ReTran.OCR/                # Python OCR sidecar project `retran-core` — uv-managed .venv (CPython 3.13)
-│   └── hook/                  # (planned) Rust cdylib for exclusive-fullscreen game capture
+│   └── hook/                  # Rust cdylib for exclusive-fullscreen game capture — real code (see Current state)
 ├── ReTran.Tests/              # xUnit v3 test project (core + app unit tests)
 ├── Docs/                      # design notes, decisions; superpowers/specs + superpowers/plans
 └── Tools/Perf/                # script đo perf (probe, diag, benchmark annotate, CSV số đo)
 ```
 
-Current state: M0 IPC backbone done (App launches Core, Core spawns sidecar, all pingable). M1 Capture done in sandbox, merged. App UI done: control page `/` with a large live preview. M2–M5 done: OCR spotting + translation cache, GDI/HDR capture fallback, GPU OCR (paddle cu129), and the M5 virtual camera — **removed 2026-10-25** (see `Docs/notes/2026-10-25-remove-virtual-camera.md`); the app now serves the overlay to OBS as a Browser Source from the overlay card on the control page. Rust hook planned, not started.
+Current state: M0 IPC backbone done (App launches Core, Core spawns sidecar, all pingable). M1 Capture done in sandbox, merged. App UI done: control page `/` with a large live preview. M2–M5 done: OCR spotting + translation cache, GDI/HDR capture fallback, GPU OCR (paddle cu129), and the M5 virtual camera — **removed 2026-10-25** (see `Docs/notes/2026-10-25-remove-virtual-camera.md`); the app now serves the overlay to OBS as a Browser Source from the overlay card on the control page. Rust D3D11 hook: real code on both sides (`ReTran.OCR/hook/` Rust cdylib + `ReTran.Core/Capture/Hook/` C# integration), built DLL staged at `ReTran.Core/native/retran_hook.dll`, windowed-fixture-measured in T029 (`Docs/performance.md`); exclusive-fullscreen acceptance still OPEN. In-process ONNX OCR engine (`ReTran.Core/Ocr/Onnx/`) implemented and wired behind the `ocrEngine: "onnx"` config flag — the Python sidecar remains the default. Enable by hand-editing `%LOCALAPPDATA%\ReTran\core\config.json` → `{"ocrEngine": "onnx"}` (no UI toggle yet; known gaps: the wizard does not probe onnx model artifacts and det/rec preselection still scans paddle `official_models` — details in `Docs/performance.md` §ONNX-OCR). The VC++ 2015–2022 runtime ships app-local beside `onnxruntime.dll` (`ReTran.Core/native/vcrt/` → OutDir root; onnxruntime.dll is a /MD build, so a clean Windows without the redistributable fails `NativeMethods` type-init — found by Windows Sandbox verification 2026-12-29, fixed and re-verified end-to-end there).
 
 ## Tech Stack & Role of Each Language
 
@@ -48,8 +48,8 @@ Current state: M0 IPC backbone done (App launches Core, Core spawns sidecar, all
 | **C++** (MSVC x64)          | None — the native DirectShow virtual-camera filter `ReTran.Camera.dll` was removed (2026-10-25) | removed |
 | **TypeScript / JavaScript** | UI logic in the WebView (overlay drawing, result display); built by Vite from`ReTran.App/vite-project`                                                                                                                                                       | scaffolded                                           |
 | **HTML / CSS**              | WebView markup and styling (Tailwind v4)                                                                                                                                                                                                                       | scaffolded                                           |
-| **Python**                  | OCR sidecar (`retran-core`): long-lived PaddleOCR process spawned by the C# core, JSON-RPC over stdio (OCR frames over shared memory `Local\ReTran.Ocr.V1`); local translation models later                                                                                                                        | working (paddleocr 3.7 / PP-OCRv6, paddlepaddle-gpu cu129, warmup on serve) |
-| **Rust**                    | Native hook DLL for exclusive fullscreen game capture (OBS-style D3D11 Present hook, injected into the game process)                                                                                                                                           | planned —`cargo` not installed on dev machine yet |
+| **Python**                  | OCR sidecar (`retran-core`): long-lived PaddleOCR process spawned by the C# core, JSON-RPC over stdio (OCR frames over shared memory `Local\ReTran.Ocr.V1`); local translation models later                                                                                                                        | working (paddleocr 3.7 / PP-OCRv6, paddlepaddle-gpu cu129, warmup on serve) — in-process C# ONNX engine (`ReTran.Core/Ocr/Onnx`) also exists behind the `ocrEngine: "onnx"` flag, not the default yet |
+| **Rust**                    | Native hook DLL for exclusive fullscreen game capture (OBS-style D3D11 Present hook, injected into the game process)                                                                                                                                           | real code — cdylib + C# integration (`ReTran.Core/Capture/Hook/`), staged DLL; windowed fixture measured (T029); exclusive-fullscreen acceptance OPEN; `cargo` 1.100.1 installed |
 
 ## Product Pipeline
 
@@ -63,7 +63,7 @@ capture (screen / window / game) → OCR text spotting (boxes + text)
 
 1. **Full screen** — DXGI Desktop Duplication.
 2. **Window** — `PrintWindow`/BitBlt per HWND (covers borderless/windowed games too).
-3. **Exclusive fullscreen game** — OBS-style GPU hook: a small native DLL injected into the game process hooks D3D11 `Present`, copies the back buffer to shared memory; the app reads it. The DLL is planned as a Rust cdylib (`retran-hook`); injection via `CreateRemoteThread` + `LoadLibrary`. The user must explicitly approve injection per target process (UI consent + allowlist in settings).
+3. **Exclusive fullscreen game** — OBS-style GPU hook: a small native DLL injected into the game process hooks D3D11 `Present`, copies the back buffer to shared memory; the app reads it. The DLL exists as a Rust cdylib (`retran-hook`, `ReTran.OCR/hook/`) with C# integration in `ReTran.Core/Capture/Hook/`; injection via `CreateRemoteThread` + `LoadLibrary`. Exclusive-fullscreen acceptance is still open (windowed fixture measured, T029). The user must explicitly approve injection per target process (UI consent + allowlist in settings).
 
 ### OCR
 

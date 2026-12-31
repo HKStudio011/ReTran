@@ -57,11 +57,18 @@ public sealed class JsonConfigLoader : ICoreConfigLoader
 /// Core process configuration (OCR rate, Python interpreter path, ...).
 /// Cấu hình tiến trình lõi (tốc độ OCR, đường dẫn trình thông dịch Python, ...).
 /// </summary>
+/// <param name="OcrEngine">OCR engine selection: <c>sidecar</c> (default) or <c>onnx</c> (in-process). Lựa chọn engine OCR: <c>sidecar</c> (mặc định) hoặc <c>onnx</c> (in-process).</param>
+/// <param name="OnnxModelsDir">
+/// ONNX model directory; <see langword="null"/> means the default <c>&lt;modelsRoot&gt;/official_onnx</c>.
+/// Thư mục model ONNX; <see langword="null"/> nghĩa là mặc định <c>&lt;modelsRoot&gt;/official_onnx</c>.
+/// </param>
 public sealed record CoreConfig(
     string? PythonExe = null,
     [property: JsonPropertyName("ocrFps")] int OcrFps = 3,
     [property: JsonPropertyName("captureMonitor")] int CaptureMonitor = 0,
-    [property: JsonPropertyName("captureFps")] int CaptureFps = 10)
+    [property: JsonPropertyName("captureFps")] int CaptureFps = 10,
+    [property: JsonPropertyName("ocrEngine")] string OcrEngine = "sidecar",
+    [property: JsonPropertyName("onnxModelsDir")] string? OnnxModelsDir = null)
 {
     private static readonly ICoreConfigLoader Loader = new JsonConfigLoader();
 

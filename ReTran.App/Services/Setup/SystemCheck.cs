@@ -171,13 +171,17 @@ public static class SystemCheck
     /// through the injectable <paramref name="osArchitecture"/> seam (same pattern as
     /// <paramref name="fileExists"/>): the app ships an x64-only uv.exe and x64-only paddle wheels, so an
     /// ARM64 Windows machine — which runs Win32 code fine via emulation — must still be sent to the CPU
-    /// path / fail the gate rather than assume a 32-bit OS.
+    /// path / fail the gate rather than assume a 32-bit OS. With <paramref name="onnxEngine"/> the
+    /// sidecar artifact gate (uv.exe) and the env/models checklist rows are skipped — the in-process
+    /// ONNX engine installs none of those artifacts.
     /// Chạy các cổng check theo thứ tự: OS x64 → uv.exe có mặt → flavor + wheel CUDA từ adapter (sàn
     /// cu129 của NVIDIA thắng notice AMD/iGPU) → ngưỡng đĩa theo flavor đó → probe HTTPS từng host trong
     /// <see cref="NetworkProbeHosts"/>. Cổng arch đọc <see cref="RuntimeInformation.OSArchitecture"/> qua
     /// seam inject được <paramref name="osArchitecture"/> (cùng pattern với <paramref name="fileExists"/>):
     /// app phát hành uv.exe chỉ bản x64 và wheel paddle chỉ bản x64, nên máy Windows ARM64 — vẫn chạy code
     /// Win32 bình thường nhờ emulation — vẫn phải bị cổng arch chặn, thay vì bị gán là "Windows 32-bit".
+    /// Với <paramref name="onnxEngine"/>, cổng artifact sidecar (uv.exe) và các dòng checklist
+    /// env/models được bỏ qua — engine ONNX in-process không cài những artifact đó.
     /// </summary>
     /// <param name="adapters">
     /// Display-adapter inventory. / Danh sách display adapter.
@@ -216,6 +220,16 @@ public static class SystemCheck
     /// Đếm model đã cài trong một thư mục (0 khi không đọc được); inject cho test, mặc định đếm entry
     /// của <c>models/official_models</c>.
     /// </param>
+    /// <param name="onnxEngine">
+    /// True when the OCR engine flag (<c>ocrEngine</c> in <c>core\config.json</c>) selects the
+    /// in-process ONNX engine: the sidecar artifact gate (uv.exe) and the env/models checklist rows
+    /// are skipped — the in-process engine installs no paddle venv and no official_models. Every
+    /// other gate (arch, flavor, disk, network) is unchanged.
+    /// True khi cờ engine OCR (<c>ocrEngine</c> trong <c>core\config.json</c>) chọn engine ONNX
+    /// in-process: cổng artifact sidecar (uv.exe) và các dòng checklist env/models được bỏ qua —
+    /// engine in-process không cài venv paddle cũng không cài official_models. Mọi cổng khác
+    /// (arch, flavor, đĩa, mạng) giữ nguyên.
+    /// </param>
     /// <returns>
     /// The decision (Flavor, CudaWheel, Notice) when every gate passes; otherwise Ok=false with
     /// FailureReason naming the failed gate.
@@ -229,7 +243,8 @@ public static class SystemCheck
         Func<string, bool>? fileExists = null,
         Func<Architecture>? osArchitecture = null,
         Action<SetupCheckItem>? progress = null,
-        Func<string, int>? countModelEntries = null)
+        Func<string, int>? countModelEntries = null,
+        bool onnxEngine = false)
     {
         ArgumentNullException.ThrowIfNull(adapters);
         ArgumentNullException.ThrowIfNull(diskFreeBytes);
@@ -242,38 +257,49 @@ public static class SystemCheck
         bool venvPresent = fileExists(SetupPaths.VenvPythonExe);
 
         // UI nhận một lượt Pending cho đủ danh sách trước khi mục nào chạy — checklist hiện đủ dòng
-        // ngay từ giây đầu.
+        // ngay từ giây đầu. Engine onnx bỏ 3 dòng artifact sidecar khỏi cả batch lẫn phần chạy.
         // The UI receives one Pending batch for the full list before anything runs, so the checklist
-        // shows every row from the very first moment.
-        EmitAllPending(progress);
+        // shows every row from the very first moment. The onnx engine drops the 3 sidecar artifact
+        // rows from both the batch and the run.
+        EmitAllPending(progress, onnxEngine);
 
         // 1) files — cổng uv.exe, chạy TRƯỚC cổng arch (2026-11-15) để thứ tự chạy = thứ tự hiển thị
         // của checklist; hệ quả chấp nhận: máy vừa sai arch vừa thiếu uv.exe báo lỗi uv trước.
+        // 2) env + 3) models — thông tin, KHÔNG phải cổng: máy mới chưa có gì vẫn qua bình thường.
+        // Cả ba khối là artifact sidecar (venv/uv/paddle official_models) — engine onnx không cài gì
+        // trong số đó nên bỏ qua toàn bộ: không cổng, không dòng checklist, không báo thiếu.
         // 1) files — the uv.exe gate, run BEFORE the arch gate (2026-11-15) so execution order equals
         // the checklist's display order; accepted consequence: a machine that is both wrong-arch and
         // missing uv.exe reports the uv error first.
-        Emit(progress, new SetupCheckItem(FilesCheckId, SetupCheckState.Running, LabelFiles));
-        if (!uvExePresent)
-        {
-            SetupMessage missingUv = SetupMessage.Of("setup.fail.uvMissing", SetupPaths.UvExe);
-            Emit(progress, new SetupCheckItem(FilesCheckId, SetupCheckState.Fail, LabelFiles, missingUv));
-            return Fail(OcrFlavor.Cpu, missingUv, uvExePresent, venvPresent);
-        }
-        Emit(progress, new SetupCheckItem(FilesCheckId, SetupCheckState.Ok, LabelFiles));
-
-        // 2) env + 3) models — thông tin, KHÔNG phải cổng: máy mới chưa có gì vẫn qua bình thường.
         // 2) env + 3) models — informational, NOT gates: a clean machine still passes.
-        Emit(progress, new SetupCheckItem(EnvCheckId, SetupCheckState.Running, LabelEnv));
-        Emit(progress, new SetupCheckItem(EnvCheckId, SetupCheckState.Ok, LabelEnv,
-            SetupMessage.Of(venvPresent ? "setup.check.env.present" : "setup.check.env.absent")));
+        // All three blocks are sidecar artifacts (venv/uv/paddle official_models) — the onnx engine
+        // installs none of them, so skip all of it: no gate, no checklist rows, no "missing" report.
+        if (!onnxEngine)
+        {
+            // 1) files
+            Emit(progress, new SetupCheckItem(FilesCheckId, SetupCheckState.Running, LabelFiles));
+            if (!uvExePresent)
+            {
+                SetupMessage missingUv = SetupMessage.Of("setup.fail.uvMissing", SetupPaths.UvExe);
+                Emit(progress, new SetupCheckItem(FilesCheckId, SetupCheckState.Fail, LabelFiles, missingUv));
+                return Fail(OcrFlavor.Cpu, missingUv, uvExePresent, venvPresent);
+            }
+            Emit(progress, new SetupCheckItem(FilesCheckId, SetupCheckState.Ok, LabelFiles));
 
-        int modelCount = countModelEntries(
-            Path.Combine(SetupPaths.ModelsDir, SetupState.OfficialModelsSubdir));
-        Emit(progress, new SetupCheckItem(ModelsCheckId, SetupCheckState.Running, LabelModels));
-        Emit(progress, new SetupCheckItem(ModelsCheckId, SetupCheckState.Ok, LabelModels,
-            modelCount > 0
-                ? SetupMessage.Of("setup.check.models.present", modelCount.ToString())
-                : SetupMessage.Of("setup.check.models.absent")));
+            // 2) env
+            Emit(progress, new SetupCheckItem(EnvCheckId, SetupCheckState.Running, LabelEnv));
+            Emit(progress, new SetupCheckItem(EnvCheckId, SetupCheckState.Ok, LabelEnv,
+                SetupMessage.Of(venvPresent ? "setup.check.env.present" : "setup.check.env.absent")));
+
+            // 3) models
+            int modelCount = countModelEntries(
+                Path.Combine(SetupPaths.ModelsDir, SetupState.OfficialModelsSubdir));
+            Emit(progress, new SetupCheckItem(ModelsCheckId, SetupCheckState.Running, LabelModels));
+            Emit(progress, new SetupCheckItem(ModelsCheckId, SetupCheckState.Ok, LabelModels,
+                modelCount > 0
+                    ? SetupMessage.Of("setup.check.models.present", modelCount.ToString())
+                    : SetupMessage.Of("setup.check.models.absent")));
+        }
 
         // 4) arch — Không dùng Environment.Is64BitOperatingSystem: máy ARM64 trả true (Win32-on-ARM)
         // nhưng uv.exe đi kèm + wheel paddle chỉ có bản x64. Thông báo cũng không được nói "Windows 32-bit".
@@ -377,17 +403,22 @@ public static class SystemCheck
 
     /// <summary>
     /// Emits the full Pending batch in display order so the checklist renders every row upfront;
-    /// placeholders ("…") stand for values only known once the item runs.
+    /// placeholders ("…") stand for values only known once the item runs. With the onnx engine flag
+    /// the three sidecar artifact rows (files/env/models) are left out of the batch entirely.
     /// Phát một lượt Pending cho toàn bộ danh sách theo thứ tự hiển thị để checklist hiện đủ dòng;
-    /// giá trị chưa biết dùng placeholder ("…").
+    /// giá trị chưa biết dùng placeholder ("…"). Với cờ engine onnx, ba dòng artifact sidecar
+    /// (files/env/models) được loại khỏi batch hoàn toàn.
     /// </summary>
-    private static void EmitAllPending(Action<SetupCheckItem>? progress)
+    private static void EmitAllPending(Action<SetupCheckItem>? progress, bool onnxEngine)
     {
         if (progress is null) return;
 
-        Emit(progress, new SetupCheckItem(FilesCheckId, SetupCheckState.Pending, LabelFiles));
-        Emit(progress, new SetupCheckItem(EnvCheckId, SetupCheckState.Pending, LabelEnv));
-        Emit(progress, new SetupCheckItem(ModelsCheckId, SetupCheckState.Pending, LabelModels));
+        if (!onnxEngine)
+        {
+            Emit(progress, new SetupCheckItem(FilesCheckId, SetupCheckState.Pending, LabelFiles));
+            Emit(progress, new SetupCheckItem(EnvCheckId, SetupCheckState.Pending, LabelEnv));
+            Emit(progress, new SetupCheckItem(ModelsCheckId, SetupCheckState.Pending, LabelModels));
+        }
         Emit(progress, new SetupCheckItem(ArchCheckId, SetupCheckState.Pending,
             SetupMessage.Of("setup.check.arch.label", "…")));
         Emit(progress, new SetupCheckItem(GpuCheckId, SetupCheckState.Pending,

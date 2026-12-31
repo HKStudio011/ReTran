@@ -1,0 +1,6 @@
+kind,stage,ep,frame,avg_ms,p50_ms,min_ms,max_ms,boxes_avg,boxes_drawn,lines_matched,lines_nonempty,lines_exact,alloc_mb_per_frame,ram_private_mb,ram_ws_mb,ram_peak_mb,note
+ram,baseline,,,,,,,,,,,,,61.8,89.8,89.8,"after frame render, no sessions"
+latency,,dml,main1080,309.7,275.3,250.7,451.5,12.0,12,12,12,11,39.90,,,,
+latency,,dml,main1440,243.8,244.5,239.0,247.4,12.0,12,12,12,11,39.69,,,,
+latency,,dml,smalltext,159.2,157.6,155.9,171.5,6.0,6,6,6,3,21.05,,,,
+ram,dml_pair,,,,,,,,,,,,,1034.2,564.4,749.3,one det+rec session pair on DirectML EP

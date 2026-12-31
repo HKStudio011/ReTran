@@ -106,6 +106,7 @@ public class SetupCoordinatorTests : IDisposable
     /// test có thể thay nó để giữ bước Checking mở ra. Cửa sổ tải (dùng chung cho bước tải model OCR
     /// và runtime LLM) mặc định 5 s; test có thể thu nhỏ để lượt tải không bao giờ xong chạy rẻ. Seam
     /// dò thư mục model mặc định báo mọi model đã cài, nên reconcile chỉ hành động khi test tự chỉ định.
+    /// Seam cờ engine OCR mặc định là sidecar (hermetic — không đọc config.json thật của máy dev).
     /// </summary>
     private SetupCoordinator NewCoordinator(
         IVideoAdapterSource? adapters = null,
@@ -122,7 +123,8 @@ public class SetupCoordinatorTests : IDisposable
         ILogger<SetupCoordinator>? logger = null,
         Func<SetupState>? stateFactory = null,
         Func<string, HashSet<string>>? scanInstalledModels = null,
-        Func<CancellationToken, Task<IReadOnlyList<LlmModelInfo>>>? listLlmModels = null)
+        Func<CancellationToken, Task<IReadOnlyList<LlmModelInfo>>>? listLlmModels = null,
+        Func<bool>? isOnnxEngine = null)
     {
         var coordinator = new SetupCoordinator(
             adapters ?? Adapters(NvidiaCurrent),
@@ -143,7 +145,12 @@ public class SetupCoordinatorTests : IDisposable
             modelDownloadTimeout: modelDownloadTimeout ?? TimeSpan.FromSeconds(5),
             logger: logger,
             scanInstalledModels: scanInstalledModels,
-            listLlmModels: listLlmModels);
+            listLlmModels: listLlmModels,
+            // Hermetic: test không được đọc core\config.json THẬT của máy dev — một flag onnx
+            // trên máy dev sẽ đổi hành vi cả vec test sidecar path.
+            // Hermetic: tests must not read the dev machine's REAL core\config.json — an onnx flag
+            // there would change the whole sidecar-path test vector.
+            isOnnxEngine: isOnnxEngine ?? (() => false));
         coordinator.Changed += () => Interlocked.Increment(ref _changedCount);
         return coordinator;
     }
@@ -3108,6 +3115,128 @@ public class SetupCoordinatorTests : IDisposable
         Assert.Equal(secondName, second.Selection.Active);
         Assert.Equal(2, catalogReads);
         Assert.Empty(_bridge.Calls); // the injected catalog seam is the same boundary used by production DI
+    }
+
+    // ── Task 10: cờ engine OCR (`ocrEngine` trong core\config.json) — wizard CHỈ ĐỌC và gate vùng
+    //    artifact sidecar (venv/uv/paddle models) + cổng CC theo cờ ────────────────────────────────
+    // ── Task 10: the OCR engine flag (`ocrEngine` in core\config.json) — the wizard only READS it
+    //    and gates the sidecar artifact area (venv/uv/paddle models) + the CC gate by the flag ────
+
+    [Fact]
+    public async Task OnnxEngine_MissingVenvAndUv_StillProceedsToOcrModelsQuestion()
+    {
+        // Cờ onnx + venv/uv KHÔNG tồn tại: Checking không được fail cổng uv, các dòng checklist
+        // env/models (báo thiếu artifact sidecar) bị bỏ, wizard dừng ở màn det/rec như máy mới.
+        // The onnx flag + venv/uv NOT existing: Checking must not fail the uv gate, the env/models
+        // checklist rows (reporting missing sidecar artifacts) are skipped, and the wizard pauses at
+        // the det/rec screen like a fresh machine.
+        var coordinator = NewCoordinator(
+            isOnnxEngine: () => true,
+            fileExists: _ => false); // uv.exe + venv python đều mất
+
+        await coordinator.StartAsync(ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.ChoosingOcrModels, coordinator.Step);
+        Assert.Null(coordinator.Error);
+        Assert.DoesNotContain(coordinator.Checks, i => i.Id is "files" or "env" or "models");
+        Assert.Empty(_uvFake.SyncCalls);
+        Assert.Empty(_bridge.Calls);
+    }
+
+    [Fact]
+    public async Task OnnxEngine_CompleteState_MissingVenv_ShortCircuitsDone()
+    {
+        // State hoàn tất + venv mất nhưng cờ onnx: venv/paddle không còn là artifact bắt buộc —
+        // short-circuit Done vẫn được giữ (NeedsSetup không bắn lại wizard mỗi lần mở app).
+        // Complete state + venv lost but the onnx flag: venv/paddle are no longer required artifacts
+        // — the Done short-circuit still holds (NeedsSetup does not re-trigger the wizard on every
+        // app launch). The sidecar counterpart is StartAsync_CompleteState_ButVenvMissing_RunsWizard.
+        WriteCompleteSetup();
+        var coordinator = NewCoordinator(
+            isOnnxEngine: () => true,
+            fileExists: path => !path.EndsWith("python.exe", StringComparison.Ordinal)); // venv MẤT
+
+        await coordinator.StartAsync(ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.Done, coordinator.Step);
+        Assert.Empty(_uvFake.SyncCalls);
+        Assert.Empty(_bridge.Calls);
+    }
+
+    [Fact]
+    public async Task OnnxEngine_GpuFlavor_NullCapability_SkipsCcGateAndSidecarSync()
+    {
+        // Carry bắt buộc từ review Task 8: InProcessOcrRpc.sidecar.device trả capability null
+        // (engine in-process không report CC thật). Cờ onnx ⇒ cổng CC PHẢI được bypass (unknown
+        // ≠ fail, không fake capability) và Syncing bỏ qua (không venv paddle để sync).
+        // Mandatory carry from the Task 8 review: InProcessOcrRpc.sidecar.device returns a null
+        // capability (the in-process engine reports no real CC). With the onnx flag the CC gate MUST
+        // be bypassed (unknown ≠ fail, no fabricated capability) and Syncing is skipped (no paddle
+        // venv to sync).
+        WriteSetupJson("""{"flavor":"gpu","language":"vi","tiers":["small"],"activeTier":"small","extraLangs":[],"llmModels":[]}""");
+        _bridge.DeviceResult = new JsonObject { ["device"] = "cpu", ["capability"] = null };
+        var coordinator = NewCoordinator(isOnnxEngine: () => true);
+
+        await coordinator.StartAsync(ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.Done, coordinator.Step);
+        Assert.Null(coordinator.Error);
+        // Cổng CC không được hỏi nữa; sync sidecar không chạy; marker của hai bước bị skip KHÔNG
+        // được ghi done — flag đổi lại sidecar phải còn đường kiểm tra thật.
+        // The CC gate is never asked again; the sidecar sync does not run; the skipped steps' markers
+        // are NOT recorded done — a flip back to sidecar must keep the real check path.
+        Assert.DoesNotContain(_bridge.Calls, static c => c.Method == "sidecar.device");
+        Assert.Empty(_uvFake.SyncCalls);
+        SetupState saved = ReadSetupJson();
+        Assert.Equal("done", saved.Steps!["verifyingsidecar"]);
+        Assert.False(saved.Steps!.ContainsKey("verifyingfiles"));
+        Assert.False(saved.Steps!.ContainsKey("syncing"));
+    }
+
+    [Fact]
+    public async Task SidecarEngine_MissingUv_FailsCheckingAsBefore()
+    {
+        // Regression cổng: cờ sidecar (mặc định) + uv.exe mất ⇒ Checking vẫn fail cứng cổng uv như
+        // cũ — việc gate theo cờ onnx không được lọt sang đường sidecar.
+        // Gate regression: the sidecar flag (default) + uv.exe missing ⇒ Checking still hard-fails
+        // the uv gate as before — the onnx gating must not leak into the sidecar path.
+        var coordinator = NewCoordinator(
+            fileExists: path => !path.EndsWith("uv.exe", StringComparison.OrdinalIgnoreCase));
+
+        await coordinator.StartAsync(ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(SetupStep.Failed, coordinator.Step);
+        Assert.NotNull(coordinator.Error);
+        Assert.Contains("giải nén lại zip", Text(coordinator.Error), StringComparison.Ordinal);
+        Assert.Empty(_uvFake.SyncCalls);
+        Assert.Empty(_bridge.Calls);
+    }
+
+    [Fact]
+    public void SetupOcrEngine_MissingFile_DefaultsToSidecar()
+    {
+        string path = Path.Combine(_dir, "core", "config.json"); // file chưa tồn tại
+
+        Assert.Equal("sidecar", SetupOcrEngine.Read(path));
+        Assert.False(SetupOcrEngine.IsOnnx(path));
+    }
+
+    [Theory]
+    [InlineData("""{"ocrEngine":"onnx"}""", true)]
+    [InlineData("""{"ocrEngine":"ONNX"}""", true)]
+    [InlineData("""{"ocrEngine":"OnNx"}""", true)]
+    [InlineData("""{"ocrEngine":"sidecar"}""", false)]
+    [InlineData("""{"ocrEngine":"weird"}""", false)]
+    [InlineData("""{"ocrFps":5}""", false)]
+    [InlineData("""{"ocrEngine":null}""", false)]
+    [InlineData("{ not json", false)]
+    public void SetupOcrEngine_Read_NormalizesFlagValues(string json, bool expectedOnnx)
+    {
+        string path = Path.Combine(_dir, "config.json");
+        File.WriteAllText(path, json);
+
+        Assert.Equal(expectedOnnx ? "onnx" : "sidecar", SetupOcrEngine.Read(path));
+        Assert.Equal(expectedOnnx, SetupOcrEngine.IsOnnx(path));
     }
 
     // ── fakes ─────────────────────────────────────────────────────────────────────────────────────

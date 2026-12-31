@@ -1,0 +1,26 @@
+Global:
+  model_name: synth_rec
+PreProcess:
+  transform_ops:
+  - DecodeImage:
+      channel_first: false
+      img_mode: BGR
+  - MultiLabelEncode:
+      gtc_encode: NRTRLabelEncode
+  - RecResizeImg:
+      image_shape:
+      - 3
+      - 48
+      - 320
+PostProcess:
+  name: CTCLabelDecode
+  character_dict:
+  - '!'
+  - '"'
+  - ''''
+  - \
+  - ' '
+  - 0
+  - A
+  - z
+  - 中

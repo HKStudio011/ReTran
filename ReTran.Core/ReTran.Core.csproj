@@ -8,10 +8,23 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <!-- DB unclip offsets the det quad outward (L = ratio * area / perimeter); Clipper2 is the
+         polygon-offsetting library the reference DBPostProcess pipeline uses (via pyclipper). -->
+    <!-- DB unclip offset quad det ra ngoài (L = ratio * area / perimeter); Clipper2 là thư viện
+         offset polygon mà pipeline DBPostProcess tham chiếu dùng (qua pyclipper). -->
+    <PackageReference Include="Clipper2" Version="2.0.0" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.0" />
+    <!-- In-process ONNX OCR engine (Task 6): 1.24.4 is the latest stable and the version the
+         Task 0 spike verified on .NET; the DirectML EP ships inside this package. -->
+    <!-- Engine ONNX in-process (Task 6): 1.24.4 là bản stable mới nhất và là version spike
+         Task 0 đã xác minh trên .NET; gói này kèm theo DirectML EP. -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
     <PackageReference Include="System.Drawing.Common" Version="10.0.0" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
     <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+    <!-- inference.yml carries an 18.7k-entry character_dict with YAML quotes/escapes — a real parser, not hand-rolled (Task 0 spike conclusion). -->
+    <!-- inference.yml chứa character_dict ~18,7k entry có quote/escape YAML — cần parser thật, không parse tay (kết luận spike Task 0). -->
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
   <ItemGroup>
     <!-- BoxAnnotationStyle is internal (rendering detail); tests exercise the fitter directly. -->
@@ -22,6 +35,25 @@
     <Content Include="Llm\llm-models.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- Optional staged native hook: .NET-only builds do not require Cargo. -->
     <Content Include="native\retran_hook.dll" Condition="Exists('native\retran_hook.dll')"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- VC++ 2015-2022 runtime app-local (sandbox runtime verification 2026-12-29): onnxruntime.dll
+         is built /MD, so a clean Windows without the redistributable fails NativeMethods type-init
+         ("model init failed") — including the CPU fallback. Redistributing these DLLs app-local is
+         explicitly permitted by Microsoft; keep them unmodified and add them to third-party notices.
+         Runtime VC++ 2015-2022 kèm app-local: onnxruntime.dll build /MD nên Windows sạch không có
+         redistributable sẽ fail NativeMethods type-init (kể cả CPU fallback). Microsoft cho phép
+         redistribute các DLL này app-local; giữ nguyên bản và thêm vào third-party notices. -->
+    <Content Include="native\vcrt\vcruntime140.dll" Condition="Exists('native\vcrt\vcruntime140.dll')"
+             Link="vcruntime140.dll"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="native\vcrt\vcruntime140_1.dll" Condition="Exists('native\vcrt\vcruntime140_1.dll')"
+             Link="vcruntime140_1.dll"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="native\vcrt\msvcp140.dll" Condition="Exists('native\vcrt\msvcp140.dll')"
+             Link="msvcp140.dll"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="native\vcrt\msvcp140_1.dll" Condition="Exists('native\vcrt\msvcp140_1.dll')"
+             Link="msvcp140_1.dll"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

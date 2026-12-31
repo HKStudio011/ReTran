@@ -126,6 +126,13 @@ public sealed class SetupCoordinator : ISetupWizardUi
     private readonly TimeSpan _modelPollInterval;
     private readonly TimeSpan _modelDownloadTimeout;
     private readonly ILogger<SetupCoordinator>? _logger;
+    // Cờ engine OCR đọc qua seam (mặc định: SetupOcrEngine.IsOnnx trên SetupOcrEngine.DefaultPath —
+    // helper duy nhất đọc core\config.json). True ⇒ wizard bỏ qua vùng artifact sidecar
+    // (venv/uv/paddle models) và cổng CC GPU.
+    // The OCR engine flag read through a seam (default: SetupOcrEngine.IsOnnx over
+    // SetupOcrEngine.DefaultPath — the only helper reading core\config.json). True ⇒ the wizard
+    // skips the sidecar artifact area (venv/uv/paddle models) and the GPU CC gate.
+    private readonly Func<bool> _isOnnxEngine;
 
     private SetupState _state;
     private bool _selectionPersistenceFailed;
@@ -179,6 +186,7 @@ public sealed class SetupCoordinator : ISetupWizardUi
     /// <param name="listLlmModels">Fresh LLM catalog query used for each LLM question; defaults to the existing Core bridge. Truy vấn catalog LLM mới cho mỗi câu hỏi LLM; mặc định dùng Core bridge hiện có.</param>
     /// <param name="modelsDir">OCR model cache root for artifact probes and preselection; defaults to <see cref="SetupPaths.ModelsDir"/>. Thư mục gốc cache OCR cho probe artifact và preselection; mặc định <see cref="SetupPaths.ModelsDir"/>.</param>
     /// <param name="venvPythonExe">Sidecar interpreter path for cheap artifact probes; defaults to <see cref="SetupPaths.VenvPythonExe"/>. Đường dẫn interpreter sidecar cho probe artifact rẻ; mặc định <see cref="SetupPaths.VenvPythonExe"/>.</param>
+    /// <param name="isOnnxEngine">Reads the OCR engine flag from <c>core\config.json</c> (the single source of truth): when it selects <c>onnx</c>, the wizard skips the sidecar artifact steps (venv/uv/paddle models), skips their preflight probes, and bypasses the GPU compute-capability gate; every other step is unchanged. Defaults to <see cref="SetupOcrEngine.IsOnnx"/> over <see cref="SetupOcrEngine.DefaultPath"/>; the wizard never writes the config file. Đọc cờ engine OCR từ <c>core\config.json</c> (nguồn sự thật duy nhất): khi cờ chọn <c>onnx</c>, wizard bỏ qua các bước artifact sidecar (venv/uv/paddle models), bỏ các probe preflight của chúng và bypass cổng compute capability GPU; mọi bước khác giữ nguyên. Mặc định là <see cref="SetupOcrEngine.IsOnnx"/> trên <see cref="SetupOcrEngine.DefaultPath"/>; wizard không bao giờ ghi file cấu hình.</param>
     /// <exception cref="ArgumentNullException">A required dependency is null. Một dependency bắt buộc là null.</exception>
     public SetupCoordinator(
         IVideoAdapterSource adapterSource,
@@ -201,7 +209,8 @@ public sealed class SetupCoordinator : ISetupWizardUi
         Func<string, HashSet<string>>? scanInstalledModels = null,
         Func<CancellationToken, Task<IReadOnlyList<LlmModelInfo>>>? listLlmModels = null,
         string? modelsDir = null,
-        string? venvPythonExe = null)
+        string? venvPythonExe = null,
+        Func<bool>? isOnnxEngine = null)
     {
         ArgumentNullException.ThrowIfNull(adapterSource);
         ArgumentNullException.ThrowIfNull(diskFreeBytes);
@@ -232,6 +241,7 @@ public sealed class SetupCoordinator : ISetupWizardUi
         _modelPollInterval = modelPollInterval ?? DefaultModelPollInterval;
         _modelDownloadTimeout = modelDownloadTimeout ?? DefaultModelDownloadTimeout;
         _logger = logger;
+        _isOnnxEngine = isOnnxEngine ?? (static () => SetupOcrEngine.IsOnnx());
         _state = _stateFactory();
         RestoreDeletionIntent();
 
@@ -1592,11 +1602,13 @@ public sealed class SetupCoordinator : ISetupWizardUi
     /// Checking (hard, no retry): runs <see cref="SystemCheck.Run"/> with the injected seams. On
     /// success it records the flavor + notice and invalidates every downstream done-marker when the
     /// DECIDED flavor changed since the last run (new card/driver, or CPU→GPU after a driver update) —
-    /// those artifacts belong to the old wheel.
+    /// those artifacts belong to the old wheel. With the onnx engine flag the sidecar artifact gates
+    /// (uv.exe) and the env/models checklist rows are skipped — the in-process engine needs neither.
     /// Checking (cứng, không retry): chạy <see cref="SystemCheck.Run"/> với các seam đã inject. Thành
     /// công thì ghi flavor + notice và vô hiệu mọi marker done phía sau khi flavor ĐÃ QUYẾT ĐỊNH đổi so
     /// với lần chạy trước (card/driver mới, hoặc CPU→GPU sau khi cập nhật driver) — các artifact đó
-    /// thuộc về wheel cũ.
+    /// thuộc về wheel cũ. Với cờ engine onnx, các cổng artifact sidecar (uv.exe) và dòng checklist
+    /// env/models được bỏ qua — engine in-process không cần cả hai.
     /// </summary>
     private StepOutcome RunCheckingStep()
     {
@@ -1605,7 +1617,8 @@ public sealed class SetupCoordinator : ISetupWizardUi
         _checks = [];
         SystemCheckResult result = SystemCheck.Run(
             _adapterSource, _diskFreeBytes, _isHostReachable, _fileExists,
-            progress: OnCheckProgress, countModelEntries: _countModelEntries);
+            progress: OnCheckProgress, countModelEntries: _countModelEntries,
+            onnxEngine: _isOnnxEngine());
         if (!result.Ok)
         {
             Error = result.FailureReason;
@@ -1648,12 +1661,22 @@ public sealed class SetupCoordinator : ISetupWizardUi
 
     /// <summary>
     /// VerifyingFiles (hard, no retry): uv.exe must still be on disk right before syncing — the window
-    /// where AV/SmartScreen quarantines it between Checking and Syncing.
+    /// where AV/SmartScreen quarantines it between Checking and Syncing. With the onnx engine flag the
+    /// step is a no-op pass: no sidecar venv/uv is ever installed, and no done marker is written (a
+    /// later flip back to sidecar must still really check uv.exe).
     /// VerifyingFiles (cứng, không retry): uv.exe phải còn trên đĩa ngay trước khi sync — cửa sổ mà
-    /// AV/SmartScreen có thể cách ly nó giữa Checking và Syncing.
+    /// AV/SmartScreen có thể cách ly nó giữa Checking và Syncing. Với cờ engine onnx bước là no-op
+    /// đi tiếp: không bao giờ cài venv/uv sidecar, và không ghi marker done (lượt sau nếu flag đổi
+    /// lại sidecar vẫn phải check thật uv.exe).
     /// </summary>
     private StepOutcome RunVerifyingFilesStep()
     {
+        // Engine onnx không cài venv/uv sidecar — không có gì để xác minh; cố ý KHÔNG MarkStepDone
+        // để đường sidecar (flag đổi lại) vẫn qua cổng uv.exe thật.
+        // The onnx engine installs no sidecar venv/uv — nothing to verify; deliberately NOT
+        // MarkStepDone so the sidecar path (flag flipped back) still passes the real uv.exe gate.
+        if (_isOnnxEngine()) return StepOutcome.Done;
+
         if (!_fileExists(SetupPaths.UvExe))
         {
             Error = SetupMessage.Of("setup.fail.uvMissing", SetupPaths.UvExe);
@@ -1672,15 +1695,25 @@ public sealed class SetupCoordinator : ISetupWizardUi
     /// sync validates and repairs the venv (hidden environment damage) and picks up shipped
     /// pyproject/lock changes (a new library from an app update) — with a warm uv cache it is quick,
     /// and skipping it is exactly how a broken environment survives a "re-run setup" (BA 2026-11-17).
+    /// With the onnx engine flag the step is skipped entirely: no paddle venv exists to sync, and no
+    /// done marker is written (a later flip back to sidecar must still really sync).
     /// Vào bước Syncing (Amendment A2): dò flavor paddle đã cài trước. Chưa cài gì → thẳng vào vòng
     /// sync; đang cài flavor KHÁC → dừng ở <see cref="SetupStep.ConfirmingFlavorSwitch"/> cho tới khi
     /// user xác nhận (không sync trước đó); đã cài ĐÚNG flavor → VẪN chạy frozen sync thật, không bao
     /// giờ chỉ đánh dấu done: sync xác minh và sửa venv (hỏng ngầm) đồng thời nhận thay đổi
     /// pyproject/lock theo bản cập nhật (thư viện mới) — cache uv ấm thì nhanh, và bỏ qua nó chính là
     /// cách một môi trường hỏng sống sót qua "chạy lại setup" (BA 2026-11-17).
+    /// Với cờ engine onnx bước được bỏ qua hoàn toàn: không có venv paddle để sync, và không ghi
+    /// marker done (lượt sau nếu flag đổi lại sidecar vẫn phải sync thật).
     /// </summary>
     private async Task<StepOutcome> RunSyncStepAsync(CancellationToken ct)
     {
+        // Engine onnx không dùng venv paddle/uv — không có gì để sync; cố ý KHÔNG MarkStepDone để
+        // đường sidecar (flag đổi lại) vẫn chạy frozen sync thật.
+        // The onnx engine uses no paddle venv/uv — nothing to sync; deliberately NOT MarkStepDone so
+        // the sidecar path (flag flipped back) still runs the real frozen sync.
+        if (_isOnnxEngine()) return StepOutcome.Done;
+
         OcrFlavor? installed = await _uvSync.InstalledPaddleFlavorAsync(ct).ConfigureAwait(false);
 
         if (installed is { } current && current != Flavor && !_flavorSwitchConfirmed)
@@ -1731,12 +1764,20 @@ public sealed class SetupCoordinator : ISetupWizardUi
     /// model catalog, then — GPU flavor only — calls <c>sidecar.device</c> and fails on a null or
     /// below-7.5 capability with the CC-gate message plus the CPU-switch entry point. The CC gate is
     /// deterministic (the card cannot change mid-run), so it does NOT retry; transient bridge failures
-    /// do, up to <see cref="MaxRetries"/> times. CPU flavor: ping + catalog are enough.
+    /// do, up to <see cref="MaxRetries"/> times. CPU flavor: ping + catalog are enough. With the onnx
+    /// engine flag the capability gate is bypassed for the GPU flavor too: the in-process ONNX engine
+    /// installs no paddle cu129 wheel (the gate only protects its fatbins) and
+    /// <c>InProcessOcrRpc.sidecar.device</c> reports no real capability (null) — unknown ≠ fail, and a
+    /// capability is never fabricated; ping + catalog still verify the Core/OCR surface.
     /// VerifyingSidecar (addendum §3): khởi động lại Core (kill+start), yêu cầu sidecar trả lời ping và
     /// có catalog model, rồi — chỉ với flavor GPU — gọi <c>sidecar.device</c> và fail khi capability
     /// null hoặc dưới 7.5 kèm thông điệp cổng CC + entry point chuyển CPU. Cổng CC là tất định (card
     /// không đổi giữa chừng) nên KHÔNG retry; lỗi bridge thoáng qua thì retry tới
-    /// <see cref="MaxRetries"/> lần. Flavor CPU: ping + catalog là đủ.
+    /// <see cref="MaxRetries"/> lần. Flavor CPU: ping + catalog là đủ. Với cờ engine onnx, cổng
+    /// capability cũng được bypass cho flavor GPU: engine ONNX in-process không cài wheel paddle cu129
+    /// (cổng này chỉ bảo vệ fatbin của nó) và <c>InProcessOcrRpc.sidecar.device</c> không report
+    /// capability thật (null) — unknown ≠ fail, và không bao giờ bịa capability; ping + catalog vẫn
+    /// xác minh surface Core/OCR.
     /// </summary>
     private async Task<StepOutcome> RunVerifySidecarStepAsync(CancellationToken ct)
     {
@@ -1749,16 +1790,31 @@ public sealed class SetupCoordinator : ISetupWizardUi
 
                 if (Flavor == OcrFlavor.Gpu)
                 {
-                    JsonNode? device = await _bridge.CallAsync("sidecar.device", null, ct).ConfigureAwait(false);
-                    (bool known, int major, int minor) = TryParseCapability(device);
-                    if (!known || major * 10 + minor < MinGpuComputeCapabilityCode)
+                    // Engine onnx: cổng CC chỉ bảo vệ fatbin wheel paddle cu129 — không tồn tại với
+                    // engine in-process; sidecar.device trả capability null (không report CC thật),
+                    // nên bỏ qua cổng thay vì fail ccGateUnknown và không bao giờ fake capability.
+                    // The onnx engine: the CC gate only protects the paddle cu129 wheel fatbins —
+                    // they do not exist for the in-process engine; sidecar.device returns a null
+                    // capability (no real CC reported), so skip the gate instead of failing
+                    // ccGateUnknown, and never fabricate a capability.
+                    if (_isOnnxEngine())
                     {
-                        Error = known
-                            ? SetupMessage.Of("setup.fail.ccGate", $"{major}.{minor}")
-                            : SetupMessage.Of("setup.fail.ccGateUnknown");
-                        CanSwitchToCpuFlavor = true;
-                        _logger?.LogWarning("setup: cổng capability GPU — known={Known} cc={Major}.{Minor}", known, major, minor);
-                        return StepOutcome.Failed;
+                        _logger?.LogInformation(
+                            "setup: bỏ qua cổng capability GPU — engine OCR onnx không dùng wheel paddle");
+                    }
+                    else
+                    {
+                        JsonNode? device = await _bridge.CallAsync("sidecar.device", null, ct).ConfigureAwait(false);
+                        (bool known, int major, int minor) = TryParseCapability(device);
+                        if (!known || major * 10 + minor < MinGpuComputeCapabilityCode)
+                        {
+                            Error = known
+                                ? SetupMessage.Of("setup.fail.ccGate", $"{major}.{minor}")
+                                : SetupMessage.Of("setup.fail.ccGateUnknown");
+                            CanSwitchToCpuFlavor = true;
+                            _logger?.LogWarning("setup: cổng capability GPU — known={Known} cc={Major}.{Minor}", known, major, minor);
+                            return StepOutcome.Failed;
+                        }
                     }
                 }
 
@@ -2287,17 +2343,21 @@ public sealed class SetupCoordinator : ISetupWizardUi
     /// <summary>
     /// Whether every selected artifact is still on disk: the sidecar Python, all selected OCR/GGUF
     /// files without partial markers, and the active llama.cpp runtime when LLM models are selected.
-    /// Injected seams keep this a cheap file/JSON preflight in production and tests.
+    /// Injected seams keep this a cheap file/JSON preflight in production and tests. With the onnx
+    /// engine flag the sidecar Python + paddle official_models probe is skipped (the in-process
+    /// engine needs neither); the LLM artifact half still applies.
     /// Kiểm tra mọi artifact đã chọn còn trên đĩa: Python sidecar, tất cả OCR/GGUF đã chọn không có
     /// marker partial và runtime llama.cpp active khi có model LLM. Seam inject giữ preflight này chỉ
-    /// đọc file/JSON rẻ trong production và test.
+    /// đọc file/JSON rẻ trong production và test. Với cờ engine onnx, probe Python sidecar + paddle
+    /// official_models được bỏ qua (engine in-process không cần cả hai); nửa artifact LLM vẫn áp dụng.
     /// </summary>
     private bool ArtifactsPresent() => ArtifactsPresent(_state);
 
     private bool ArtifactsPresent(SetupState state) =>
         SetupModelSelection.ArtifactsPresent(
             state, _venvPythonExe, _modelsDir, _llmRoot,
-            _fileExists, _modelDirExists, _readText);
+            _fileExists, _modelDirExists, _readText,
+            onnxEngine: _isOnnxEngine());
 
     /// <summary>
     /// The sidecar's installed rule mirrored (<c>ocr/models.py</c>): the model directory exists, is
@@ -2335,7 +2395,13 @@ public sealed class SetupCoordinator : ISetupWizardUi
         var steps = new Dictionary<string, string>(_state.Steps);
         bool changed = false;
 
-        if (_state.Dets is not null && _state.Langs is not null
+        // Engine onnx: probe official_models paddle vô nghĩa (model onnx nằm thư mục riêng, bước tải
+        // luôn chạy lại qua catalog ocr.models.*) — bỏ qua nửa OCR của reconcile.
+        // The onnx engine: probing paddle official_models is meaningless (onnx models live in their
+        // own directory and the download step always re-runs through the ocr.models.* catalog) —
+        // skip the OCR half of the reconcile.
+        if (!_isOnnxEngine()
+            && _state.Dets is not null && _state.Langs is not null
             && NeededModelsForState().Any(name => !ModelInstalled(name))
             && steps.Remove(StepKey(SetupStep.DownloadingModels)))
         {

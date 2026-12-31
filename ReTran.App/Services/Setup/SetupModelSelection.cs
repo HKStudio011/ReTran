@@ -93,6 +93,10 @@ public static class SetupModelSelection
     /// <summary>
     /// Checks only the artifacts required by the saved selections, without spawning a process or using the network.
     /// Chỉ kiểm tra artifact cần bởi các lựa chọn đã lưu, không khởi tạo process hoặc dùng mạng.
+    /// With <paramref name="onnxEngine"/> the sidecar artifacts (venv Python + paddle official_models)
+    /// are not required and their probes are skipped; the LLM artifact half still applies.
+    /// Với <paramref name="onnxEngine"/>, các artifact sidecar (venv Python + paddle official_models)
+    /// không còn bắt buộc và probe của chúng được bỏ qua; nửa artifact LLM vẫn áp dụng.
     /// </summary>
     /// <param name="state">Setup selections to check. Các lựa chọn Setup cần kiểm tra.</param>
     /// <param name="venvPath">Sidecar Python executable. Interpreter Python của sidecar.</param>
@@ -101,6 +105,12 @@ public static class SetupModelSelection
     /// <param name="fileExists">File-existence seam. Seam kiểm tra file tồn tại.</param>
     /// <param name="modelDirExists">Installed-OCR-directory seam. Seam kiểm tra thư mục OCR đã cài.</param>
     /// <param name="readText">Text-read seam used for runtime.json. Seam đọc text dùng cho runtime.json.</param>
+    /// <param name="onnxEngine">
+    /// True when the OCR engine is the in-process ONNX one: skip the venv + paddle official_models
+    /// probes (those artifacts are never installed). Default false keeps the sidecar behavior.
+    /// True khi engine OCR là ONNX in-process: bỏ qua probe venv + paddle official_models
+    /// (các artifact đó không bao giờ được cài). Mặc định false giữ hành vi sidecar.
+    /// </param>
     /// <returns><see langword="true"/> only when every selected artifact is complete. <see langword="true"/> chỉ khi mọi artifact đã chọn đều hoàn chỉnh.</returns>
     /// <exception cref="ArgumentNullException">Thrown when a required argument is null. Ném khi một tham số bắt buộc là null.</exception>
     public static bool ArtifactsPresent(
@@ -110,7 +120,8 @@ public static class SetupModelSelection
         string llmRoot,
         Func<string, bool> fileExists,
         Func<string, bool> modelDirExists,
-        Func<string, string> readText)
+        Func<string, string> readText,
+        bool onnxEngine = false)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(venvPath);
@@ -127,11 +138,18 @@ public static class SetupModelSelection
 
         try
         {
-            if (!fileExists(venvPath)) return false;
-            foreach (string name in OcrModelChoices.NeededModels(dets, recs, langs))
+            // Engine onnx: venv + paddle official_models không bao giờ được cài — bỏ qua probe của
+            // chúng (nửa LLM phía dưới vẫn kiểm tra như cũ).
+            // The onnx engine: the venv + paddle official_models are never installed — skip their
+            // probes (the LLM half below still checks as before).
+            if (!onnxEngine && !fileExists(venvPath)) return false;
+            if (!onnxEngine)
             {
-                string modelDir = Path.Combine(modelsDir, SetupState.OfficialModelsSubdir, name);
-                if (!modelDirExists(modelDir) || fileExists(modelDir + ".partial")) return false;
+                foreach (string name in OcrModelChoices.NeededModels(dets, recs, langs))
+                {
+                    string modelDir = Path.Combine(modelsDir, SetupState.OfficialModelsSubdir, name);
+                    if (!modelDirExists(modelDir) || fileExists(modelDir + ".partial")) return false;
+                }
             }
 
             if (llms.Count == 0) return true;

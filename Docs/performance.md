@@ -2114,3 +2114,178 @@ Mỗi batch có `cpu-samples.json` riêng, đọc lại thành công và chứa 
 - PaddleOCR vẫn unavailable; hai skip không tính pass. Không chạy game/streaming/T032.
 
 Raw evidence controlled: `%LOCALAPPDATA%\Temp\opencode\retran-t010-controlled\`, `%LOCALAPPDATA%\Temp\opencode\retran-t010-controlled-fullsuite\`, `retran-t010-controlled-node\`, `retran-t010-controlled-frontend\`, `retran-t010-controlled-release\`; không commit các file này.
+
+---
+
+## ONNX-OCR — engine in-process C# (2026-12-29)
+
+### Phạm vi và máy đo
+
+- **Đối tượng:** `ReTran.Core.Ocr.Onnx.OnnxOcrEngine` — engine ONNX in-process (det + rec, batch ≤ 8, CTC decode) đã wire sau cờ `ocrEngine: "onnx"` trong `%LOCALAPPDATA%\ReTran\core\config.json` (sidecar Python vẫn là mặc định). Benchmark: `Tools/Perf/onnxocrbench/` (project console mới, KHÔNG nằm trong slnx — pattern `annotbench`), gọi thẳng `engine.Spot`, **không qua RPC/shared memory**.
+- **Máy:** i5-13400F (10C/16T), RTX 5060 Ti, Windows 11 build 26300, .NET 10.0.16. Bench build **Release** (khớp methodology spike Task 0; khác annotbench vốn ghim Debug để khớp binary probe). Tải nền **không cô lập** — số có biến động giữa các run, ghi rõ ở từng bảng.
+- **Model:** `PP-OCRv6_small_det` (`inference.onnx` 9.880.512 B) + `PP-OCRv6_small_rec` (21.159.378 B) — ONNX chính thức HF `PaddlePaddle/*_onnx`, **cùng byte với model spike Task 0** (size xác minh khi copy); staged tại `%TEMP%\opencode\retran-onnx-bench-models\<name>\inference.onnx|inference.yml`. Bench có đường tự download qua `OnnxModelManager` + `HuggingFaceOnnxModelDownloader` khi model thiếu (network được phép cho tool đo) — run chính thức dùng model staged, **đường download không được exercise** trong lần này.
+- **Frame synthetic** (System.Drawing, chữ trắng nền đen, ASCII, render một lần rồi đo lại frame đó):
+  - `main1080` 1920×1080 + `main1440` 2560×1440: **12 dòng**, width thực đo 52→712 px (font 24–36 px) — batch rec đầu tiên gom 8 box width 52–712 px, zero-pad về maxW ⇒ **exercise đúng scenario carry Task 6 review #1** (box ngắn cạnh box dài trong cùng batch).
+  - `smalltext` 1280×720: **6 dòng 16–20 px**, width 85–349 px — det vẫn downscale ~0,575 về DetMaxSide 736 nên nearest-neighbor resize được exercise (carry #5).
+- **Protocol:** warm 3 + đo 10 (mỗi EP × frame); p50 = `times[reps/2]` (upper median — cùng convention annotbench). 3 run độc lập cùng models/frames; bảng chính thức = run `t11` (`--ep both`), run `t11dml` (`--ep dml`) cho số RAM "1 cặp" sạch của DML.
+
+### Latency / frame (avg / p50 / min / max ms; boxes = spots/khung)
+
+| EP | Frame | avg | p50 | min | max | boxes/khung |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CPU | main1080 1920×1080 | 3589,2 | 3569,2 | 3250,9 | 4201,9 | 12,0 |
+| CPU | main1440 2560×1440 | 3434,7 | 3373,7 | 3103,5 | 4011,7 | 12,0 |
+| CPU | smalltext 1280×720 | 2327,1 | 2266,9 | 2068,6 | 2676,0 | 6,0 |
+| **DML** | **main1080 1920×1080** | **253,0** | **254,4** | **242,6** | **267,5** | **12,0** |
+| DML | main1440 2560×1440 | 240,7 | 241,0 | 238,2 | 244,9 | 12,0 |
+| DML | smalltext 1280×720 | 154,7 | 155,0 | 150,7 | 156,9 | 6,0 |
+
+- **Biến giữa 3 run (DML main1080 p50): 377,6 / 254,4 / 275,3 ms**; CPU main1080 p50: 3473,0 / 3569,2 ms. Run chính thức (254,4) là lượt máy tương đối rảnh; dưới tải nền cao p50 vượt 333 ms — đọc kèm mục Đối chiếu budget.
+- **DML 1440p ≈ 1080p** (241 vs 253 ms): det input bị cap ở DetMaxSide 736 (cùng kích thước tensor ở cả hai độ phân giải) và crop rec cắt từ frame gốc theo cỡ chữ nên không đổi — độ phân giải frame không phải đòn bẩy latency; số box/mật độ chữ mới là.
+- Spike Task 0 đo ~29 ms/khung là **1 box hẹp** (rec 1 crop 320 px); frame 12 box này có 2 batch rec (8 + 4 crop, width tới ~690 px) ⇒ 240–380 ms là số thực của nội dung dày chữ, không mâu thuẫn spike.
+- CPU EP ~2,3–3,6 s/khung (~0,3–0,4 fps) — chỉ đủ làm **fallback** khi DirectML lỗi (engine tự fallback kèm warning), không phải đường production.
+- Cold: lần `Spot` đầu gồm load 2 session + compile kernel DML (bench warm absorb; **chưa đo riêng** — khác sidecar có warmup fire-and-forget khi `core.start`; đường onnx chưa có warmup tương đương — known gap).
+
+### Batch padding nhiều dòng (carry Task 6 review #1)
+
+Frame main (12 dòng, batch đầu = 8 box width **52–712 px** zero-pad về maxW 712):
+
+| EP | Frame | Vẽ | Tìm được | Non-empty | Exact text |
+| --- | --- | ---: | ---: | ---: | ---: |
+| CPU | main1080 | 12 | 12 | 12 | 11 |
+| DML | main1080 | 12 | 12 | 12 | 11 |
+| CPU/DML | main1440 | 12 | 12 | 12 | 11 |
+| CPU/DML | smalltext | 6 | 6 | 6 | 3 |
+
+- **Không có text rỗng bất thường** — dấu hiệu pad sai (box ngắn trong batch wide bị CTC đọc thành rỗng/rác) **không xuất hiện**: box ngắn nhất 52 px pad lên 712 px vẫn decode exact (`OK`, `Inventory`, `HP 85 / 100`… đúng trên cả hai EP).
+- Dòng duy nhất lệch (cả hai EP, cùng một kiểu garbage): `The quick brown fox jumps over the lazy dog` → `he quic rw   v  l g` — **lỗi rec chất lượng trên dòng dài nhất, không phải lỗi padding** (nếu pad sai thì các box ngắn cùng batch sẽ vỡ trước; chúng exact). CPU và DML cho cùng kết quả từng dòng ⇒ nhất quán EP.
+- Verdict: **padding zero-pad hoạt động đúng** trên frame ≥8 box width khác nhau.
+
+### Small-text accuracy (carry Task 6 review #5) + so chéo Paddle
+
+Cùng frame `smalltext` (6 dòng 16–20 px), ONNX dùng nearest-neighbor resize cho det; Paddle sidecar (cùng cặp model v6 small, `device=cpu` + `enable_mkldnn=false` vì Paddle#77340 — đường bilinear của PaddleOCR) là reference:
+
+| Dòng (vẽ) | ONNX CPU = DML | Paddle reference |
+| --- | --- | --- |
+| `quick brown` | ✓ exact | ✓ exact (0,978) |
+| `The lazy dog sleeps` | ✓ exact | ✓ exact (0,999) |
+| `Pack my box with five dozen liquor jugs` | ✗ `Pack my bx wit five ozen liquor jugs` | ✓ exact (0,987) |
+| `HP 100 / 100` | ✗ `HP 100 /100` | ~`HP 100/100` (mất 1 space) |
+| `Press any key` | ✓ exact | ✓ exact (0,999) |
+| `sphinx of black quartz, judge my vow` | ✗ `sphinx of black quarz,jge my vow` | ✓ exact (0,987) |
+
+- **Parity CPU vs DML: 6/6 dòng giống hệt nhau** ⇒ chênh lệch chất lượng **không phải do execution provider**.
+- **ONNX 3/6 exact vs Paddle 5/6 exact (+1 variant space)** trên chữ 16–20 px: nearest-neighbor resize (downscale ~0,575) làm mất chi tiết nét chữ → rec đoán sai ký tự. Đây là **hạn chế thật của engine hiện tại với chữ nhỏ**, ghi nhận để đối chiếu khi cân nhắc bilinear resize cho det (việc riêng — ngoài scope task này). Với chữ cỡ UI thường 24–36 px (frame main) ảnh hưởng nhỏ: 11/12 exact.
+- Đường GPU sidecar (`ReTran.Core.exe ocr`) **không chạy được** trên máy này: `cudnn64_9.dll` error 126 (blocker đã ghi từ 2026-11-23, §Settings/Setup reliability) — không cài/sửa dependency theo scope; cross-check dùng đường CPU của chính sidecar (cùng model, cùng resize pipeline của Paddle).
+- Paddle CPU wall 7,6 s gồm load model — **không phải** số throughput; so throughput sidecar vẫn là §OCR model A/B (v6 small GPU median 352,5 ms).
+
+### RAM (GetProcessMemoryInfo/psapi — cùng API `Get-Process`; đọc sau full GC, steady-state sau 39 lần Spot)
+
+| Stage | private MB | workingSet MB | peak WS MB |
+| --- | ---: | ---: | ---: |
+| baseline (chưa có session) | 61,8 | 89,8 | 89,8 |
+| **1 cặp CPU (det+rec, CPU EP)** | **622,7** | **441,7** | 585,5 |
+| **1 cặp DML (run riêng `--ep dml`)** | **1034,2** | **564,4** | 749,3 |
+| Giữ cả 2 cặp (upper bound) | 1251,3 | 835,4 | 888,0 |
+
+- **Dự kiến của spike ("dưới 265 MB với 4 session") đã lộ rõ là optimistic**: số đo sau khi arena inference đã phình (steady-state), trong khi spike đo ngay sau load. Ngoài ra run đầu của bench chứng minh `Process.PrivateMemorySize64` **bị cache** (62,5 MB giống hệt mọi stage) — phải đọc live bằng psapi hoặc `Process` instance mới; bench đã dùng psapi.
+- So mục tiêu **< 500 MB RAM**: CPU pair workingSet 441,7 **PASS** nhưng private 622,7 **FAIL**; DML pair workingSet 564,4 **FAIL** (sát) + private 1034,2 **FAIL**. So với sidecar Paddle GPU ~2 GB (§M5-fix / §OCR model A/B) thì in-process nhẹ hơn ~2–3,5×, nhưng **chưa đạt mục tiêu RAM** — nguyên nhân: arena ORT CPU + allocator DML staging trong process; hướng xử lý (SessionOptions arena/thread tuning, IOBinding) là việc riêng sau khi engine thành mặc định.
+- VRAM **chưa đo trực tiếp** (driver này không có per-process GPU counter — hạn chế đã ghi §OCR model A/B note 3); weights det 9,9 + rec 21,2 MB + activation ⇒ về mặt cấu trúc rất xa mức 1 GB (spike ghi nhận), nhưng đây là suy luận, không phải số đo.
+
+### GC pressure / MB mỗi frame (carry Task 6 review #2)
+
+`GC.GetAllocatedBytesForCurrentThread` trên 10 frame đo (managed allocation, thread gọi — không tính native/GPU):
+
+| Frame | MB/frame | Ghi chú |
+| --- | ---: | --- |
+| main1080 | **39,90** | giống hệt CPU và DML |
+| main1440 | **39,69** | giống hệt CPU và DML |
+| smalltext | **21,05** | giống hệt CPU và DML |
+
+- Allocation **không phụ thuộc EP** — toàn bộ nằm ở đoạn managed chung: `PrepareDetInput` (float[] det input), `detOut.ToArray`, crop `byte[]`, batch tensor `float[B×3×48×maxW]`, và `recOut.ToArray` (lớn nhất — tỉ lệ batch × seq × 18710 classes). Estimate của review Task 6 (~24 MB rec + 1,4 MB batch + 2,2 MB detOut ≈ 27,6 MB trên frame của họ) cùng bậc với 39,9 MB ở đây — frame này có dòng rộng hơn (712 px).
+- Đây là **baseline để đối chiếu sau tối ưu** (giảm `recOut.ToArray`/batch fill là ứng viên số một khi cần); chưa tối ưu trong task này.
+
+### Đối chiếu budget (AGENTS.md)
+
+| Budget row | Budget | Measured (ONNX in-process, Release, máy có tải nền) | Verdict |
+| --- | --- | --- | --- |
+| OCR throughput | ~3 fps (≤ ~333 ms/khung) | DML: p50 **241–275 ms** lượt máy rảnh (~3,6–4,1 fps), p50 377,6 ms lượt nền cao; CPU EP: 2,3–3,6 s | **DML ≈ PASS biên** (đạt khi máy tương đối rảnh, vượt dưới tải nền); **CPU EP FAIL** (chỉ fallback) |
+| OCR VRAM | < 1 GB | chưa đo trực tiếp (hạn chế driver); weights ~31 MB + activation | **chưa kết luận** (suy luận: rất xa 1 GB) |
+| Tổng RAM (phần OCR) | < 500 MB | CPU pair: WS 441,7 / private 622,7 MB; DML pair: WS 564,4 / private 1034,2 MB | **FAIL private (cả 2 EP); WS: CPU PASS, DML FAIL sát** — nhẹ hơn sidecar ~2 GB nhưng chưa đạt target; open item tối ưu arena/allocator |
+| Annotate/IPC/capture | (không đổi bởi task này) | — | N/A — benchmark này chỉ đo tầng OCR |
+
+**Đọc chung:** engine in-process đạt tốc độ gần budget trên DML với frame dày chữ (12 box) và nhất quán EP về chất lượng; điểm chưa đạt là **RAM** (private bytes vượt target trên cả hai EP) và **chữ nhỏ 16–20 px** (NN resize thua Paddle reference 3/6 vs 5/6 exact). Cả hai là đầu vào cho các task tối ưu/sửa resize tương lai — không che, không làm tròn.
+
+### Cách bật engine (flag) + known gaps
+
+- **Bật:** sửa tay `%LOCALAPPDATA%\ReTran\core\config.json` thành `{"ocrEngine": "onnx"}` (case-insensitive; **không có toggle UI trong đợt này**). Mặc định `"sidecar"`. Tuỳ chọn thêm `"onnxModelsDir"` (null = `<modelsRoot>/official_onnx`, cùng rule với `Program.DefaultOnnxModelsDir`).
+- **Wizard** khi cờ onnx: bỏ qua probe venv/uv + paddle `official_models` và bypass cổng GPU compute-capability (`SetupOcrEngine.IsOnnx` đọc `core\config.json`; wizard không bao giờ ghi file cấu hình).
+- **Known gaps (việc riêng tương lai):** (1) `ArtifactsPresent` **chưa probe model onnx tồn tại** (model nằm thư mục riêng `official_onnx`, bước tải của wizard bỏ qua); (2) preselection màn det/rec **vẫn quét paddle `official_models`**; (3) chưa có warmup fire-and-forget cho đường onnx (lần Spot đầu trả chi phí load session + compile DML); (4) chưa có toggle UI.
+
+### Hạn chế đo (đọc trước khi dùng số)
+
+1. **Frame synthetic một tĩnh** — đo lại cùng frame (nội dung không đổi); số thực tế sẽ khác theo mật độ/độ rộng chữ thật (mô hình chi phí: số box và width crop quyết định, không phải độ phân giải frame).
+2. **Tải nền không cô lập** — DML main1080 p50 dao động 254–378 ms qua 3 run; verdict throughput ghi theo dải, không chọn run đẹp nhất.
+3. **Matched/exact theo normalization** (trim + lowercase + gộp space) — OCR lỗi dấu câu/space tính là không exact (ví dụ `HP 100 /100`); Ground-truth là text đã vẽ.
+4. **RAM = process bench** (gồm ~30 MB frame/bitmap + runtime .NET) — xấp xỉ footprint tầng OCR trong Core thật (Core cũng giữ frame BGRA ~8 MB ở 1080p); không cộng dồn App/WebView.
+5. **MB/frame chỉ tính managed allocation thread gọi** — native ORT/DML staging không nằm trong số này.
+6. **VRAM không đo được per-process** trên driver này (xem §OCR model A/B note 3).
+7. Run đầu tiên (label `t11`, 04:59) có **số RAM sai** (Process counter cache — 62,5 MB mọi stage); run đó bị loại khỏi số RAM, latency/padding/alloc của nó nhất quán với run chính thức. CSV run lỗi **không** được commit.
+
+### Lệnh reproduce
+
+```powershell
+# 1) Models: staged sẵn tại %TEMP%\opencode\retran-onnx-bench-models\<PP-OCRv6_small_det|_rec>\
+#    (copy từ spike %TEMP%\opencode\retran-onnx-spike\det|rec, đổi tên theo catalog) — HOẶC bỏ
+#    --models-dir để bench tự download về %LOCALAPPDATA%\ReTran\models\official_onnx (network OK).
+# 2) Bench chính thức (cả 2 EP + parity + RAM stages; --png-dir xuất frame cho cross-check):
+dotnet run -c Release --project Tools/Perf/onnxocrbench -- `
+  --models-dir "C:\Users\trucn\AppData\Local\Temp\opencode\retran-onnx-bench-models" `
+  --label t11 --png-dir "C:\Users\trucn\AppData\Local\Temp\opencode\retran-onnx-bench-png"
+# 3) RAM "1 cặp" sạch của DML (run riêng, không giữ cặp CPU):
+dotnet run -c Release --project Tools/Perf/onnxocrbench -- `
+  --models-dir "C:\Users\trucn\AppData\Local\Temp\opencode\retran-onnx-bench-models" `
+  --label t11dml --ep dml
+# 4) Cross-check Paddle (accuracy reference chữ nhỏ — script throwaway, venv read-only):
+$env:PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK = "True"
+$env:PADDLE_PDX_CACHE_HOME = "D:\Code\ReTran Project\ReTran.OCR\models"
+uv run --frozen --project ReTran.OCR python "C:\Users\trucn\AppData\Local\Temp\opencode\retran-onnx-bench-png\paddle_crosscheck.py"
+#    (script: PaddleOCR v6 small det+rec, device="cpu", enable_mkldnn=False — Paddle#77340;
+#     đường GPU sidecar bị chặn cudnn64_9.dll error 126 từ 2026-11-23, không sửa dependency)
+```
+
+CSV chính thức: `Tools/Perf/data/onnxocrbench_t11_20261229_050822.csv` (cả 2 EP, run chính thức) và `Tools/Perf/data/onnxocrbench_t11dml_20261229_051057.csv` (RAM cặp DML). Run lỗi RAM (04:59) không commit.
+
+---
+
+## ONNX-OCR update — rec dynamic width + det bilinear (2026-12-30)
+
+### Điều gì thay đổi
+
+Hai fix parity với reference Paddle, sau khi probe từng-crop xác nhận bằng chứng (`RETRAN_REC_PROBE`, code tạm đã xoá):
+
+1. **Rec dynamic width (fix chính).** `OcrRecDecode.CropWarp` cũ nén cứng mọi crop về ≤ 320 px (`MaxRecWidth`); probe xác nhận 8/12 dòng main1080 bị nén (nặng nhất 708×37 → 320, squeeze 2,87×). Reference Paddle (`resize_norm_img` trong predict) **không bao giờ nén**: batch tensor được **mở rộng** theo `max_wh_ratio` lớn nhất của batch (`imgW = int(imgH * max_wh_ratio)`, khởi đầu từ ratio danh nghĩa 320/48), crop giữ aspect rồi pad phải. Fix: `CropWarp` nhận `maxOutW` (mặc định 320 giữ hành vi cũ cho caller khác), engine truyền cap 4096 (chỉ chống quad suy biến) + giữ sàn batch width ở 320 như reference.
+2. **Det bilinear resize.** `PrepareDetInput` đổi nearest-neighbor → bilinear pixel-center (đúng đường `INTER_LINEAR` của Paddle; frame 1:1 giữ nguyênExact nhờ mapping pixel-center). Riêng nó không cải thiện smalltext (3/6 → 3/6) nhưng sửa đúng lệch với reference, chi phí 0 — giữ lại.
+
+### Số đo sau fix (label `recdyn`, cùng máy/protocol §ONNX-OCR 2026-12-29, models tự re-download cùng byte)
+
+| EP | Frame | avg | p50 | min | max | exact |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| DML | main1080 | 342,4 | **343,8** | 315,9 | 376,8 | 11/12 |
+| DML | main1440 | 381,1 | 379,8 | 352,0 | 426,4 | 11/12 |
+| DML | smalltext | 205,7 | 201,6 | 194,3 | 231,9 | **5/6** |
+| CPU | main1080 | 1073,7 | 1068,7 | 986,1 | 1163,9 | 11/12 |
+| CPU | smalltext | 596,4 | 616,7 | 480,1 | 738,2 | 5/6 |
+
+- **Smalltext 3/6 → 5/6 exact — hết mất ký tự giữa từ** (`Pack my bx wit five ozen…` và `sphinx of black quarz,jge my vow` cũ giờ exact); đạt **parity với Paddle sidecar reference (5/6)**. Mismatch còn lại duy nhất: `HP 100 / 100` → `HP 100 /100` (thiếu 1 space — Paddle reference cũng mất space tương tự) — lỗi chính tả mức dấu câu của rec, không phải preprocessing.
+- main1080/main1440 giữ 11/12; mismatch duy nhất `HP 85 / 100` → `HP 85／ 100` (fullwidth slash) — không đổi so với t11.
+- Parity CPU vs DML: **6/6 dòng smalltext giống hệt nhau** (như t11).
+- **Latency tăng ~90–130 ms so với t11/bilinear** (DML main1080 p50 254→344 ms): rec batch tensor giờ rộng thật (dòng 712 px → crop ~920 px thay vì nén 320) + CTC seq dài hơn. Đây là giá của correctness; vẫn quanh budget ~3 fps (333 ms) — p50 344 ms hơi vượt (~3%), trong dải biến động đã ghi của t11 (254–378). Không tối ưu thêm trong đợt này.
+- RAM trong run này (`cpu_pair` private 1041,8 MB) **không so sánh được** với bảng t11 — models re-download trong run làm phình stage; số RAM chính thức vẫn là bảng §ONNX-OCR 2026-12-29, mục tiêu <500 MB vẫn FAIL (open item).
+- Alloc: main1080 95,0 MB/frame (t11: 39,9) — tăng theo batch tensor/`recOut.ToArray` rộng hơn; vẫn là ứng viên tối ưu số một khi cần.
+
+### Kết luận
+
+Nguyên nhân gốc chữ nhỏ mất ký tự đã chốt: **nén width crop rec về 320** (không phải det resize, không phải EP). Chữ cỡ 16–20 px giờ ngang parity sidecar; det bilinear là fix parity phụ. Hai mục mở từ t11 giữ nguyên: RAM <500 MB, wizard probe onnx.
+
+CSV: `Tools/Perf/data/onnxocrbench_recdyn_20261230_123446.csv`.
